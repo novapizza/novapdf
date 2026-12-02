@@ -173,6 +173,64 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
   of showing the native dialog, for scripted UI tests (drive the WebView via
   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`).
 
+## Releasing
+
+Releases are built and published by `.github/workflows/release.yml`. It builds a signed and
+notarized universal macOS app and a Windows installer signed with Azure Trusted Signing,
+publishes them to a GitHub release, then copies them to a Cloudflare R2 bucket together with
+the update feed.
+
+**Steps:**
+
+1. Set the new version in `package.json`, `src-tauri/Cargo.toml` and
+   `src-tauri/tauri.conf.json`, and update the lockfiles (`npm install`,
+   `cargo update -p novapdf --manifest-path src-tauri/Cargo.toml`). Merge that as a
+   `chore: bump version to X.Y.Z` PR.
+2. Tag the merged commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. The workflow runs on the tag:
+   - `check-version` fails the release if the tag (without `v`) differs from the version in
+     any of the three files. The feed takes its version from the tag and the app reports the
+     one in `tauri.conf.json`, so a mismatch would make installed apps install the same update
+     on every check.
+   - `build-macos` and `build-windows` build, sign and publish to the GitHub release
+     (`NovaQuire_X.Y.Z_universal.dmg`, `.app.tar.gz`, `_x64-setup.exe`, `_x64_en-US.msi`, plus
+     `.sig` files for the updater).
+   - `publish-r2` downloads the release, runs `scripts/write-release-manifest.mjs`, uploads the
+     installers to the bucket root (cached as immutable), then uploads `latest.yml` and
+     `latest.json` (uncached) and attaches both to the GitHub release.
+4. To upload an existing release to R2 again without rebuilding, run the workflow by hand
+   (*Run workflow*) with the tag.
+
+**Update feed:** the app polls `<R2_PUBLIC_BASE_URL>/latest.json`; the build writes that
+endpoint and the public key into the app through `scripts/updater-config.mjs`. `latest.json`
+is the static manifest of `tauri-plugin-updater`: `version`, `notes`, `pub_date` and
+`platforms` with a `url` and `signature` (the `.sig` contents) for `darwin-universal`,
+`darwin-aarch64`, `darwin-x86_64` and `windows-x86_64`. It is written only when signed updater
+artifacts exist. `latest.yml` is for the novasuite download page (installer URL, size and
+SHA-256 per platform). `R2_PUBLIC_BASE_URL` must be the public URL of the root of
+`R2_RELEASES_BUCKET`, and must never change, or installed apps stop finding updates.
+
+**Secrets** (GitHub environment `Production`; the workflow uses no repository variables):
+
+| Secret | Used for |
+|---|---|
+| `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Sign the updater artifacts (`.sig`) |
+| `TAURI_UPDATER_PUBKEY` | Public half of that key, built into the app; never rotate it |
+| `R2_PUBLIC_BASE_URL` | Public URL of the bucket: updater endpoint and download links |
+| `R2_RELEASES_ACCOUNT_ID` | Cloudflare account; the R2 S3 endpoint is `https://<id>.r2.cloudflarestorage.com` |
+| `R2_RELEASES_BUCKET` | Bucket the installers and manifests go to |
+| `R2_RELEASES_ACCESS_KEY_ID`, `R2_RELEASES_SECRET_ACCESS_KEY` | R2 API token with write access to that bucket |
+| `CSC_LINK`, `CSC_KEY_PASSWORD` | macOS Developer ID certificate (.p12, base64) and its password |
+| `APPLE_SIGNING_IDENTITY` | Name of that certificate's signing identity |
+| `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` | macOS notarization |
+| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | Azure app that may sign with Trusted Signing |
+| `AZURE_TRUSTED_SIGNING_ENDPOINT`, `AZURE_CODE_SIGNING_ACCOUNT_NAME`, `AZURE_CERT_PROFILE_NAME` | Trusted Signing account and certificate profile |
+| `GITHUB_TOKEN` | Provided by Actions: creates the release and uploads to it |
+
+If `TAURI_UPDATER_PUBKEY` or `R2_PUBLIC_BASE_URL` is missing, the release still builds but
+cannot update itself; if the signing key is missing, no `latest.json` is written and the
+previous one stays in place.
+
 ## Product name and updates
 
 The app shipped as NovaPDF up to 0.2.1 and is now NovaQuire. Installed copies move to the
