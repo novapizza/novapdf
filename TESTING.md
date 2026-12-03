@@ -142,6 +142,16 @@ Run E2E through `npm run test:e2e`, not `npx playwright test`. The script normal
 drive letter. Without it, Playwright on Windows fails with "did not expect test.use()"
 when the shell's working directory starts with a lower-case `c:\`.
 
+Word import (the default `docx` feature) is covered by `e2e/import.spec.ts`, with
+`letter.docx`, which `e2e/fixtures/make-pdfs.mjs` writes by hand.
+
+## Fuzzing the Word import
+
+Word files are parsed in the worker by our own pre-check and by docxide-pdf. Both have
+cargo-fuzz targets in `src-tauri/fuzz/` (nightly toolchain). They are not part of
+`test:all`; run them after changing `worker/docx.rs` or upgrading docxide-pdf.
+`src-tauri/fuzz/README.md` has the commands and the limits to run them with.
+
 ## Testing a rename update
 
 A release that changes `productName` must be tested as a real auto-update from the last

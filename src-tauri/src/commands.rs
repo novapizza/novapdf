@@ -20,7 +20,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::recent::{Recent, RecentView, now_ms};
 use crate::host::{EXTRACT_TIMEOUT, Lane, Pool, RENDER_TIMEOUT, SAVE_TIMEOUT, SCAN_TIMEOUT};
 use crate::protocol::{
-    DocId, Encrypt, ImageFormat, NEEDS_PASSWORD, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots,
+    Converted, DocId, Encrypt, ImageFormat, MAX_DOCX_BYTES, NEEDS_PASSWORD, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots,
     PageEdits, PageInfo, PageText, Request, TextChars, Watermark, WatermarkScan,
 };
 
@@ -91,6 +91,9 @@ struct OpenFile {
     stamp: FileStamp,
     doc_id: DocId,
     pages: Vec<PageInfo>,
+    /// What the file is: a Word file opened again through Open is turned away, as it
+    /// was the first time.
+    kind: Kind,
 }
 
 /// Files that are open right now, by canonical path. Opening one again hands back
@@ -99,15 +102,15 @@ struct OpenFile {
 pub(crate) struct OpenFiles(HashMap<PathBuf, OpenFile>);
 
 impl OpenFiles {
-    pub(crate) fn lookup(&self, path: &Path, stamp: FileStamp) -> Option<(DocId, Vec<PageInfo>)> {
+    pub(crate) fn lookup(&self, path: &Path, stamp: FileStamp) -> Option<(DocId, Vec<PageInfo>, Kind)> {
         self.0
             .get(path)
             .filter(|f| f.stamp == stamp)
-            .map(|f| (f.doc_id, f.pages.clone()))
+            .map(|f| (f.doc_id, f.pages.clone(), f.kind))
     }
 
-    pub(crate) fn remember(&mut self, path: PathBuf, stamp: FileStamp, doc_id: DocId, pages: Vec<PageInfo>) {
-        self.0.insert(path, OpenFile { stamp, doc_id, pages });
+    pub(crate) fn remember(&mut self, path: PathBuf, stamp: FileStamp, doc_id: DocId, pages: Vec<PageInfo>, kind: Kind) {
+        self.0.insert(path, OpenFile { stamp, doc_id, pages, kind });
     }
 
     pub(crate) fn forget(&mut self, doc_id: DocId) {
@@ -206,6 +209,14 @@ impl AppState {
     fn take_grant(&self, path: &Path) -> bool {
         self.grants.lock().unwrap().remove(path)
     }
+
+    /// Grants files picked in a dialog (at most `MAX_OPEN_BATCH`) and returns their
+    /// paths for the UI to send back, one at a time.
+    fn grant_picked(&self, paths: Vec<PathBuf>) -> Vec<String> {
+        let paths: Vec<PathBuf> = paths.into_iter().take(MAX_OPEN_BATCH).collect();
+        self.grant(&paths);
+        paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    }
 }
 
 #[derive(Serialize)]
@@ -216,6 +227,9 @@ pub struct OpenedDocument {
     pages: Vec<PageInfo>,
     /// Opened with a password: a save keeps it.
     protected: bool,
+    /// Converted from a Word file: what the conversion reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    converted: Option<Converted>,
 }
 
 #[derive(Serialize)]
@@ -242,35 +256,137 @@ fn file_name_of(path: &Path) -> String {
         .unwrap_or_else(|| "document.pdf".into())
 }
 
-fn read_pdf(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("Could not read the file: {e}"))?;
+/// What a file is, told by its first bytes, never by its name or a MIME type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Kind {
+    Pdf,
+    /// A zip, so maybe a Word file: the worker checks the rest.
+    Docx,
+}
+
+/// How far into a file its type is looked for.
+const HEAD: usize = 1024;
+const OLE2: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+pub(crate) const NOT_SUPPORTED: &str =
+    if cfg!(feature = "docx") { "This file is not a PDF or a Word document." } else { "This file is not a PDF." };
+/// Word wraps a password-protected .docx in the same container (OLE2) as the old
+/// .doc format. Neither is supported, so both get one message and no parsing.
+pub(crate) const PROTECTED_OR_DOC: &str =
+    "This Word file is password-protected or in the old .doc format. In Word, remove the password or save it as .docx, then open it again.";
+
+/// The type of a file from its first `HEAD` bytes.
+pub(crate) fn sniff(head: &[u8]) -> Result<Kind, String> {
+    // PDF readers allow junk before the header, so it is looked for, not matched.
+    if head.windows(5).any(|w| w == b"%PDF-") {
+        return Ok(Kind::Pdf);
+    }
+    if cfg!(feature = "docx") {
+        if head.starts_with(b"PK\x03\x04") {
+            return Ok(Kind::Docx);
+        }
+        if head.starts_with(OLE2) {
+            return Err(PROTECTED_OR_DOC.into());
+        }
+    }
+    Err(NOT_SUPPORTED.into())
+}
+
+fn check_size(kind: Kind, len: u64) -> Result<(), String> {
+    match kind {
+        Kind::Pdf if len > MAX_FILE_BYTES => Err("Files larger than 512 MB are not supported.".into()),
+        Kind::Docx if len > MAX_DOCX_BYTES => Err("Word files larger than 25 MB are not supported.".into()),
+        _ => Ok(()),
+    }
+}
+
+fn read_document(path: &Path) -> Result<(Kind, Vec<u8>), String> {
+    use std::io::Read;
+    let read_err = |e: std::io::Error| format!("Could not read the file: {e}");
+    let meta = std::fs::metadata(path).map_err(read_err)?;
     if !meta.is_file() {
         return Err("Not a regular file.".into());
     }
     if meta.len() > MAX_FILE_BYTES {
         return Err("Files larger than 512 MB are not supported.".into());
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("Could not read the file: {e}"))?;
-    let head = &bytes[..bytes.len().min(1024)];
-    if !head.windows(5).any(|w| w == b"%PDF-") {
-        return Err("This file is not a PDF.".into());
-    }
-    Ok(bytes)
+    // The limit depends on the type, so look at the first bytes before reading it all.
+    let mut head = Vec::with_capacity(HEAD);
+    std::fs::File::open(path)
+        .and_then(|f| f.take(HEAD as u64).read_to_end(&mut head))
+        .map_err(read_err)?;
+    check_size(sniff(&head)?, meta.len())?;
+    let bytes = std::fs::read(path).map_err(read_err)?;
+    // Checked again on what was read: the file may have changed in between.
+    let kind = sniff(&bytes[..bytes.len().min(HEAD)])?;
+    check_size(kind, bytes.len() as u64)?;
+    Ok((kind, bytes))
 }
 
-async fn open_path(state: &AppState, path: PathBuf) -> OpenOutcome {
-    open_file(state, path, None).await
+/// What a way of opening files takes. *Open* takes PDFs and *Import Word file* Word
+/// files: the two stay apart, so a PDF is never converted and a Word file never
+/// opens through the PDF path by mistake. The recent files list takes both.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Accept {
+    Pdf,
+    Word,
+    Any,
+}
+
+pub(crate) const NOT_PDF: &str = "This file is not a PDF.";
+pub(crate) const NOT_WORD: &str = "This file is not a Word document.";
+pub(crate) const USE_IMPORT: &str = "This is a Word file. Use Import Word file to convert it to PDF.";
+pub(crate) const USE_OPEN: &str = "This file is a PDF. Use Open to open it.";
+
+/// Checks a file's type against what the way it was opened takes.
+pub(crate) fn accepts(accept: Accept, read: Result<Kind, String>) -> Result<Kind, String> {
+    match (accept, read) {
+        (Accept::Pdf, Ok(Kind::Docx)) => Err(USE_IMPORT.into()),
+        (Accept::Word, Ok(Kind::Pdf)) => Err(USE_OPEN.into()),
+        (Accept::Pdf, Err(e)) if e == NOT_SUPPORTED => Err(NOT_PDF.into()),
+        (Accept::Word, Err(e)) if e == NOT_SUPPORTED => Err(NOT_WORD.into()),
+        (_, other) => other,
+    }
+}
+
+/// Reads a file and opens it, converting a Word file to PDF first.
+async fn read_and_open(
+    state: &AppState,
+    path: PathBuf,
+    password: Option<String>,
+    accept: Accept,
+) -> Result<(DocId, Vec<PageInfo>, Option<Converted>), String> {
+    let read = tokio::task::spawn_blocking(move || read_document(&path))
+        .await
+        .map_err(|e| e.to_string())?;
+    let (kind, bytes) = match read {
+        Ok((kind, bytes)) => (accepts(accept, Ok(kind))?, bytes),
+        Err(e) => return Err(accepts(accept, Err(e)).unwrap_err()),
+    };
+    match kind {
+        Kind::Pdf => state.pool.open(bytes, password).await.map(|(id, pages)| (id, pages, None)),
+        Kind::Docx => {
+            let (converted, pdf) = state.pool.convert_docx(&bytes).await?;
+            drop(bytes);
+            let (id, pages) = state.pool.open(pdf, None).await?;
+            Ok((id, pages, Some(converted)))
+        }
+    }
+}
+
+async fn open_path(state: &AppState, path: PathBuf, accept: Accept) -> OpenOutcome {
+    open_file(state, path, None, accept).await
 }
 
 /// Opens a file, with the password for it when `unlock` names the waiting entry.
-async fn open_file(state: &AppState, path: PathBuf, unlock: Option<(u32, String)>) -> OpenOutcome {
+async fn open_file(state: &AppState, path: PathBuf, unlock: Option<(u32, String)>, accept: Accept) -> OpenOutcome {
     let file_name = file_name_of(&path);
-    let opened = |doc_id: DocId, pages: Vec<PageInfo>| OpenOutcome {
+    let opened = |doc_id: DocId, pages: Vec<PageInfo>, converted: Option<Converted>| OpenOutcome {
         document: Some(OpenedDocument {
             doc_id,
             file_name: file_name.clone(),
             pages,
             protected: state.pool.password_of(doc_id).is_some(),
+            converted,
         }),
         file_name: file_name.clone(),
         error: None,
@@ -280,35 +396,32 @@ async fn open_file(state: &AppState, path: PathBuf, unlock: Option<(u32, String)
     let identity = tokio::task::spawn_blocking(move || identify(&id_path)).await.ok().flatten();
     if let Some((key, stamp)) = &identity {
         let open = state.open_files.lock().unwrap().lookup(key, *stamp);
-        if let Some((doc_id, pages)) = open {
-            // Already open this session (unlocked then, if it needed a password).
+        if let Some((doc_id, pages, kind)) = open {
+            // Already open this session (unlocked then, if it needed a password). Open
+            // and Import still take only their own kind of file.
+            if let Err(e) = accepts(accept, Ok(kind)) {
+                return OpenOutcome::failed(file_name, e);
+            }
             state.record_open(key.clone());
             if let Some((id, _)) = &unlock {
                 state.locked.lock().unwrap().remove(*id);
             }
-            return opened(doc_id, pages);
+            // A converted file's tab already says so; the conversion is not repeated.
+            return opened(doc_id, pages, None);
         }
     }
-    let read_path = path.clone();
-    let read = tokio::task::spawn_blocking(move || read_pdf(&read_path))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r);
     let password = unlock.as_ref().map(|(_, p)| p.clone());
-    let result = match read {
-        Ok(bytes) => state.pool.open(bytes, password).await,
-        Err(e) => Err(e),
-    };
-    match result {
-        Ok((doc_id, pages)) => {
+    match read_and_open(state, path.clone(), password, accept).await {
+        Ok((doc_id, pages, converted)) => {
             if let Some((key, stamp)) = identity {
-                state.open_files.lock().unwrap().remember(key.clone(), stamp, doc_id, pages.clone());
+                let kind = if converted.is_some() { Kind::Docx } else { Kind::Pdf };
+                state.open_files.lock().unwrap().remember(key.clone(), stamp, doc_id, pages.clone(), kind);
                 state.record_open(key);
             }
             if let Some((id, _)) = &unlock {
                 state.locked.lock().unwrap().remove(*id);
             }
-            opened(doc_id, pages)
+            opened(doc_id, pages, converted)
         }
         // Needs a password: hold the file and hand the UI an id to send it with. A
         // wrong password keeps the same id, so the user can try again.
@@ -342,7 +455,7 @@ pub async fn unlock_file(state: State<'_, AppState>, locked_id: u32, password: S
     if let Err(e) = validate_password(&password) {
         return Ok(OpenOutcome { file_name: file_name_of(&path), document: None, error: Some(e), locked: Some(locked_id) });
     }
-    Ok(open_file(&state, path, Some((locked_id, password))).await)
+    Ok(open_file(&state, path, Some((locked_id, password)), Accept::Pdf).await)
 }
 
 /// The user chose not to enter a password: forget the waiting file.
@@ -361,10 +474,9 @@ pub async fn open_with_dialog(
     // dialog, for the scripted E2E tests (e2e/). Compiled out of release builds.
     #[cfg(debug_assertions)]
     if let Some(list) = std::env::var_os("NOVAPDF_DEV_PICK").filter(|v| !v.is_empty()) {
-        let text = std::fs::read_to_string(list).unwrap_or_default();
         let mut out = Vec::new();
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            out.push(open_path(&state, PathBuf::from(line)).await);
+        for path in dev_pick_list(&list) {
+            out.push(open_path(&state, path, Accept::Pdf).await);
         }
         return Ok(out);
     }
@@ -380,7 +492,7 @@ pub async fn open_with_dialog(
     let mut out = Vec::new();
     for f in files {
         match f.into_path() {
-            Ok(p) => out.push(open_path(&state, p).await),
+            Ok(p) => out.push(open_path(&state, p, Accept::Pdf).await),
             Err(e) => out.push(OpenOutcome::failed("?".into(), e.to_string())),
         }
     }
@@ -399,16 +511,72 @@ pub async fn open_dropped(
             out.push(OpenOutcome::failed(file_name_of(&path), "This file was not dropped onto the window."));
             continue;
         }
-        let is_pdf = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-        if !is_pdf {
+        // The extension only filters what is tried; the content decides (`sniff`).
+        // The UI sends dropped Word files to `import_word` instead.
+        if !has_extension(&path, "pdf") {
             out.push(OpenOutcome::failed(file_name_of(&path), "Only PDF files can be opened."));
             continue;
         }
-        out.push(open_path(&state, path).await);
+        out.push(open_path(&state, path, Accept::Pdf).await);
     }
     Ok(out)
+}
+
+pub(crate) fn has_extension(path: &Path, ext: &str) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Debug builds: the paths listed in a `NOVAPDF_DEV_PICK` file, one per line.
+#[cfg(debug_assertions)]
+fn dev_pick_list(list: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(list).unwrap_or_default();
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect()
+}
+
+/// Whether this build can import Word files (the `docx` feature).
+#[tauri::command]
+pub fn word_import_available() -> bool {
+    cfg!(feature = "docx")
+}
+
+/// Asks which Word files to import, and grants them, as a drop does. The UI then
+/// converts them one at a time with `import_word`, so it can say which file it is on.
+#[tauri::command]
+pub async fn pick_word_files(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    if !cfg!(feature = "docx") {
+        return Err(crate::protocol::DOCX_UNSUPPORTED.into());
+    }
+    // Debug builds only: NOVAPDF_DEV_PICK, as for `open_with_dialog`.
+    #[cfg(debug_assertions)]
+    if let Some(list) = std::env::var_os("NOVAPDF_DEV_PICK").filter(|v| !v.is_empty()) {
+        return Ok(state.grant_picked(dev_pick_list(&list)));
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Word documents", &["docx"])
+        .pick_files(move |files| {
+            let _ = tx.send(files);
+        });
+    let picked = rx.await.ok().flatten().unwrap_or_default();
+    Ok(state.grant_picked(picked.into_iter().filter_map(|f| f.into_path().ok()).collect()))
+}
+
+/// Converts a picked or dropped Word file to PDF and opens it as a new document.
+#[tauri::command]
+pub async fn import_word(state: State<'_, AppState>, path: String) -> Result<OpenOutcome, String> {
+    Ok(import_word_file(&state, PathBuf::from(path)).await)
+}
+
+async fn import_word_file(state: &AppState, path: PathBuf) -> OpenOutcome {
+    if !state.take_grant(&path) {
+        return OpenOutcome::failed(file_name_of(&path), "This file was not picked or dropped.");
+    }
+    if !has_extension(&path, "docx") {
+        return OpenOutcome::failed(file_name_of(&path), "Only Word (.docx) files can be imported.");
+    }
+    open_path(state, path, Accept::Word).await
 }
 
 /// Files the app was launched with (by the OS, e.g. a double-clicked PDF), already
@@ -428,7 +596,7 @@ pub fn list_recent(state: State<'_, AppState>) -> RecentView {
 #[tauri::command]
 pub async fn open_recent(state: State<'_, AppState>, id: u32) -> Result<OpenOutcome, String> {
     Ok(match state.recent_target(id) {
-        Ok(path) => open_path(&state, path).await,
+        Ok(path) => open_path(&state, path, Accept::Any).await,
         Err(outcome) => outcome,
     })
 }

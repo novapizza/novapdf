@@ -9,6 +9,8 @@
 
 pub mod annots;
 pub mod content;
+#[cfg(feature = "docx")]
+pub mod docx;
 pub mod edit;
 pub mod encrypt;
 pub mod extract;
@@ -212,5 +214,18 @@ fn handle<'l>(
             )?;
             json(LayoutResult { line_starts: edit::line_starts_in_chars(&args.text, &lines) })
         }
+        Request::ConvertDocx => convert_docx(&payload),
     }
+}
+
+#[cfg(feature = "docx")]
+fn convert_docx(docx: &[u8]) -> Reply {
+    let (converted, pdf) = docx::convert(docx)?;
+    let (value, _) = json(converted)?;
+    Ok((value, pdf))
+}
+
+#[cfg(not(feature = "docx"))]
+fn convert_docx(_: &[u8]) -> Reply {
+    Err(crate::protocol::DOCX_UNSUPPORTED.into())
 }

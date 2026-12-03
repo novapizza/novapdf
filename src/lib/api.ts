@@ -31,6 +31,12 @@ export interface RenderRequest {
 export const api = {
   openWithDialog: () => invoke<OpenOutcome[]>("open_with_dialog"),
   openDropped: (paths: string[]) => invoke<OpenOutcome[]>("open_dropped", { paths }),
+  /** Whether this build can import Word files. */
+  wordImportAvailable: () => invoke<boolean>("word_import_available"),
+  /** Asks which Word files to import; returns them granted for `importWord`. */
+  pickWordFiles: () => invoke<string[]>("pick_word_files"),
+  /** Converts one picked or dropped Word file to PDF and opens it. */
+  importWord: (path: string) => invoke<OpenOutcome>("import_word", { path }),
   /** Files the OS launched the app with (a double-clicked PDF), already granted for `openDropped`. */
   takeLaunchFiles: () => invoke<string[]>("take_launch_files"),
   closeDocument: (docId: DocId) => invoke<void>("close_document", { docId }),

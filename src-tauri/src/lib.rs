@@ -160,6 +160,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::open_with_dialog,
             commands::open_dropped,
+            commands::word_import_available,
+            commands::pick_word_files,
+            commands::import_word,
             commands::take_launch_files,
             commands::close_document,
             commands::list_recent,

@@ -2934,3 +2934,44 @@ button.mark-item .icon {
   margin-top: 2px;
   font-size: 12.5px;
 }
+
+/* ---------- Converting a Word file ---------- */
+
+.modal.converting-dialog {
+  width: min(460px, calc(100vw - 32px));
+}
+.converting-dialog .studio-head p b {
+  overflow-wrap: anywhere;
+}
+/* An indeterminate bar: the converter reports no progress, so it only shows motion. */
+.progress-track {
+  position: relative;
+  height: 6px;
+  margin-top: 8px;
+  border-radius: 3px;
+  background: var(--surface-highest);
+  overflow: hidden;
+}
+.progress-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 35%;
+  border-radius: 3px;
+  background: var(--primary);
+  animation: progress-slide 1.3s ease-in-out infinite;
+}
+@keyframes progress-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(290%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-bar {
+    width: 100%;
+    animation: none;
+    opacity: 0.6;
+  }
+}

@@ -23,6 +23,7 @@ function backend() {
   );
   tauriMock.handle("text_chars", () => ({ codes: [], boxes: [] }));
   tauriMock.handle("list_recent", () => recentList);
+  tauriMock.handle("word_import_available", () => false);
 }
 /** What the fake backend reports as the recent files list. */
 let recentList: RecentView = { enabled: true, items: [] };
@@ -94,6 +95,108 @@ describe("App: start and open", () => {
     expect(tabNames()).toEqual(["good.pdf", "also.pdf"]);
     expect(activeTabName()).toBe("also.pdf");
     expect(status()).toHaveTextContent("Page 1 of 2");
+  });
+
+  it("says when a Word file was converted, and saves it as a PDF", async () => {
+    render(<App />);
+    const outcome = opened(doc(60, 2, "plan.docx"));
+    outcome.document!.converted = { missingFonts: ["Calibri"] };
+    tauriMock.handle("open_with_dialog", () => [outcome]);
+    await userEvent.click(screen.getByRole("button", { name: /^Open$/ }));
+    expect(await screen.findByText(/plan\.docx was converted from Word.*replaced: Calibri\.$/)).toBeInTheDocument();
+    expect(tabNames()).toEqual(["plan.docx"]);
+
+    tauriMock.handle("save_with_dialog", () => null);
+    await userEvent.click(screen.getByRole("button", { name: /Save as/ }));
+    await waitFor(() => expect(tauriMock.calls("save_with_dialog")).toHaveLength(1));
+    expect(tauriMock.calls("save_with_dialog")[0].args).toMatchObject({ suggestedName: "plan-edited.pdf" });
+  });
+
+  it("Import Word file shows which file is converting, then opens it", async () => {
+    tauriMock.handle("word_import_available", () => true);
+    render(<App />);
+    tauriMock.handle("pick_word_files", () => ["C:\\docs\\plan.docx", "C:\\docs\\notes.docx"]);
+    const pending: (() => void)[] = [];
+    tauriMock.handle("import_word", (a) => {
+      const name = (a.path as string).split("\\").pop()!;
+      const outcome = opened(doc(400 + nextDoc++, 2, name));
+      outcome.document!.converted = { missingFonts: [] };
+      return new Promise((resolve) => pending.push(() => resolve(outcome)));
+    });
+    await userEvent.click(await screen.findByRole("button", { name: /Import Word file/ }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Converting to PDF (1 of 2)" });
+    expect(dialog).toHaveTextContent("plan.docx is being converted from Word.");
+    expect(within(dialog).getByRole("progressbar")).toBeInTheDocument();
+    await act(async () => pending[0]());
+    expect(await screen.findByRole("dialog", { name: "Converting to PDF (2 of 2)" })).toHaveTextContent("notes.docx");
+    await act(async () => pending[1]());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Converting/ })).not.toBeInTheDocument());
+    expect(tabNames()).toEqual(["plan.docx", "notes.docx"]);
+    expect(tauriMock.calls("import_word")).toEqual([{ path: "C:\\docs\\plan.docx" }, { path: "C:\\docs\\notes.docx" }]);
+    expect(screen.getByText(/notes\.docx was converted from Word/)).toBeInTheDocument();
+  });
+
+  it("a Word file that fails to import is reported, and the next one still converts", async () => {
+    tauriMock.handle("word_import_available", () => true);
+    render(<App />);
+    tauriMock.handle("pick_word_files", () => ["bad.docx", "good.docx"]);
+    tauriMock.handle("import_word", (a) => {
+      if (a.path === "bad.docx") throw "This Word file is damaged.";
+      return opened(doc(450 + nextDoc++, 1, "good.docx"));
+    });
+    await userEvent.click(await screen.findByRole("button", { name: /Import Word file/ }));
+    expect(await screen.findByText("bad.docx: This Word file is damaged.")).toBeInTheDocument();
+    await waitFor(() => expect(tabNames()).toEqual(["good.docx"]));
+  });
+
+  it("without Word import there is no Import button, and a cancelled pick does nothing", async () => {
+    render(<App />);
+    await waitFor(() => expect(tauriMock.calls("word_import_available")).toHaveLength(1));
+    expect(screen.queryByRole("button", { name: /Import Word file/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("Drop PDF or Word files")).not.toBeInTheDocument();
+  });
+
+  it("a cancelled Word pick does nothing, and a failing one is reported", async () => {
+    tauriMock.handle("word_import_available", () => true);
+    render(<App />);
+    tauriMock.handle("pick_word_files", () => []);
+    await userEvent.click(await screen.findByRole("button", { name: /Import Word file/ }));
+    expect(tauriMock.calls("import_word") ?? []).toEqual([]);
+    tauriMock.handle("pick_word_files", () => {
+      throw "Word files cannot be opened in this version of the app.";
+    });
+    await userEvent.click(screen.getByRole("button", { name: /Import Word file/ }));
+    expect(await screen.findByText("Word files cannot be opened in this version of the app.")).toBeInTheDocument();
+  });
+
+  it("dropped Word files are converted and dropped PDFs opened", async () => {
+    tauriMock.handle("word_import_available", () => true);
+    render(<App />);
+    await waitFor(() => expect(tauriMock.calls("word_import_available")).toHaveLength(1));
+    tauriMock.handle("open_dropped", (a) => (a.paths as string[]).map((p) => opened(doc(500 + nextDoc++, 1, p))));
+    tauriMock.handle("import_word", (a) => opened(doc(550 + nextDoc++, 1, a.path as string)));
+    await act(async () => tauriMock.emit("drag-hover", true));
+    expect(screen.getByText("Drop PDF or Word files")).toBeInTheDocument();
+    await act(async () => tauriMock.emit("files-dropped", ["a.pdf", "b.DOCX", "c.pdf"]));
+    // Tabs keep the order of the drop, Word files included.
+    await waitFor(() => expect(tabNames()).toEqual(["a.pdf", "b.DOCX", "c.pdf"]));
+    expect(tauriMock.calls("open_dropped")).toEqual([{ paths: ["a.pdf"] }, { paths: ["c.pdf"] }]);
+    expect(tauriMock.calls("import_word")).toEqual([{ path: "b.DOCX" }]);
+  });
+
+  it("a Word file the app is launched with waits until Word import is known to be available", async () => {
+    let available!: (on: boolean) => void;
+    tauriMock.handle("word_import_available", () => new Promise<boolean>((r) => (available = r)));
+    tauriMock.handle("take_launch_files", () => ["C:\\docs\\plan.docx"]);
+    tauriMock.handle("import_word", (a) => opened(doc(600 + nextDoc++, 1, (a.path as string).split("\\").pop()!)));
+    tauriMock.handle("open_dropped", () => []);
+    render(<App />);
+    await waitFor(() => expect(tauriMock.calls("take_launch_files")).toHaveLength(1));
+    expect(tauriMock.calls("open_dropped")).toEqual([]);
+    await act(async () => available(true));
+    await waitFor(() => expect(tabNames()).toEqual(["plan.docx"]));
+    expect(tauriMock.calls("open_dropped")).toEqual([]);
   });
 
   it("an empty pick or a failing dialog changes nothing", async () => {
@@ -567,6 +670,28 @@ describe("App: recent files", () => {
     expect(tabNames()).toEqual(["report.pdf"]);
     // The list is asked for again after an open: Rust moved the file to the top.
     expect(tauriMock.calls("list_recent").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("a Word file on the list is converted with the dialog, after an import already running", async () => {
+    tauriMock.handle("word_import_available", () => true);
+    recentList = { enabled: true, items: [item(7, "notes.docx")] };
+    render(<App />);
+    await waitFor(() => expect(recentRows()).toHaveLength(1));
+    // An import is converting when the recent entry is clicked.
+    let finishImport!: () => void;
+    tauriMock.handle("pick_word_files", () => ["plan.docx"]);
+    tauriMock.handle("import_word", () => new Promise((r) => (finishImport = () => r(opened(doc(700 + nextDoc++, 1, "plan.docx"))))));
+    tauriMock.handle("open_recent", () => opened(doc(710 + nextDoc++, 2, "notes.docx")));
+    await userEvent.click(screen.getByRole("button", { name: /Import Word file/ }));
+    expect(await screen.findByRole("dialog", { name: "Converting to PDF" })).toHaveTextContent("plan.docx");
+    await userEvent.click(screen.getByRole("button", { name: /^notes\.docx/ }));
+    // The import's dialog stays; the recent file waits its turn.
+    expect(screen.getByRole("dialog", { name: "Converting to PDF" })).toHaveTextContent("plan.docx");
+    expect(tauriMock.calls("open_recent")).toEqual([]);
+    await act(async () => finishImport());
+    await waitFor(() => expect(tabNames()).toEqual(["plan.docx", "notes.docx"]));
+    expect(tauriMock.calls("open_recent")).toEqual([{ id: 7 }]);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Converting/ })).not.toBeInTheDocument());
   });
 
   it("a file that was moved or deleted is reported, and the list is refreshed", async () => {

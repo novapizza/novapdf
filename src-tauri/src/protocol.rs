@@ -16,6 +16,11 @@ pub const MAX_PAYLOAD_BYTES: u32 = 1536 * 1024 * 1024;
 /// Largest input PDF (checked by the host before reading, and by the worker before
 /// mapping a shared section).
 pub const MAX_DOC_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest Word file converted. Much lower than for PDFs: importing Word files is a
+/// side feature, and its converter is young, so it gets less input to work with.
+pub const MAX_DOCX_BYTES: u64 = 25 * 1024 * 1024;
+/// Largest PDF a Word conversion may produce.
+pub const MAX_CONVERTED_BYTES: usize = 100 * 1024 * 1024;
 
 // ---------- Edit model (shared with the UI, camelCase JSON) ----------
 
@@ -431,6 +436,36 @@ pub enum Request {
     },
     /// Line breaks for text drawn with the given style (no document needed).
     Layout(LayoutArgs),
+    /// Payload: a Word (.docx) file. Replies with a `Converted` and the PDF bytes.
+    ConvertDocx,
+}
+
+/// The error for a Word file in a build without Word import.
+pub const DOCX_UNSUPPORTED: &str = "Word files cannot be opened in this version of the app.";
+
+/// Longest list of missing fonts a conversion reports, and longest name in it.
+pub const MAX_MISSING_FONTS: usize = 50;
+pub const MAX_FONT_NAME: usize = 256;
+
+/// What a Word conversion reports besides the PDF.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Converted {
+    /// Font families the file asks for that are not installed (others were drawn).
+    pub missing_fonts: Vec<String>,
+}
+
+impl Converted {
+    /// Checks a worker's reply, and the PDF it sent with it: the worker parsed a
+    /// hostile file, so both are untrusted.
+    pub fn validate(&self, pdf: &[u8]) -> Result<(), String> {
+        let fonts_ok = self.missing_fonts.len() <= MAX_MISSING_FONTS
+            && self.missing_fonts.iter().all(|f| f.chars().count() <= MAX_FONT_NAME);
+        if !fonts_ok || !pdf.starts_with(b"%PDF-") || pdf.len() > MAX_CONVERTED_BYTES {
+            return Err("The Word converter returned an invalid file.".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -524,7 +559,8 @@ impl Request {
             Request::Open { .. }
             | Request::OpenShared { .. }
             | Request::Close { .. }
-            | Request::Layout(_) => vec![],
+            | Request::Layout(_)
+            | Request::ConvertDocx => vec![],
             Request::Render { doc_id, .. }
             | Request::Extract { doc_id, .. }
             | Request::FindWatermarks { doc_id, .. }

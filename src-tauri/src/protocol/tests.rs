@@ -754,3 +754,27 @@ fn encrypt_settings_are_checked_and_never_printed() {
     let plain = serde_json::to_value(Request::Save { pages: vec![], watermark: None, sanitize: true, encrypt: None }).unwrap();
     assert!(plain.get("encrypt").is_none());
 }
+
+#[test]
+fn convert_docx_needs_no_document_and_is_a_bare_op() {
+    assert!(Request::ConvertDocx.doc_ids().is_empty());
+    assert_eq!(serde_json::to_value(Request::ConvertDocx).unwrap(), json!({"op": "convertDocx"}));
+}
+
+#[test]
+fn converted_checks_the_reply_and_the_pdf() {
+    let ok = Converted { missing_fonts: vec!["Calibri".into()] };
+    assert!(ok.validate(b"%PDF-1.7 ...").is_ok());
+    assert!(ok.validate(b"PK\x03\x04").is_err());
+    assert!(ok.validate(&vec![b'%'; MAX_CONVERTED_BYTES + 1]).is_err());
+    let mut big = vec![b'x'; MAX_CONVERTED_BYTES + 1];
+    big[..5].copy_from_slice(b"%PDF-");
+    assert!(ok.validate(&big).is_err());
+
+    let many = Converted { missing_fonts: vec!["F".into(); MAX_MISSING_FONTS + 1] };
+    assert!(many.validate(b"%PDF-").is_err());
+    let long = Converted { missing_fonts: vec!["é".repeat(MAX_FONT_NAME + 1)] };
+    assert!(long.validate(b"%PDF-").is_err());
+    let at_limit = Converted { missing_fonts: vec!["é".repeat(MAX_FONT_NAME); MAX_MISSING_FONTS] };
+    assert!(at_limit.validate(b"%PDF-").is_ok());
+}

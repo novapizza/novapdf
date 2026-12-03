@@ -15,4 +15,5 @@ export const FIXTURES = {
   specWatermark: join(FIXTURE_DIR, "spec-watermark.pdf"),
   outlined: join(FIXTURE_DIR, "outlined.pdf"),
   protected: join(FIXTURE_DIR, "protected.pdf"),
+  letter: join(FIXTURE_DIR, "letter.docx"),
 };

@@ -38,6 +38,7 @@ a bump also updates the hashes.
 | Comments | In read view: highlight text, add sticky notes, draw with a pen or a see-through marker, select and copy text. Notes can be dragged, or nudged with the arrow keys (Shift for 10 pt); Tab reaches every comment and Enter opens it. A highlight that carries a comment shows a small badge. Comments already in the file open in a card where their text can be edited in place or deleted (with their popup and replies). The *Marks* tab lists every comment in the document. Written as real PDF annotations (`/Annots`), never into the page content. Edit mode shows comments but does not create them |
 | Outline | The *Outline* tab shows the file's bookmarks as a tree, collapsed where the file says. Clicking one goes to its page and the spot on it; the entry for the section being read is marked. Bookmarks follow pages that were moved, and are greyed out for pages that were removed. With merged files, each file's outline is listed under its name |
 | Password-protected files | Opening one asks for its password; a wrong one can be retried. The tab shows a lock. A save keeps the password: the saved file is encrypted with AES-256 and opens with the same password |
+| Import Word files | *Import Word file…* (Library or command palette) converts a .docx to PDF in the sandboxed worker and opens it in its own tab; dropped .docx files are imported too. A dialog shows which file is converting. Open and Merge stay PDF-only. The converted document is saved as a new PDF; the .docx is never changed. Up to 25 MB; password-protected and old .doc files are refused |
 | Recent files | The Library lists the last 10 files opened, newest first. A click reopens one, without a dialog. Files that were moved or deleted are taken off when clicked. The list can be cleared, and turned off in Settings (which also clears it) |
 | Find | Ctrl+F in read view searches the text of the file, ignoring case and line breaks, and marks every match on the page. Enter and Shift+Enter step through them. Text is read page by page from the sandboxed worker and only the matches are kept |
 | Watermark | Text watermark on every page (font, size, colour, opacity, angle), written as a real PDF object tagged `/Artifact /Watermark` |
@@ -98,6 +99,12 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
   0.5 s and kills one that goes over 3 GB; the app restarts it.
 * On every platform the worker's environment is cleared, and it never touches the file
   system for documents (bytes in, bytes out over pipes).
+* **Word files** are hostile too, and parsed only in a worker, by docxide-pdf. Before it sees
+  one, the worker checks the zip itself (no ZIP64, encryption, duplicate names or data after
+  the end record; at most 10,000 entries, 200 MB unpacked, 100:1 compression, 60 megapixels
+  per picture and 32 MB per other part), and checks that the zip reader the converter uses
+  sees the same directory. Each conversion runs in a fresh worker that is stopped
+  afterwards, with a 30 s timeout. The file type is told from its bytes, never its name.
 * **No PDF JavaScript.** The bundled PDFium build has no V8/XFA, and no form-fill environment
   is created.
 * **Output.** Saving builds a new document page by page, so document-level JavaScript,
@@ -135,6 +142,11 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
   prompt, and are still saved without protection. A save that combines files with
   different passwords uses the password of the first protected one in page order (the
   save warns).
+* Word import converts with docxide-pdf, which aims to match Word's own PDF export but
+  is young: layout can differ, some features are not drawn (complex-script shaping
+  such as Thai or Devanagari, some chart types), and fonts that are not installed are
+  replaced (the app lists them). Files whose main part is not `word/document.xml` fail.
+  Only .docx: no .doc, Excel or PowerPoint.
 * The OS sandbox covers Windows and macOS. On Linux the worker is still isolated with
   timeouts and restart, but has no sandbox or memory cap; add seccomp/landlock before
   shipping there.

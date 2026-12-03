@@ -32,7 +32,8 @@ test("opens a dropped PDF and renders its pages with PDFium", async ({ app }) =>
 
 test("dragging files over the window shows the drop overlay until they leave or drop", async ({ app }) => {
   const { page } = app;
-  const overlay = page.getByText("Drop PDFs to open");
+  // The overlay names Word files too when the build can import them.
+  const overlay = page.getByText(/^Drop PDF/);
   await app.dragHover(true);
   await expect(overlay).toBeVisible();
   await app.dragHover(false);

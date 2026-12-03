@@ -1,0 +1,41 @@
+# Fuzz targets for the Word (.docx) import, run with cargo-fuzz (nightly).
+# See fuzz/README.md. Not part of the app build or its workspace.
+[package]
+name = "novapdf-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# The dependencies of the files src/lib.rs compiles, as the app declares them.
+[dependencies]
+libfuzzer-sys = "0.4"
+docxide-pdf = { version = "=0.22.0", default-features = false }
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+roxmltree = "0.21"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util"] }
+
+# Its own workspace, so the app's Cargo.toml needs no entry for it.
+[workspace]
+
+[[bin]]
+name = "docx_check"
+path = "fuzz_targets/docx_check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "docx_convert"
+path = "fuzz_targets/docx_convert.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
