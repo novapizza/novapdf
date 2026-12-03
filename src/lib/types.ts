@@ -77,6 +77,9 @@ export interface PageEdits {
   annotations?: NewAnnot[];
 }
 
+/** How hard *Compress* shrinks a save (see `worker/compress.rs`). */
+export type CompressLevel = "lossless" | "balanced" | "smallest";
+
 export interface Watermark {
   text: string;
   font: FontSpec;

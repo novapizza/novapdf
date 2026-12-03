@@ -68,12 +68,14 @@ export function Library(props: {
   onShow: (s: Section) => void;
   onWatermark: () => void;
   onClean: () => void;
+  onCompress: () => void;
 }) {
   const hasDoc = props.docs.length > 0;
   const actions: QuickAction[] = [
     { icon: "merge", title: "Merge PDFs", sub: "Combine files into one document", run: props.onAdd },
     { icon: "stamp", title: "Add watermark", sub: "Put text on every page", run: hasDoc ? props.onWatermark : undefined },
     { icon: "eraser", title: "Remove watermarks", sub: "Find and remove existing ones", run: hasDoc ? props.onClean : undefined },
+    { icon: "compress", title: "Compress PDF", sub: "Save a smaller copy", run: hasDoc ? props.onCompress : undefined },
   ];
 
   return (

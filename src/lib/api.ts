@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  CompressLevel,
   DocId,
   FontSpec,
   LayoutResult,
@@ -16,6 +17,17 @@ import type {
   WatermarkScan,
 } from "./types";
 import { editsAreEmpty } from "./types";
+
+export interface SaveOutcome {
+  path: string;
+  warnings: string[];
+  /** The saved file needs a password to open. */
+  protected?: boolean;
+  /** Size of the saved file, in bytes. */
+  size: number;
+  /** For a compressed save: the size of the source files together, in bytes. */
+  originalSize?: number;
+}
 
 export interface RenderRequest {
   docId: DocId;
@@ -81,7 +93,9 @@ export const api = {
     watermark: Watermark | null;
     sanitize: boolean;
     suggestedName: string;
-  }) => invoke<{ path: string; warnings: string[]; protected?: boolean } | null>("save_with_dialog", { args }),
+    /** Compresses the saved file. */
+    compress?: CompressLevel;
+  }) => invoke<SaveOutcome | null>("save_with_dialog", { args }),
 
   layoutText: (args: {
     text: string;

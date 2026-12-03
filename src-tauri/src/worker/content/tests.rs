@@ -186,3 +186,55 @@ mod removal_tests {
         assert!(page_content(&out, 1).contains("(Line one) Tj"));
     }
 }
+
+// ---------- xobject_draws ----------
+
+const ID: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+#[test]
+fn draws_follow_the_transformation_and_graphics_state() {
+    let c = b"q 200 0 0 100 50 60 cm /Im1 Do Q q 2 0 0 2 0 0 cm q 10 0 0 20 0 0 cm /Im#202 Do Q /Fm1 Do Q /Im1 Do";
+    let d = xobject_draws(c, &ID).unwrap();
+    assert_eq!(d.len(), 4);
+    assert_eq!(d[0], Draw { name: b"Im1".to_vec(), ctm: [200.0, 0.0, 0.0, 100.0, 50.0, 60.0] });
+    assert_eq!(d[1], Draw { name: b"Im 2".to_vec(), ctm: [20.0, 0.0, 0.0, 40.0, 0.0, 0.0] });
+    assert_eq!(d[2].ctm, [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+    assert_eq!(d[3].ctm, ID);
+}
+
+#[test]
+fn draws_start_from_the_given_transformation() {
+    let d = xobject_draws(b"10 0 0 10 0 0 cm /X Do", &[3.0, 0.0, 0.0, 3.0, 1.0, 1.0]).unwrap();
+    assert_eq!(d[0].ctm, [30.0, 0.0, 0.0, 30.0, 1.0, 1.0]);
+}
+
+#[test]
+fn draws_ignore_malformed_operators_and_skip_inline_images() {
+    // `cm` with too few numbers, `Do` without a name, an unbalanced `Q`, an inline image.
+    let c = b"Q 1 2 cm 5 Do BI /W 1 /H 1 /BPC 8 /CS /G ID \x00 EI 2 0 0 2 0 0 cm /A Do";
+    let d = xobject_draws(c, &ID).unwrap();
+    assert_eq!(d, vec![Draw { name: b"A".to_vec(), ctm: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0] }]);
+    assert!(xobject_draws(b"/A Do (unterminated", &ID).is_err());
+}
+
+#[test]
+fn draws_bound_the_saved_states_but_stay_balanced() {
+    let mut c = Vec::new();
+    for _ in 0..MAX_GSTATE_DEPTH + 10 {
+        c.extend_from_slice(b"q ");
+    }
+    c.extend_from_slice(b"5 0 0 5 0 0 cm ");
+    for _ in 0..MAX_GSTATE_DEPTH + 10 {
+        c.extend_from_slice(b"Q ");
+    }
+    c.extend_from_slice(b"/A Do");
+    let d = xobject_draws(&c, &ID).unwrap();
+    assert_eq!(d[0].ctm, ID);
+}
+
+#[test]
+fn names_decode_hex_escapes() {
+    assert_eq!(decode_name(b"/A#41#2"), Some(b"AA#2".to_vec()));
+    assert_eq!(decode_name(b"/#zz"), Some(b"#zz".to_vec()));
+    assert_eq!(decode_name(b"Im1"), None);
+}

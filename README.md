@@ -44,6 +44,7 @@ a bump also updates the hashes.
 | Find | Ctrl+F in read view searches the text of the file, ignoring case and line breaks, and marks every match on the page. Enter and Shift+Enter step through them. Text is read page by page from the sandboxed worker and only the matches are kept |
 | Watermark | Text watermark on every page (font, size, colour, opacity, angle), written as a real PDF object tagged `/Artifact /Watermark` |
 | Remove watermarks | Finds tagged watermark artifacts, watermark annotations, and, given the text, untagged watermark text (fragments only when rotated or transparent, so body text is never touched) |
+| Compress | *Compress* (read toolbar, Library or command palette) saves a smaller copy. *Balanced* shrinks pictures to 150 ppi of the size they are drawn at and re-encodes them as JPEG; *Smallest file* uses 96 ppi and stronger compression; *Lossless* leaves pictures as they are. Every level drops page thumbnails and private application data, merges identical streams and writes compressed object streams. The message after saving gives the size before and after |
 | Save | Builds a new PDF with PDFium. Unchanged pages are copied untouched (vector, links, annotations kept); the "Sanitize" option removes risky annotations |
 
 Every preview is the real PDFium render of the edited page, so what you see is what is saved.
@@ -112,6 +113,11 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
   OpenAction, embedded files and XFA are never copied. With *Sanitize* on (the default), link
   annotations with JavaScript, Launch or remote actions and non-http(s)/mailto URIs are
   removed, as are file-attachment, sound, movie, screen, rich-media and 3D annotations.
+* **Compression** runs in the worker, on the file PDFium has just written, never on an input
+  file. Pictures are decoded with caps on pixels and decompressed bytes, and only plain
+  ones are re-encoded (8-bit gray or RGB; uncompressed, Flate or JPEG); anything else is
+  left as it is. The result must open in PDFium with the same page count, or the save is
+  written uncompressed with a warning.
 * **UI has no file access.** Open and save dialogs run in Rust. Dropped files, and files
   the OS opens the app with (a double-clicked PDF: the command line on Windows, an
   open-documents event on macOS), are recorded as one-time grants in Rust before the UI

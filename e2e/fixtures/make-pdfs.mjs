@@ -11,13 +11,15 @@
 // protected.pdf  sample.pdf's first page, encrypted (RC4 128-bit, revision 3) with the
 //             open password PROTECTED.password. Encrypted here by hand, independently
 //             of the app's own encryption code.
+// photo.pdf   1 Letter page: a heading and a busy 1200 x 900 picture drawn 4 x 3 inches,
+//             about 300 ppi (for Compress), see PHOTO.
 // not-a.pdf   Text with a .pdf name (must be rejected).
 // letter.docx  A two-page Word file (Letter size, a page break between two paragraphs),
 //             see LETTER. A stored zip written by hand, like the PDFs.
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { crc32 } from "node:zlib";
+import { crc32, deflateSync } from "node:zlib";
 
 const esc = (s) => s.replace(/[\\()]/g, (c) => `\\${c}`);
 
@@ -25,8 +27,9 @@ const esc = (s) => s.replace(/[\\()]/g, (c) => `\\${c}`);
  * Builds a PDF from page content streams. Fonts: F1 Helvetica, F2 Helvetica-Bold.
  * `outline`: bookmarks `{ title, page?, y?, uri?, open?, children? }`, where `page` is
  * a 0-based page index and `y` is in PDF space (from the bottom).
+ * `images`: RGB pictures `{ name, width, height, pixels }` in every page's resources.
  */
-export function buildPdf(pages, { width = 612, height = 792, outline = null, encrypt = null } = {}) {
+export function buildPdf(pages, { width = 612, height = 792, outline = null, encrypt = null, images = [] } = {}) {
   const objs = []; // index i → object number i + 1
   const add = (body) => objs.push(body) && objs.length;
 
@@ -36,6 +39,16 @@ export function buildPdf(pages, { width = 612, height = 792, outline = null, enc
   const f2 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
   const gs = add("<< /Type /ExtGState /ca 0.3 /CA 0.3 >>");
   const sec = encrypt ? standardSecurity(encrypt.user, encrypt.owner) : null;
+  if (sec && images.length) throw new Error("buildPdf: pictures are not encrypted; do not combine");
+  const xobjects = images.map((im) => {
+    const data = deflateSync(im.pixels).toString("latin1");
+    const n = add(
+      `<< /Type /XObject /Subtype /Image /Width ${im.width} /Height ${im.height} /ColorSpace /DeviceRGB ` +
+        `/BitsPerComponent 8 /Filter /FlateDecode /Length ${Buffer.byteLength(data, "latin1")} >>\nstream\n${data}\nendstream`,
+    );
+    return `/${im.name} ${n} 0 R`;
+  });
+  const xobjectRes = xobjects.length ? ` /XObject << ${xobjects.join(" ")} >>` : "";
   const kids = pages.map((content) => {
     // Encrypted files encrypt each stream with a key made from its object number.
     const n = objs.length + 1;
@@ -43,7 +56,7 @@ export function buildPdf(pages, { width = 612, height = 792, outline = null, enc
     const stream = add(`<< /Length ${Buffer.byteLength(data, "latin1")} >>\nstream\n${data}\nendstream`);
     return add(
       `<< /Type /Page /Parent ${pagesObj} 0 R /MediaBox [0 0 ${width} ${height}] ` +
-        `/Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R >> /ExtGState << /GS1 ${gs} 0 R >> >> ` +
+        `/Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R >> /ExtGState << /GS1 ${gs} 0 R >>${xobjectRes} >> ` +
         `/Contents ${stream} 0 R >>`,
     );
   });
@@ -246,6 +259,19 @@ export const OUTLINED = {
   ],
 };
 
+export const PHOTO = { heading: "Site Photograph", width: 1200, height: 900 };
+
+/** Busy pixels, like a photo: Flate barely shrinks them. */
+function photoPixels(w, h) {
+  const px = Buffer.alloc(w * h * 3);
+  let seed = 12345;
+  for (let i = 0; i < px.length; i++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    px[i] = ((Math.floor(i / 3) % w) / 6 + (seed >>> 26)) & 0xff;
+  }
+  return px;
+}
+
 export const SAMPLE = {
   heading: "Quarterly Field Report",
   para1: [
@@ -282,6 +308,12 @@ export function writeFixtures(dir) {
       { outline: OUTLINED.outline },
     ),
   );
+  writeFileSync(
+    join(dir, "photo.pdf"),
+    buildPdf([[paragraph(72, 720, [PHOTO.heading], "F2", 20, 24), "q 288 0 0 216 72 400 cm /Im1 Do Q"].join("\n")], {
+      images: [{ name: "Im1", width: PHOTO.width, height: PHOTO.height, pixels: photoPixels(PHOTO.width, PHOTO.height) }],
+    }),
+  );
   writeFileSync(join(dir, "not-a.pdf"), "This is plain text pretending to be a PDF.\n");
   writeFileSync(
     join(dir, "protected.pdf"),
@@ -297,6 +329,7 @@ export function writeFixtures(dir) {
     specWatermark: join(dir, "spec-watermark.pdf"),
     outlined: join(dir, "outlined.pdf"),
     protected: join(dir, "protected.pdf"),
+    photo: join(dir, "photo.pdf"),
     letter: join(dir, "letter.docx"),
   };
 }

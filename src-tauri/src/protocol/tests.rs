@@ -346,9 +346,10 @@ fn doc_ids_save_sorted_and_deduplicated() {
         watermark: None,
         sanitize: true,
         encrypt: None,
+        compress: None,
     };
     assert_eq!(save.doc_ids(), [2, 5, 9]);
-    let empty = Request::Save { pages: vec![], watermark: None, sanitize: false, encrypt: None };
+    let empty = Request::Save { pages: vec![], watermark: None, sanitize: false, encrypt: None, compress: None };
     assert!(empty.doc_ids().is_empty());
 }
 
@@ -667,7 +668,16 @@ fn request_tags_use_op_names() {
         "op": "save", "pages": [{"docId": 1, "pageIndex": 0}], "watermark": null, "sanitize": true
     }))
     .unwrap();
-    assert!(matches!(save, Request::Save { sanitize: true, encrypt: None, .. }));
+    assert!(matches!(save, Request::Save { sanitize: true, encrypt: None, compress: None, .. }));
+
+    let save: Request = serde_json::from_value(json!({
+        "op": "save", "pages": [], "watermark": null, "sanitize": false, "compress": "balanced"
+    }))
+    .unwrap();
+    assert!(matches!(save, Request::Save { compress: Some(CompressLevel::Balanced), .. }));
+    assert_eq!(serde_json::to_value(CompressLevel::Smallest).unwrap(), "smallest");
+    assert_eq!(serde_json::to_value(CompressLevel::Lossless).unwrap(), "lossless");
+    assert!(serde_json::from_value::<CompressLevel>(json!("tiny")).is_err());
 
     // Layout is a newtype variant: its fields sit next to the tag.
     let v = serde_json::to_value(Request::Layout(layout_args())).unwrap();
@@ -745,14 +755,15 @@ fn encrypt_settings_are_checked_and_never_printed() {
     assert_eq!(format!("{good:?}"), "Encrypt { .. }");
 
     // On the wire: the save request carries it only when set.
-    let save = Request::Save { pages: vec![], watermark: None, sanitize: true, encrypt: Some(good) };
+    let save = Request::Save { pages: vec![], watermark: None, sanitize: true, encrypt: Some(good), compress: None };
     let v = serde_json::to_value(&save).unwrap();
     assert_eq!(v["encrypt"]["password"], "pw");
     assert_eq!(v["encrypt"]["key"].as_array().unwrap().len(), 32);
     let back: Request = serde_json::from_value(v).unwrap();
     assert!(matches!(back, Request::Save { encrypt: Some(_), .. }));
-    let plain = serde_json::to_value(Request::Save { pages: vec![], watermark: None, sanitize: true, encrypt: None }).unwrap();
+    let plain = serde_json::to_value(Request::Save { pages: vec![], watermark: None, sanitize: true, encrypt: None, compress: None }).unwrap();
     assert!(plain.get("encrypt").is_none());
+    assert!(plain.get("compress").is_none());
 }
 
 #[test]

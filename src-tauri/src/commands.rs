@@ -20,7 +20,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::recent::{Recent, RecentView, now_ms};
 use crate::host::{EXTRACT_TIMEOUT, Lane, Pool, RENDER_TIMEOUT, SAVE_TIMEOUT, SCAN_TIMEOUT};
 use crate::protocol::{
-    Converted, DocId, Encrypt, ImageFormat, MAX_DOCX_BYTES, NEEDS_PASSWORD, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots,
+    CompressLevel, Converted, DocId, Encrypt, ImageFormat, MAX_DOCX_BYTES, NEEDS_PASSWORD, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots,
     PageEdits, PageInfo, PageText, Request, TextChars, Watermark, WatermarkScan,
 };
 
@@ -823,6 +823,9 @@ pub struct SaveArgs {
     sanitize: bool,
     #[serde(default)]
     suggested_name: String,
+    /// Compresses the saved file (*Compress…*).
+    #[serde(default)]
+    compress: Option<CompressLevel>,
 }
 
 fn default_true() -> bool {
@@ -846,6 +849,24 @@ pub struct SaveOutcome {
     warnings: Vec<String>,
     /// The saved file needs a password to open.
     protected: bool,
+    /// Size of the saved file, in bytes.
+    size: u64,
+    /// For a compressed save: the size of the source files the pages come from, together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_size: Option<u64>,
+}
+
+/// The size of the files `pages` come from, each counted once.
+pub(crate) fn source_size(pages: &[OutputPage], size_of: impl Fn(DocId) -> Option<u64>) -> Option<u64> {
+    let mut seen: Vec<DocId> = Vec::new();
+    let mut total = 0u64;
+    for p in pages {
+        if !seen.contains(&p.doc_id) {
+            seen.push(p.doc_id);
+            total = total.saturating_add(size_of(p.doc_id)?);
+        }
+    }
+    Some(total)
 }
 
 /// How a save is encrypted: with the password of the first page (in page order) that
@@ -940,7 +961,14 @@ pub async fn save_with_dialog(
 
     let (encrypt, mixed) = save_encryption(&args.pages, |id| state.pool.password_of(id), random_key)?;
     let protected = encrypt.is_some();
-    let req = Request::Save { pages: args.pages, watermark: args.watermark, sanitize: args.sanitize, encrypt };
+    let original_size = args.compress.and_then(|_| source_size(&args.pages, |id| state.pool.size_of(id)));
+    let req = Request::Save {
+        pages: args.pages,
+        watermark: args.watermark,
+        sanitize: args.sanitize,
+        encrypt,
+        compress: args.compress,
+    };
     let (meta, bytes) = state.pool.call(Lane::Interactive, req, SAVE_TIMEOUT).await?;
     // Worker output is untrusted: keep only short plain strings.
     let mut warnings: Vec<String> = meta
@@ -952,12 +980,13 @@ pub async fn save_with_dialog(
         return Err("The PDF engine produced an invalid file.".into());
     }
 
+    let size = bytes.len() as u64;
     let path_for_write = target.clone();
     tokio::task::spawn_blocking(move || write_atomically(&path_for_write, &bytes))
         .await
         .map_err(|e| e.to_string())??;
     warnings.extend(mixed);
-    Ok(Some(SaveOutcome { path: target.to_string_lossy().into_owned(), warnings, protected }))
+    Ok(Some(SaveOutcome { path: target.to_string_lossy().into_owned(), warnings, protected, size, original_size }))
 }
 
 /// Writes to a temporary file in the same folder, then renames over the target, so a

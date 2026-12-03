@@ -8,6 +8,7 @@
 //!   * is killed and restarted by the host if it crashes, hangs or exceeds its limits.
 
 pub mod annots;
+pub mod compress;
 pub mod content;
 #[cfg(feature = "docx")]
 pub mod docx;
@@ -189,11 +190,16 @@ fn handle<'l>(
             let doc = docs.get(&doc_id).ok_or("Document is not open")?;
             json(outline::list(doc))
         }
-        Request::Save { pages, watermark, sanitize, encrypt } => {
+        Request::Save { pages, watermark, sanitize, encrypt, compress } => {
             if let Some(e) = &encrypt {
                 e.validate()?;
             }
-            let saved = edit::save(lib, docs, &pages, watermark.as_ref(), sanitize, fonts)?;
+            let mut saved = edit::save(lib, docs, &pages, watermark.as_ref(), sanitize, fonts)?;
+            if let Some(level) = compress {
+                let (bytes, warning) = compress::compress_checked(lib, saved.bytes, level, pages.len());
+                saved.bytes = bytes;
+                saved.warnings.extend(warning);
+            }
             let bytes = match &encrypt {
                 Some(e) => encrypt::encrypt(&saved.bytes, &e.password, &e.key)?,
                 None => saved.bytes,

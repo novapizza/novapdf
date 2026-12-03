@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask } from "@tauri-apps/plugin-dialog";
 
 import { api, errorMessage } from "./lib/api";
-import type { OpenOutcome, PageEdits, RecentView, UpdateStatus, Watermark } from "./lib/types";
+import type { CompressLevel, OpenOutcome, PageEdits, RecentView, UpdateStatus, Watermark } from "./lib/types";
 import { editsAreEmpty } from "./lib/types";
 import {
   type Action,
@@ -26,6 +26,8 @@ import {
 } from "./components/AnnotationLayer";
 import { WatermarkDialog } from "./components/WatermarkDialog";
 import { CleanDialog, type ScanResult } from "./components/CleanDialog";
+import { CompressDialog } from "./components/CompressDialog";
+import { sizeChange } from "./lib/fileSize";
 import { Toasts, type Toast } from "./components/Toasts";
 import { PasswordDialog } from "./components/PasswordDialog";
 import { Icon } from "./components/Icon";
@@ -46,6 +48,7 @@ type Dialog =
   | null
   | { kind: "watermark" }
   | { kind: "clean"; text: string; docIds: number[] | null }
+  | { kind: "compress" }
   | { kind: "palette" }
   | { kind: "settings" };
 
@@ -524,12 +527,13 @@ export default function App() {
 
   // ---------- saving ----------
 
-  const save = async () => {
+  /** Saves the workspace to a new file; `compress` saves a compressed copy. */
+  const saveAs = async (compress?: CompressLevel) => {
     if (!tab || ws.pages.length === 0 || busy) return;
     const savingTab = tab.id; // the user may switch tabs while the dialog is open
-    const suggestedName = tab.title.replace(/\.(pdf|docx)$/i, "") + "-edited.pdf";
+    const suggestedName = tab.title.replace(/\.(pdf|docx)$/i, "") + (compress ? "-compressed.pdf" : "-edited.pdf");
     try {
-      setBusy("Saving…");
+      setBusy(compress ? "Compressing…" : "Saving…");
       const saved = await api.saveWithDialog({
         pages: ws.pages.map((p) => ({
           docId: p.docId,
@@ -540,10 +544,12 @@ export default function App() {
         watermark: ws.watermark,
         sanitize,
         suggestedName,
+        ...(compress ? { compress } : {}),
       });
       if (saved) {
         tabsDispatch({ type: "edit", id: savingTab, action: { type: "markSaved" } });
-        notify(saved.protected ? `Saved ${saved.path}. It opens with the same password.` : `Saved ${saved.path}`);
+        const what = compress ? `Saved ${saved.path}: ${sizeChange(saved.originalSize, saved.size)}` : `Saved ${saved.path}`;
+        notify(saved.protected ? `${what}. It opens with the same password.` : what);
         for (const w of saved.warnings) notify(w, "error");
       }
     } catch (e) {
@@ -551,6 +557,12 @@ export default function App() {
     } finally {
       setBusy(null);
     }
+  };
+
+  const save = () => saveAs();
+  const compressAndSave = (level: CompressLevel) => {
+    setDialog(null);
+    saveAs(level);
   };
 
   // ---------- page operations ----------
@@ -701,6 +713,7 @@ export default function App() {
 
   const openWatermark = () => setDialog({ kind: "watermark" });
   const openClean = () => setDialog({ kind: "clean", text: "", docIds: null });
+  const openCompress = () => setDialog({ kind: "compress" });
   /** Find works on the text of the file, so it lives in the read view. */
   const openFind = () => {
     if (!hasDoc) return;
@@ -718,6 +731,7 @@ export default function App() {
       ? [{ id: "import-word", title: "Import Word file", description: "Convert a Word (.docx) file to PDF and open it in a new tab", icon: "fileText" as const, tag: "Action" as const, run: importWord }]
       : []),
     { id: "save", title: "Save as new PDF", description: "Write the workspace to a new file", icon: "save", tag: "Action", shortcut: "Ctrl S", run: ifDoc(save) },
+    { id: "compress", title: "Compress PDF", description: "Save a smaller copy: shrink large pictures and pack the file", icon: "compress", tag: "Tool", run: ifDoc(openCompress) },
     { id: "wm", title: "Add or change the watermark", description: "Text on every page: typeface, size, angle and opacity", icon: "stamp", tag: "Tool", run: ifDoc(openWatermark) },
     { id: "clean", title: "Remove existing watermarks", description: "Scan for tagged watermarks, watermark annotations and matching text", icon: "eraser", tag: "Tool", run: ifDoc(openClean) },
     { id: "v-lib", title: "Go to the Library", description: "Home: open documents and quick actions", icon: "library", tag: "View", run: () => navigate("library") },
@@ -864,6 +878,9 @@ export default function App() {
             <button className="tool" onClick={openClean} title="Find and remove watermarks already in the file">
               <Icon name="eraser" /> Remove watermarks
             </button>
+            <button className="tool" onClick={openCompress} title="Save a smaller copy of this document">
+              <Icon name="compress" /> Compress
+            </button>
             <div className="spacer" />
             <button className={`tool${findRequest ? " active" : ""}`} onClick={openFind} aria-pressed={findRequest > 0} title="Find in document (Ctrl+F)">
               <Icon name="search" /> Find
@@ -914,6 +931,7 @@ export default function App() {
               onShow={navigate}
               onWatermark={openWatermark}
               onClean={openClean}
+              onCompress={openCompress}
             />
           ) : !hasDoc ? (
             <div className="placeholder">
@@ -1040,6 +1058,7 @@ export default function App() {
           onApply={applyClean}
         />
       )}
+      {dialog?.kind === "compress" && <CompressDialog onCompress={compressAndSave} onClose={() => setDialog(null)} />}
       {dialog?.kind === "palette" && <CommandPalette commands={commands} onClose={() => setDialog(null)} />}
       {converting && <ConvertingDialog {...converting} />}
       {dialog?.kind === "settings" && (

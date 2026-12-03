@@ -532,6 +532,19 @@ fn save_args_defaults() {
     assert!(args.sanitize);
     assert_eq!(args.suggested_name, "");
     assert!(args.watermark.is_none());
+    assert!(args.compress.is_none());
+    let args: SaveArgs = serde_json::from_value(json!({"pages": [], "compress": "smallest"})).unwrap();
+    assert_eq!(args.compress, Some(CompressLevel::Smallest));
+    assert!(serde_json::from_value::<SaveArgs>(json!({"pages": [], "compress": "max"})).is_err());
+}
+
+#[test]
+fn source_size_counts_each_file_once() {
+    let size = |id: DocId| (id != 9).then_some(u64::from(id) * 100);
+    assert_eq!(source_size(&[out_page(1), out_page(2), out_page(1)], size), Some(300));
+    assert_eq!(source_size(&[], size), Some(0));
+    // A document that is no longer open: the size is unknown.
+    assert_eq!(source_size(&[out_page(1), out_page(9)], size), None);
 }
 
 #[test]
@@ -566,8 +579,13 @@ fn outcomes_serialize_as_the_ui_expects() {
         serde_json::to_value(&err).unwrap(),
         json!({"fileName": "b.pdf", "document": null, "error": "nope"})
     );
-    let saved = SaveOutcome { path: "C:\\x.pdf".into(), warnings: vec!["w".into()], protected: true };
-    assert_eq!(serde_json::to_value(&saved).unwrap(), json!({"path": "C:\\x.pdf", "warnings": ["w"], "protected": true}));
+    let saved = SaveOutcome { path: "C:\\x.pdf".into(), warnings: vec!["w".into()], protected: true, size: 10, original_size: None };
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap(),
+        json!({"path": "C:\\x.pdf", "warnings": ["w"], "protected": true, "size": 10})
+    );
+    let compressed = SaveOutcome { path: "y.pdf".into(), warnings: vec![], protected: false, size: 10, original_size: Some(40) };
+    assert_eq!(serde_json::to_value(&compressed).unwrap()["originalSize"], 40);
 }
 
 // ---------- open-file de-duplication ----------
