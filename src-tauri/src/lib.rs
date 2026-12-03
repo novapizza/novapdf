@@ -14,7 +14,7 @@ use std::time::Duration;
 use tauri::webview::{PageLoadEvent, Url};
 use tauri::{DragDropEvent, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
-use crate::commands::{launch_paths, AppState};
+use crate::commands::{launch_paths, AppState, EarlyLaunch};
 use crate::host::Pool;
 
 /// Where the recent files list is stored: the app's data folder. Debug builds only:
@@ -73,16 +73,21 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .manage(update::PendingUpdate::default())
+        // Managed here, not in setup: macOS can send files to open before setup runs.
+        .manage(EarlyLaunch::default())
         .setup(|app| {
             // The PDFium library is bundled as a resource under `pdfium/`.
             let lib_dir = app.path().resource_dir().ok().map(|dir| dir.join("pdfium"));
             app.manage(AppState::new(Pool::new(lib_dir)?, recent_file(app)));
 
-            // Files the OS launched us with (a double-clicked PDF). The UI takes them
-            // with `take_launch_files` once it has loaded.
+            // Files the OS launched us with (a double-clicked PDF): on the command line
+            // (Windows), or in an open-documents event that came before setup (macOS).
+            // The UI takes them with `take_launch_files` once it has loaded.
             let args: Vec<_> = std::env::args_os().collect();
             let cwd = std::env::current_dir().unwrap_or_default();
-            app.state::<AppState>().queue_launch(launch_paths(&args, &cwd));
+            let mut paths = launch_paths(&args, &cwd);
+            paths.extend(app.state::<EarlyLaunch>().take());
+            app.state::<AppState>().queue_launch(paths);
 
             // Debug builds only: pre-grant files listed in NOVAPDF_DEV_OPEN (separated by
             // ';') as if they had been dropped on the window, for scripted UI testing.
@@ -221,8 +226,19 @@ fn file_paths(urls: Vec<Url>) -> Vec<PathBuf> {
 
 /// Grants and queues files the OS asked us to open, then nudges the UI to take them.
 /// The UI also takes the queue once when it loads, so a nudge sent too early is harmless.
-fn queue_launch_and_notify(app: &tauri::AppHandle, paths: Vec<PathBuf>) {
-    if app.try_state::<AppState>().is_some_and(|state| state.queue_launch(paths)) {
+/// Files that come before setup has made `AppState` (macOS cold launch) are held in
+/// `EarlyLaunch` for setup to queue. Both run on the main thread, so none slip between.
+fn queue_launch_and_notify<R: tauri::Runtime>(app: &tauri::AppHandle<R>, paths: Vec<PathBuf>) {
+    let queued = match app.try_state::<AppState>() {
+        Some(state) => state.queue_launch(paths),
+        None => {
+            if let Some(early) = app.try_state::<EarlyLaunch>() {
+                early.hold(paths);
+            }
+            false
+        }
+    };
+    if queued {
         let _ = app.emit("launch-files", ());
     }
 }

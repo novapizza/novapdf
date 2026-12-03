@@ -70,6 +70,28 @@ impl Locked {
 /// The most files one launch (or one drop) may hand the app.
 const MAX_OPEN_BATCH: usize = 500;
 
+/// Files macOS asked us to open before `AppState` existed. On a cold launch AppKit
+/// sends the "open documents" event (`RunEvent::Opened`) before the app has finished
+/// launching, so before Tauri runs `setup`, which is where `AppState` is made. This
+/// holder is managed on the builder, so it is there from the first event; `setup`
+/// moves what it holds into the launch queue.
+#[derive(Default)]
+pub struct EarlyLaunch(Mutex<Vec<PathBuf>>);
+
+impl EarlyLaunch {
+    /// Keeps files until `setup` takes them, at most `MAX_OPEN_BATCH`.
+    pub fn hold(&self, paths: Vec<PathBuf>) {
+        let mut held = self.0.lock().unwrap();
+        held.extend(paths);
+        held.truncate(MAX_OPEN_BATCH);
+    }
+
+    /// Hands over everything held, once.
+    pub fn take(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
 /// The files a launch names on its command line. Windows starts `novapdf.exe "<file>"`
 /// when the user opens a PDF that the app is the default for, and a second launch
 /// forwards its arguments to the running app. `args[0]` is the program; flags are
@@ -188,7 +210,7 @@ impl AppState {
     }
 
     /// Hands the queued launch files to the UI, once.
-    fn take_launch(&self) -> Vec<String> {
+    pub(crate) fn take_launch(&self) -> Vec<String> {
         std::mem::take(&mut *self.launch.lock().unwrap())
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -203,7 +225,7 @@ impl AppState {
         }
     }
 
-    fn take_grant(&self, path: &Path) -> bool {
+    pub(crate) fn take_grant(&self, path: &Path) -> bool {
         self.grants.lock().unwrap().remove(path)
     }
 }

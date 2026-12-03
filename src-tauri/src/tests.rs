@@ -72,3 +72,36 @@ fn opened_urls_keep_only_local_files() {
     let expected = if cfg!(windows) { r"C:\docs\a b.pdf" } else { "/docs/a b.pdf" };
     assert_eq!(file_paths(urls), vec![PathBuf::from(expected)]);
 }
+
+// ---------- files the OS asks us to open ----------
+
+#[test]
+fn files_opened_before_setup_are_held_and_queued_once_setup_runs() {
+    // macOS cold launch: the open-documents event comes before setup has made AppState.
+    let app = tauri::test::mock_builder()
+        .manage(EarlyLaunch::default())
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let handle = app.handle();
+    let a = PathBuf::from("/Users/me/a.pdf");
+    let b = PathBuf::from("/Users/me/b.pdf");
+    queue_launch_and_notify(handle, vec![a.clone()]);
+    queue_launch_and_notify(handle, Vec::new());
+
+    // What setup does once AppState exists.
+    handle.manage(AppState::new(Pool::new(None).unwrap(), None));
+    let held = handle.state::<EarlyLaunch>().take();
+    assert_eq!(held, vec![a.clone()], "the early file was kept, not dropped");
+    assert!(handle.state::<AppState>().queue_launch(held));
+    assert!(handle.state::<EarlyLaunch>().take().is_empty(), "held files are handed over once");
+
+    // While the app runs, files go straight to the queue.
+    queue_launch_and_notify(handle, vec![b.clone()]);
+    assert!(handle.state::<EarlyLaunch>().take().is_empty());
+    let state = handle.state::<AppState>();
+    assert_eq!(state.take_launch(), vec![a.to_string_lossy(), b.to_string_lossy()]);
+    // Both are granted, so the UI can open them through open_dropped.
+    assert!(state.take_grant(&a));
+    assert!(state.take_grant(&b));
+}
+
