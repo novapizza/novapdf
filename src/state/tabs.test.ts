@@ -26,6 +26,19 @@ describe("tabs", () => {
     expect(tabsReducer(again, { type: "open", doc: doc(1, 2) })).toBe(again);
   });
 
+  it("opening with replace puts the new tab in the old one's place", () => {
+    const s = openAll(1, 2, 3);
+    const next = tabsReducer(s, { type: "open", doc: doc(4, 1), replace: s.tabs[1].id });
+    expect(titles(next)).toEqual(["doc1.pdf", "doc4.pdf", "doc3.pdf"]);
+    expect(activeTab(next)!.docId).toBe(4);
+    // A tab that is not there: the new one is added at the end.
+    expect(titles(tabsReducer(s, { type: "open", doc: doc(5, 1), replace: "nope" }))).toEqual(["doc1.pdf", "doc2.pdf", "doc3.pdf", "doc5.pdf"]);
+    // A file already open switches to its tab and replaces nothing.
+    const again = tabsReducer(s, { type: "open", doc: doc(1, 2), replace: s.tabs[2].id });
+    expect(titles(again)).toEqual(["doc1.pdf", "doc2.pdf", "doc3.pdf"]);
+    expect(activeTab(again)!.docId).toBe(1);
+  });
+
   it("a document with no pages opens with no current page", () => {
     const s = tabsReducer(initialTabs, { type: "open", doc: doc(1, 0) });
     expect(activeTab(s)!.currentPageId).toBeNull();

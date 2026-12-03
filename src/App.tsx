@@ -32,12 +32,20 @@ import { Icon } from "./components/Icon";
 import { useTheme } from "./lib/theme";
 import { UPDATE_CHECK_INTERVAL_MS, useAutoUpdate } from "./lib/autoUpdate";
 import { APP_NAME } from "./lib/brand";
-import { Library, ModeSwitch, type Section, SettingsMenu, paperName } from "./components/Shell";
+import { Library, ModeSwitch, type Section, paperName } from "./components/Shell";
+import { SettingsDialog } from "./components/SettingsDialog";
+import { usePrefs } from "./lib/prefs";
+import { loadAuthor, saveAuthor } from "./lib/annotations";
 import { type Command, CommandPalette } from "./components/CommandPalette";
 import "./App.css";
 
 /** Read and Edit show the whole document as one scroll; Organize ("grid") is the page grid. */
-type Dialog = null | { kind: "watermark" } | { kind: "clean"; text: string; docIds: number[] | null } | { kind: "palette" };
+type Dialog =
+  | null
+  | { kind: "watermark" }
+  | { kind: "clean"; text: string; docIds: number[] | null }
+  | { kind: "palette" }
+  | { kind: "settings" };
 
 let toastId = 0;
 
@@ -70,7 +78,18 @@ export default function App() {
   const [annotStyle, setAnnotStyle] = useState<AnnotStyle>(DEFAULT_ANNOT_STYLE);
   const docMode = section === "read" || section === "edit" ? section : null;
   const [thumbWidth, setThumbWidth] = useState(170);
-  const [sanitize, setSanitize] = useState(true);
+  /** Preferences from the Settings dialog (theme, updates and the author name keep their own). */
+  const [prefs, setPrefs] = usePrefs();
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const sanitize = prefs.sanitize;
+  const setSanitize = (on: boolean) => setPrefs({ sanitize: on });
+  /** The name written on new comments. */
+  const [author, setAuthorState] = useState(loadAuthor);
+  const setAuthor = (name: string) => {
+    setAuthorState(name);
+    saveAuthor(name);
+  };
   /** Recently opened files, from Rust; `null` until loaded. */
   const [recent, setRecent] = useState<RecentView | null>(null);
   const [theme, setTheme] = useTheme();
@@ -172,6 +191,20 @@ export default function App() {
     setAnchor(null);
   }, [tabId]);
 
+  /** Frees the documents `gone` used that no tab in `kept` needs (not even through undo). */
+  const releaseDocs = useCallback((gone: Tab[], kept: Tab[], alsoKeep: number[] = []) => {
+    const keep = referencedDocs(kept);
+    for (const d of alsoKeep) keep.add(d);
+    const release = [...referencedDocs(gone)].filter((d) => !keep.has(d));
+    for (const d of release) api.closeDocument(d).catch(() => {});
+    if (release.length)
+      setDocs((prev) => {
+        const next = new Map(prev);
+        for (const d of release) next.delete(d);
+        return next;
+      });
+  }, []);
+
   // ---------- opening ----------
 
   /** "tabs" opens each file in its own tab (or switches to it if it is already
@@ -194,7 +227,7 @@ export default function App() {
         const pages = docs.reduce((n, d) => n + d.pages.length, 0);
         return `${docs.length === 1 ? docs[0].fileName : `${docs.length} files`} (${pages} page${pages === 1 ? "" : "s"})`;
       };
-      if (!inDocument) setSection("read");
+      if (!inDocument) setSection(prefsRef.current.openView);
       if (mode === "merge") {
         if (front) {
           const pages = opened.flatMap(pagesFromDoc);
@@ -208,11 +241,16 @@ export default function App() {
         return;
       }
       const fresh = opened.filter((d) => !tabs.some((t) => t.docId === d.docId && !t.merged));
-      for (const d of opened) tabsDispatch({ type: "open", doc: d });
+      // Settings, "Replace tab": the first new file takes the place of the front tab,
+      // unless that tab has unsaved changes. Further files get tabs of their own.
+      const frontTab = tabs.find((t) => t.id === front);
+      const replaced = prefsRef.current.openIn === "replace" && frontTab && !isDirty(frontTab) && fresh.length ? frontTab : null;
+      for (const d of opened) tabsDispatch({ type: "open", doc: d, replace: replaced && d === fresh[0] ? replaced.id : undefined });
+      if (replaced) releaseDocs([replaced], tabs.filter((t) => t !== replaced), opened.map((d) => d.docId));
       if (fresh.length) notify(`Opened ${count(fresh)}`);
       for (const d of opened) if (!fresh.includes(d)) notify(`${d.fileName} is already open`);
     },
-    [notify, refreshRecent],
+    [notify, refreshRecent, releaseDocs],
   );
 
   /** Sends the password for the first waiting file. A wrong one keeps the dialog open. */
@@ -265,6 +303,26 @@ export default function App() {
     }
   };
 
+  /** Settings, "When the app starts: Last file". Only when the OS gave no file to open. */
+  const startupDone = useRef(false);
+  const reopenLast = useCallback(() => {
+    if (startupDone.current) return;
+    startupDone.current = true;
+    if (prefsRef.current.startup !== "last") return;
+    api.listRecent().then(async (r) => {
+      const last = r.enabled ? r.items[0] : undefined;
+      if (!last || stateRef.current.tabs.length) return;
+      try {
+        setBusy("Opening…");
+        addOutcomes([await api.openRecent(last.id)], "tabs");
+      } catch (e) {
+        notify(errorMessage(e), "error");
+      } finally {
+        setBusy(null);
+      }
+    }, () => {});
+  }, [addOutcomes, notify]);
+
   useEffect(() => {
     // Dropped files, and files the OS launched the app with, open in new tabs. Batches
     // that overlap (a second drop while the first is still opening) are applied in
@@ -289,7 +347,14 @@ export default function App() {
     // Launch files wait in a queue on the Rust side, so none are lost before this
     // listener exists: take whatever is queued now, and again on each nudge.
     const takeLaunch = () =>
-      api.takeLaunchFiles().then(openGranted, (err) => notify(errorMessage(err), "error"));
+      api.takeLaunchFiles().then(
+        (paths) => {
+          openGranted(paths);
+          if (paths.length === 0) reopenLast();
+          else startupDone.current = true;
+        },
+        (err) => notify(errorMessage(err), "error"),
+      );
     const unDrop = listen<string[]>("files-dropped", (e) => openGranted(e.payload));
     const unHover = listen<boolean>("drag-hover", (e) => setDragging(e.payload));
     const unLaunch = listen("launch-files", takeLaunch);
@@ -299,7 +364,7 @@ export default function App() {
       unHover.then((f) => f());
       unLaunch.then((f) => f());
     };
-  }, [addOutcomes, notify]);
+  }, [addOutcomes, notify, reopenLast]);
 
   // Unsaved-changes guard on window close.
   useEffect(() => {
@@ -326,16 +391,7 @@ export default function App() {
     const rest = stateRef.current.tabs.filter((x) => x.id !== id);
     tabsDispatch({ type: "close", id });
     if (rest.length === 0) setSection("library");
-    // Free documents no other tab uses (not even through undo).
-    const keep = referencedDocs(rest);
-    const release = [...referencedDocs([t])].filter((d) => !keep.has(d));
-    for (const d of release) api.closeDocument(d).catch(() => {});
-    if (release.length)
-      setDocs((prev) => {
-        const next = new Map(prev);
-        for (const d of release) next.delete(d);
-        return next;
-      });
+    releaseDocs([t], rest);
   };
 
   /** Clicking a tab brings its document up, also from the Library or another section. */
@@ -512,6 +568,9 @@ export default function App() {
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setDialog({ kind: "palette" });
+      } else if (mod && e.key === ",") {
+        e.preventDefault();
+        setDialog({ kind: "settings" });
       } else if (mod && e.key.toLowerCase() === "s") {
         e.preventDefault();
         save();
@@ -600,7 +659,8 @@ export default function App() {
     { id: "find", title: "Find in document", description: "Search the text of the document", icon: "search", tag: "Action", shortcut: "Ctrl F", run: ifDoc(openFind) },
     { id: "t-light", title: "Use light theme", description: theme === "light" ? "Current theme" : "Switch the interface to light", icon: "sun", tag: "View", run: theme === "light" ? undefined : () => setTheme("light") },
     { id: "t-dark", title: "Use dark theme", description: theme === "dark" ? "Current theme" : "Switch the interface to dark", icon: "moon", tag: "View", run: theme === "dark" ? undefined : () => setTheme("dark") },
-    { id: "t-system", title: "Match system theme", description: theme === "system" ? "Current theme" : "Follow the Windows light/dark setting", icon: "monitor", tag: "View", run: theme === "system" ? undefined : () => setTheme("system") },
+    { id: "t-system", title: "Match system theme", description: theme === "system" ? "Current theme" : "Follow the system light/dark setting", icon: "monitor", tag: "View", run: theme === "system" ? undefined : () => setTheme("system") },
+    { id: "settings", title: "Settings", description: "Startup, opening files, zoom, theme, comments and updates", icon: "sliders", tag: "View", shortcut: "Ctrl ,", run: () => setDialog({ kind: "settings" }) },
     { id: "update-check", title: "Check for updates", description: `Look for a newer version of ${APP_NAME}`, icon: "download", tag: "Action", run: checkForUpdates },
     { id: "update-install", title: update?.downloaded ? `Restart to install ${APP_NAME} ${update.version}` : `Install ${APP_NAME} ${update?.version ?? "update"}`, description: update?.downloaded ? `Install the downloaded update now instead of when ${APP_NAME} quits` : `Download the update and restart ${APP_NAME}`, icon: "download", tag: "Action", run: update ? installUpdate : undefined },
     { id: "update-auto", title: autoUpdate ? "Turn off automatic updates" : "Turn on automatic updates", description: autoUpdate ? "Check for and install updates yourself from this palette" : `Download updates in the background and install them when ${APP_NAME} quits`, icon: "download", tag: "Action", run: toggleAutoUpdate },
@@ -661,14 +721,15 @@ export default function App() {
               <Icon name="redo" />
             </button>
           </div>
-          <SettingsMenu
-            sanitize={sanitize}
-            onSanitize={setSanitize}
-            recentEnabled={recent?.enabled ?? true}
-            onRecentEnabled={(on) => changeRecent(api.setRecentEnabled(on))}
-            theme={theme}
-            onTheme={setTheme}
-          />
+          <button
+            className={`ghost icon-btn${dialog?.kind === "settings" ? " active" : ""}`}
+            onClick={() => setDialog({ kind: "settings" })}
+            aria-label="Settings"
+            aria-haspopup="dialog"
+            title="Settings (Ctrl+,)"
+          >
+            <Icon name="sliders" />
+          </button>
           <button className="secondary" onClick={() => openFiles("tabs")} title="Open PDF (Ctrl+O)">
             <Icon name="folderOpen" size={16} /> Open
           </button>
@@ -798,6 +859,10 @@ export default function App() {
               readTool={readTool}
               annotStyle={annotStyle}
               onReadTool={setReadTool}
+              author={author}
+              onAuthor={setAuthor}
+              zoomPref={prefs.zoom}
+              showStrip={prefs.showStrip}
               pages={ws.pages}
               docs={docs}
               links={ws.links}
@@ -901,6 +966,26 @@ export default function App() {
         />
       )}
       {dialog?.kind === "palette" && <CommandPalette commands={commands} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "settings" && (
+        <SettingsDialog
+          prefs={prefs}
+          onPrefs={setPrefs}
+          theme={theme}
+          onTheme={setTheme}
+          recentEnabled={recent?.enabled ?? true}
+          recentCount={recent?.items.length ?? 0}
+          onRecentEnabled={(on) => changeRecent(api.setRecentEnabled(on))}
+          onClearRecent={() => changeRecent(api.clearRecent())}
+          author={author}
+          onAuthor={setAuthor}
+          autoUpdate={autoUpdate}
+          onAutoUpdate={toggleAutoUpdate}
+          update={update}
+          onCheckUpdates={checkForUpdates}
+          onInstallUpdate={installUpdate}
+          onClose={() => setDialog(null)}
+        />
+      )}
       {locked.length > 0 && (
         <PasswordDialog
           key={locked[0].id}

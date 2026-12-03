@@ -18,7 +18,7 @@ const req = (extra: Partial<RenderRequest> = {}): RenderRequest => ({
 
 describe("api", () => {
   it("passes command names and argument names the Rust side expects", async () => {
-    for (const cmd of ["open_with_dialog", "open_dropped", "take_launch_files", "close_document", "extract_page", "find_watermarks", "save_with_dialog", "layout_text", "list_fonts", "get_outline", "check_update", "download_update", "discard_update", "install_update"]) {
+    for (const cmd of ["open_with_dialog", "open_dropped", "take_launch_files", "close_document", "extract_page", "find_watermarks", "save_with_dialog", "layout_text", "list_fonts", "get_outline", "plugin:app|version", "check_update", "download_update", "discard_update", "install_update"]) {
       tauriMock.handle(cmd, () => "ok");
     }
     await api.openWithDialog();
@@ -33,11 +33,13 @@ describe("api", () => {
     await api.layoutText({ text: "hi", font, size: 12, width: 100 });
     const save = { pages: [], watermark: null, sanitize: true, suggestedName: "x.pdf" };
     await api.saveWithDialog(save);
+    await api.appVersion();
     await api.checkUpdate();
     await api.downloadUpdate();
     await api.discardUpdate();
     await api.installUpdate();
 
+    expect(tauriMock.calls("plugin:app|version")).toHaveLength(1);
     expect(tauriMock.calls("check_update")).toHaveLength(1);
     expect(tauriMock.calls("download_update")).toHaveLength(1);
     expect(tauriMock.calls("discard_update")).toHaveLength(1);
