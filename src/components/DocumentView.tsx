@@ -181,7 +181,9 @@ export function DocumentView(props: DocumentViewProps) {
     const page = geo.sizes[Math.max(0, start)];
     if (!page) return;
     const z = zoomFor(props.zoomPref, geo.scale, page, { width: vw - 2 * PAD, height: vh - 2 * PAD }, PX_PER_PT);
-    setZoom(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, round2(z))));
+    // Not rounded: a hundredth of fit-width is often more than 1% of the printed size,
+    // so a rounded "Actual size" would show 99% or 101%.
+    setZoom(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z)));
   }, [geo, vh]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const pageAt = (y: number) => pageAtIn(geo, y);
