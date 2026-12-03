@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::protocol::{DocId, PageInfo, Request, Response, async_io};
+use crate::protocol::{Converted, DocId, PageInfo, Request, Response, async_io};
 use crate::shared::DocBytes;
 use crate::worker::WORKER_FLAG;
 
@@ -35,6 +35,9 @@ pub const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(180);
 pub const SAVE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Word conversion. Files are at most 25 MB, so a long conversion means a hostile or
+/// pathological file.
+pub const CONVERT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A thumbnail worker is replaced after this many renders, which bounds PDFium's
 /// cache growth while scrolling through very long documents.
@@ -319,6 +322,22 @@ impl Pool {
             }
         }
         result
+    }
+
+    /// Converts a Word file to PDF in a thumbnail worker, so a slow conversion never
+    /// blocks viewing or editing. It runs in a fresh process, so its peak does not add
+    /// to PDFium's caches, and that process is stopped afterwards, which hands the
+    /// converter's memory (fonts, pictures) back to the OS. Returns the checked PDF.
+    pub async fn convert_docx(&self, docx: &[u8]) -> Result<(Converted, Vec<u8>), String> {
+        let mut slot = self.lock(Lane::Background).await;
+        slot.retire();
+        let result = self.exchange(&mut slot, &Request::ConvertDocx, docx, CONVERT_TIMEOUT).await;
+        slot.retire();
+        let (value, pdf) = result?;
+        let converted: Converted =
+            serde_json::from_value(value).map_err(|_| "The Word converter returned an invalid file.".to_string())?;
+        converted.validate(&pdf)?;
+        Ok((converted, pdf))
     }
 
     /// Starts the interactive worker ahead of the first request, so opening the

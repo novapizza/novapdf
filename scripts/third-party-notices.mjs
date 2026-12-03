@@ -3,8 +3,8 @@
 // resource, which is how the MIT/Apache/BSD/ISC/OFL notice requirements are met.
 // PDFium's own licenses ship next to it in pdfium/licenses/ (scripts/fetch-pdfium.mjs).
 //
-// Rust: the normal (non-build, non-dev) dependency graph for all platforms, so
-// one file is right for every installer. npm: the production dependency tree,
+// Rust: the normal (non-build, non-dev) dependency graph for all platforms and all
+// features (Word import is an optional one), so one file is right for every installer. npm: the production dependency tree,
 // which is what Vite bundles into dist/.
 //
 // Each package's own license files are copied verbatim; identical texts are
@@ -42,7 +42,7 @@ function licenseTexts(dir, license, extra = []) {
 
 function rustPackages() {
   const meta = JSON.parse(
-    execFileSync("cargo", ["metadata", "--format-version", "1", "--locked", "--manifest-path", join(root, "src-tauri", "Cargo.toml")], {
+    execFileSync("cargo", ["metadata", "--format-version", "1", "--locked", "--all-features", "--manifest-path", join(root, "src-tauri", "Cargo.toml")], {
       encoding: "utf8",
       maxBuffer: 256 * 1024 * 1024,
     }),

@@ -63,6 +63,8 @@ export function Library(props: {
   dirty: boolean;
   onOpen: () => void;
   onAdd: () => void;
+  /** Converts a Word file to PDF; absent in builds without Word import. */
+  onImportWord?: () => void;
   onShow: (s: Section) => void;
   onWatermark: () => void;
   onClean: () => void;
@@ -86,6 +88,11 @@ export function Library(props: {
             <button className="primary big" onClick={props.onOpen}>
               <Icon name="folderOpen" /> Open PDF…
             </button>
+            {props.onImportWord && (
+              <button className="secondary big" onClick={props.onImportWord}>
+                <Icon name="fileText" /> Import Word file…
+              </button>
+            )}
             <span className="hint">
               <kbd>Ctrl</kbd> <kbd>O</kbd> open · <kbd>Ctrl</kbd> <kbd>K</kbd> commands
             </span>

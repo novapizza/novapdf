@@ -19,7 +19,7 @@
     "test:coverage": "vitest run --coverage",
     "test:e2e": "node scripts/run-e2e.mjs",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "coverage:rust": "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --summary-only --ignore-filename-regex \"(.tests[.]rs|src.(main|host|sandbox)[.]rs|worker.mod[.]rs)$\" --fail-under-lines 80",
+    "coverage:rust": "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --summary-only --ignore-filename-regex \"(.tests[.]rs|src.(main|host|sandbox)[.]rs|worker.mod[.]rs)$\" --fail-under-lines 81",
     "coverage:rust:html": "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --html --ignore-filename-regex \"(.tests[.]rs|src.(main|host|sandbox)[.]rs|worker.mod[.]rs)$\"",
     "test:all": "npm run typecheck && npm run test:coverage && npm run coverage:rust && npm run test:e2e"
   },

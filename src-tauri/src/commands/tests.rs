@@ -95,35 +95,35 @@ fn file_name_of_falls_back_without_a_name() {
     assert_eq!(file_name_of(Path::new("some/dir/..")), "document.pdf");
 }
 
-// ---------- read_pdf ----------
+// ---------- read_document ----------
 
 #[test]
-fn read_pdf_accepts_a_pdf_header() {
+fn read_document_accepts_a_pdf_header() {
     let dir = TempDir::new();
     let p = dir.path("ok.pdf");
     std::fs::write(&p, b"%PDF-1.7\nrest").unwrap();
-    assert_eq!(read_pdf(&p).unwrap(), b"%PDF-1.7\nrest");
+    assert_eq!(read_document(&p).unwrap(), (Kind::Pdf, b"%PDF-1.7\nrest".to_vec()));
 }
 
 #[test]
-fn read_pdf_finds_header_within_first_1024_bytes() {
+fn read_document_finds_header_within_first_1024_bytes() {
     let dir = TempDir::new();
     // Junk before the header is allowed as long as the header ends by byte 1024.
     let mut bytes = vec![b' '; 1019];
     bytes.extend_from_slice(b"%PDF-1.4 tail");
     let p = dir.path("late.pdf");
     std::fs::write(&p, &bytes).unwrap();
-    assert!(read_pdf(&p).is_ok());
+    assert!(read_document(&p).is_ok());
 
     let mut bytes = vec![b' '; 1020];
     bytes.extend_from_slice(b"%PDF-1.4 tail");
     let p = dir.path("too-late.pdf");
     std::fs::write(&p, &bytes).unwrap();
-    assert_eq!(read_pdf(&p).unwrap_err(), "This file is not a PDF.");
+    assert_eq!(read_document(&p).unwrap_err(), NOT_SUPPORTED);
 }
 
 #[test]
-fn read_pdf_rejects_non_pdfs() {
+fn read_document_rejects_non_pdfs() {
     let dir = TempDir::new();
     for (name, bytes) in [
         ("empty.pdf", &b""[..]),
@@ -133,29 +133,107 @@ fn read_pdf_rejects_non_pdfs() {
     ] {
         let p = dir.path(name);
         std::fs::write(&p, bytes).unwrap();
-        assert_eq!(read_pdf(&p).unwrap_err(), "This file is not a PDF.", "{name}");
+        assert_eq!(read_document(&p).unwrap_err(), NOT_SUPPORTED, "{name}");
     }
 }
 
 #[test]
-fn read_pdf_rejects_directories_and_missing_files() {
+fn read_document_rejects_directories_and_missing_files() {
     let dir = TempDir::new();
     let sub = dir.path("folder.pdf");
     std::fs::create_dir(&sub).unwrap();
-    assert_eq!(read_pdf(&sub).unwrap_err(), "Not a regular file.");
-    let err = read_pdf(&dir.path("missing.pdf")).unwrap_err();
+    assert_eq!(read_document(&sub).unwrap_err(), "Not a regular file.");
+    let err = read_document(&dir.path("missing.pdf")).unwrap_err();
     assert!(err.starts_with("Could not read the file:"), "{err}");
 }
 
 #[test]
-fn read_pdf_rejects_files_over_the_size_limit_before_reading() {
+fn read_document_rejects_files_over_the_size_limit_before_reading() {
     let dir = TempDir::new();
     let p = dir.path("huge.pdf");
     let f = std::fs::File::create(&p).unwrap();
     // Extending the length does not write data, so this is fast.
     f.set_len(MAX_FILE_BYTES + 1).unwrap();
     drop(f);
-    assert_eq!(read_pdf(&p).unwrap_err(), "Files larger than 512 MB are not supported.");
+    assert_eq!(read_document(&p).unwrap_err(), "Files larger than 512 MB are not supported.");
+}
+
+// ---------- sniff / Word files ----------
+
+const ZIP: &[u8] = b"PK\x03\x04rest of a zip";
+const OLE: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest";
+
+#[test]
+fn sniff_goes_by_content_not_name() {
+    assert_eq!(sniff(b"%PDF-1.7"), Ok(Kind::Pdf));
+    // A zip that also has a PDF header is a PDF, as it always was.
+    assert_eq!(sniff(b"PK\x03\x04 %PDF-1.4"), Ok(Kind::Pdf));
+    assert_eq!(sniff(b"<html>").unwrap_err(), NOT_SUPPORTED);
+    if cfg!(feature = "docx") {
+        assert_eq!(sniff(ZIP), Ok(Kind::Docx));
+        assert_eq!(sniff(OLE).unwrap_err(), PROTECTED_OR_DOC);
+    } else {
+        assert_eq!(sniff(ZIP).unwrap_err(), "This file is not a PDF.");
+        assert_eq!(sniff(OLE).unwrap_err(), "This file is not a PDF.");
+    }
+}
+
+#[test]
+fn word_files_have_their_own_size_limit() {
+    assert!(check_size(Kind::Docx, MAX_DOCX_BYTES).is_ok());
+    assert_eq!(
+        check_size(Kind::Docx, MAX_DOCX_BYTES + 1).unwrap_err(),
+        "Word files larger than 25 MB are not supported."
+    );
+    assert!(check_size(Kind::Pdf, MAX_DOCX_BYTES + 1).is_ok());
+    assert!(check_size(Kind::Pdf, MAX_FILE_BYTES + 1).is_err());
+}
+
+#[cfg(feature = "docx")]
+#[test]
+fn read_document_reads_a_zip_as_a_word_file_within_10_mb() {
+    let dir = TempDir::new();
+    let p = dir.path("a.docx");
+    std::fs::write(&p, ZIP).unwrap();
+    assert_eq!(read_document(&p).unwrap(), (Kind::Docx, ZIP.to_vec()));
+
+    // Over 25 MB: turned away before the file is read.
+    let big = dir.path("big.docx");
+    let mut f = std::fs::File::create(&big).unwrap();
+    std::io::Write::write_all(&mut f, ZIP).unwrap();
+    f.set_len(MAX_DOCX_BYTES + 1).unwrap();
+    drop(f);
+    assert_eq!(read_document(&big).unwrap_err(), "Word files larger than 25 MB are not supported.");
+
+    let old = dir.path("old.doc");
+    std::fs::write(&old, OLE).unwrap();
+    assert_eq!(read_document(&old).unwrap_err(), PROTECTED_OR_DOC);
+}
+
+#[test]
+fn extensions_are_compared_without_case() {
+    assert!(has_extension(Path::new("a.PDF"), "pdf"));
+    assert!(has_extension(Path::new("a.Docx"), "docx"));
+    assert!(!has_extension(Path::new("a.doc"), "docx"));
+    assert!(!has_extension(Path::new("a"), "pdf"));
+}
+
+#[test]
+fn open_takes_pdfs_and_import_takes_word_files() {
+    // Open: PDFs only, and a Word file is pointed to Import.
+    assert_eq!(accepts(Accept::Pdf, Ok(Kind::Pdf)), Ok(Kind::Pdf));
+    assert_eq!(accepts(Accept::Pdf, Ok(Kind::Docx)).unwrap_err(), USE_IMPORT);
+    assert_eq!(accepts(Accept::Pdf, Err(NOT_SUPPORTED.into())).unwrap_err(), NOT_PDF);
+    // Import: Word files only, and a PDF is pointed to Open.
+    assert_eq!(accepts(Accept::Word, Ok(Kind::Docx)), Ok(Kind::Docx));
+    assert_eq!(accepts(Accept::Word, Ok(Kind::Pdf)).unwrap_err(), USE_OPEN);
+    assert_eq!(accepts(Accept::Word, Err(NOT_SUPPORTED.into())).unwrap_err(), NOT_WORD);
+    // The recent files list: either.
+    assert_eq!(accepts(Accept::Any, Ok(Kind::Pdf)), Ok(Kind::Pdf));
+    assert_eq!(accepts(Accept::Any, Ok(Kind::Docx)), Ok(Kind::Docx));
+    // Other errors pass through unchanged.
+    assert_eq!(accepts(Accept::Pdf, Err("Not a regular file.".into())).unwrap_err(), "Not a regular file.");
+    assert_eq!(accepts(Accept::Any, Err(NOT_SUPPORTED.into())).unwrap_err(), NOT_SUPPORTED);
 }
 
 // ---------- write_atomically ----------
@@ -349,7 +427,7 @@ fn open_outcomes_serialize_as_the_ui_reads_them() {
     assert_eq!(serde_json::to_value(locked).unwrap()["locked"], json!(3));
     let opened = OpenOutcome {
         file_name: "c.pdf".into(),
-        document: Some(OpenedDocument { doc_id: 1, file_name: "c.pdf".into(), pages: vec![], protected: true }),
+        document: Some(OpenedDocument { doc_id: 1, file_name: "c.pdf".into(), pages: vec![], protected: true, converted: None }),
         error: None,
         locked: None,
     };
@@ -465,6 +543,7 @@ fn outcomes_serialize_as_the_ui_expects() {
             file_name: "a.pdf".into(),
             pages: vec![PageInfo { width: 612.0, height: 792.0 }],
             protected: false,
+            converted: None,
         }),
         error: None,
         locked: None,
@@ -474,6 +553,14 @@ fn outcomes_serialize_as_the_ui_expects() {
         json!({"fileName": "a.pdf", "error": null,
                "document": {"docId": 4, "fileName": "a.pdf", "pages": [{"width": 612.0, "height": 792.0}], "protected": false}})
     );
+    let converted = OpenedDocument {
+        doc_id: 5,
+        file_name: "c.docx".into(),
+        pages: vec![],
+        protected: false,
+        converted: Some(Converted { missing_fonts: vec!["Calibri".into()] }),
+    };
+    assert_eq!(serde_json::to_value(&converted).unwrap()["converted"], json!({"missingFonts": ["Calibri"]}));
     let err = OpenOutcome::failed("b.pdf".into(), "nope");
     assert_eq!(
         serde_json::to_value(&err).unwrap(),
@@ -495,8 +582,9 @@ fn open_files_hand_back_the_same_document_while_unchanged() {
     let path = PathBuf::from("C:/docs/a.pdf");
     let stamp: FileStamp = (100, None);
     assert!(files.lookup(&path, stamp).is_none());
-    files.remember(path.clone(), stamp, 7, letter());
-    let (doc_id, pages) = files.lookup(&path, stamp).unwrap();
+    files.remember(path.clone(), stamp, 7, letter(), Kind::Pdf);
+    let (doc_id, pages, kind) = files.lookup(&path, stamp).unwrap();
+    assert_eq!(kind, Kind::Pdf);
     assert_eq!(doc_id, 7);
     assert_eq!(pages.len(), 1);
     // Changed on disk (another size or time): opened afresh.
@@ -507,8 +595,8 @@ fn open_files_hand_back_the_same_document_while_unchanged() {
 #[test]
 fn open_files_forget_a_closed_document() {
     let mut files = OpenFiles::default();
-    files.remember(PathBuf::from("a.pdf"), (1, None), 1, letter());
-    files.remember(PathBuf::from("b.pdf"), (1, None), 2, letter());
+    files.remember(PathBuf::from("a.pdf"), (1, None), 1, letter(), Kind::Pdf);
+    files.remember(PathBuf::from("b.pdf"), (1, None), 2, letter(), Kind::Pdf);
     files.forget(1);
     assert!(files.lookup(&PathBuf::from("a.pdf"), (1, None)).is_none());
     assert!(files.lookup(&PathBuf::from("b.pdf"), (1, None)).is_some());
@@ -553,4 +641,88 @@ fn outlines_from_the_worker_are_checked() {
     let deep = serde_json::json!({ "items": [{ "title": "A", "depth": 99, "pageIndex": null, "y": null, "open": false }], "truncated": false });
     assert!(check_outline(deep).is_err());
     assert!(check_outline(serde_json::json!({ "items": "nope" })).is_err());
+}
+
+// ---------- Open and Import Word file stay apart ----------
+
+fn run<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+}
+
+#[test]
+fn word_import_is_available_only_with_the_feature() {
+    assert_eq!(word_import_available(), cfg!(feature = "docx"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn dev_pick_lists_one_path_per_line() {
+    let dir = TempDir::new();
+    let list = dir.path("pick.txt");
+    std::fs::write(&list, "  C:\\a.docx \n\nC:\\b.docx\n").unwrap();
+    assert_eq!(dev_pick_list(list.as_os_str()), vec![PathBuf::from("C:\\a.docx"), PathBuf::from("C:\\b.docx")]);
+    assert!(dev_pick_list(dir.path("missing.txt").as_os_str()).is_empty());
+}
+
+#[test]
+fn picked_files_are_granted_once_and_capped() {
+    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let picked: Vec<PathBuf> = (0..MAX_OPEN_BATCH + 5).map(|i| PathBuf::from(format!("C:\\w\\{i}.docx"))).collect();
+    let paths = state.grant_picked(picked.clone());
+    assert_eq!(paths.len(), MAX_OPEN_BATCH);
+    assert!(state.take_grant(&picked[0]));
+    assert!(!state.take_grant(&picked[0]), "one-time");
+    assert!(!state.take_grant(&picked[MAX_OPEN_BATCH]), "past the cap: not granted");
+}
+
+#[test]
+fn import_needs_a_grant_and_a_word_file() {
+    let dir = TempDir::new();
+    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let err = |o: OpenOutcome| o.error.unwrap();
+
+    let not_granted = dir.path("a.docx");
+    assert_eq!(err(run(import_word_file(&state, not_granted))), "This file was not picked or dropped.");
+
+    let wrong_ext = dir.path("a.pdf");
+    state.grant(std::slice::from_ref(&wrong_ext));
+    assert_eq!(err(run(import_word_file(&state, wrong_ext))), "Only Word (.docx) files can be imported.");
+
+    // A PDF named .docx is pointed to Open; other content is not a Word file. Neither
+    // reaches the converter.
+    let pdf = dir.path("really-a-pdf.docx");
+    std::fs::write(&pdf, b"%PDF-1.7\n").unwrap();
+    state.grant(std::slice::from_ref(&pdf));
+    assert_eq!(err(run(import_word_file(&state, pdf))), USE_OPEN);
+    let junk = dir.path("junk.docx");
+    std::fs::write(&junk, b"hello").unwrap();
+    state.grant(std::slice::from_ref(&junk));
+    assert_eq!(err(run(import_word_file(&state, junk))), NOT_WORD);
+}
+
+#[test]
+fn open_turns_away_word_files() {
+    let dir = TempDir::new();
+    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let zip = dir.path("letter.pdf");
+    std::fs::write(&zip, b"PK\x03\x04rest").unwrap();
+    let outcome = run(open_path(&state, zip, Accept::Pdf));
+    assert_eq!(outcome.error.unwrap(), if cfg!(feature = "docx") { USE_IMPORT } else { NOT_PDF });
+    assert!(outcome.document.is_none());
+}
+
+#[test]
+fn an_open_word_file_is_still_turned_away_by_open() {
+    // The file is already open (imported): a cache hit must apply the same check.
+    let dir = TempDir::new();
+    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let docx = dir.path("plan.docx");
+    std::fs::write(&docx, b"PK\x03\x04rest").unwrap();
+    let (key, stamp) = identify(&docx).unwrap();
+    state.open_files.lock().unwrap().remember(key, stamp, 9, vec![], Kind::Docx);
+    let outcome = run(open_path(&state, docx.clone(), Accept::Pdf));
+    assert_eq!(outcome.error.unwrap(), USE_IMPORT);
+    // Through the recent list (either kind), it switches to the open document.
+    let outcome = run(open_path(&state, docx, Accept::Any));
+    assert_eq!(outcome.document.unwrap().doc_id, 9);
 }

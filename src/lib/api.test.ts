@@ -18,11 +18,14 @@ const req = (extra: Partial<RenderRequest> = {}): RenderRequest => ({
 
 describe("api", () => {
   it("passes command names and argument names the Rust side expects", async () => {
-    for (const cmd of ["open_with_dialog", "open_dropped", "take_launch_files", "close_document", "extract_page", "find_watermarks", "save_with_dialog", "layout_text", "list_fonts", "get_outline", "plugin:app|version", "check_update", "download_update", "discard_update", "install_update"]) {
+    for (const cmd of ["open_with_dialog", "open_dropped", "word_import_available", "pick_word_files", "import_word", "take_launch_files", "close_document", "extract_page", "find_watermarks", "save_with_dialog", "layout_text", "list_fonts", "get_outline", "plugin:app|version", "check_update", "download_update", "discard_update", "install_update"]) {
       tauriMock.handle(cmd, () => "ok");
     }
     await api.openWithDialog();
     await api.openDropped(["a.pdf"]);
+    await api.wordImportAvailable();
+    await api.pickWordFiles();
+    await api.importWord("a.docx");
     await api.takeLaunchFiles();
     await api.closeDocument(3);
     await api.extractPage(3, 4);
@@ -45,6 +48,9 @@ describe("api", () => {
     expect(tauriMock.calls("discard_update")).toHaveLength(1);
     expect(tauriMock.calls("install_update")).toHaveLength(1);
     expect(tauriMock.calls("open_dropped")).toEqual([{ paths: ["a.pdf"] }]);
+    expect(tauriMock.calls("word_import_available")).toEqual([{}]);
+    expect(tauriMock.calls("pick_word_files")).toEqual([{}]);
+    expect(tauriMock.calls("import_word")).toEqual([{ path: "a.docx" }]);
     expect(tauriMock.calls("take_launch_files")).toEqual([{}]);
     expect(tauriMock.calls("close_document")).toEqual([{ docId: 3 }]);
     expect(tauriMock.calls("extract_page")).toEqual([{ docId: 3, pageIndex: 4 }]);

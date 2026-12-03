@@ -12,9 +12,12 @@
 //             open password PROTECTED.password. Encrypted here by hand, independently
 //             of the app's own encryption code.
 // not-a.pdf   Text with a .pdf name (must be rejected).
+// letter.docx  A two-page Word file (Letter size, a page break between two paragraphs),
+//             see LETTER. A stored zip written by hand, like the PDFs.
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { crc32 } from "node:zlib";
 
 const esc = (s) => s.replace(/[\\()]/g, (c) => `\\${c}`);
 
@@ -126,6 +129,71 @@ function standardSecurity(user, owner) {
 /** protected.pdf: its password, and the heading on its one page. */
 export const PROTECTED = { password: "open sesame", heading: "Confidential Field Report" };
 
+export const LETTER = { page1: "A letter written in Word.", page2: "Its second page, after a page break." };
+
+/** A zip of `[name, text]` entries, stored (not compressed). */
+function buildZip(entries) {
+  const locals = [];
+  const central = [];
+  let offset = 0;
+  for (const [name, text] of entries) {
+    const n = Buffer.from(name, "utf8");
+    const data = Buffer.from(text, "utf8");
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4); // version needed
+    local.writeUInt16LE(0x21, 12); // date: 1980-01-01
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(n.length, 26);
+    locals.push(local, n, data);
+    const dir = Buffer.alloc(46);
+    dir.writeUInt32LE(0x02014b50, 0);
+    dir.writeUInt16LE(20, 4); // version made by
+    dir.writeUInt16LE(20, 6); // version needed
+    dir.writeUInt16LE(0x21, 14);
+    dir.writeUInt32LE(crc, 16);
+    dir.writeUInt32LE(data.length, 20);
+    dir.writeUInt32LE(data.length, 24);
+    dir.writeUInt16LE(n.length, 28);
+    dir.writeUInt32LE(offset, 42);
+    central.push(dir, n);
+    offset += 30 + n.length + data.length;
+  }
+  const dir = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(dir.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, dir, end]);
+}
+
+/** A Word file with one paragraph per page (Letter size, Arial). */
+export function buildDocx(pages) {
+  const w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const run = (text) => `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><w:t>${text}</w:t></w:r>`;
+  const body = pages.map((text, i) => `<w:p>${i ? '<w:r><w:br w:type="page"/></w:r>' : ""}${run(text)}</w:p>`).join("");
+  return buildZip([
+    [
+      "[Content_Types].xml",
+      '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+    ],
+    [
+      "_rels/.rels",
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" ' +
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+    ],
+    ["word/document.xml", `<w:document xmlns:w="${w}"><w:body>${body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:body></w:document>`],
+  ]);
+}
+
 /** Adds the outline objects; returns the outline root's object number. */
 function addOutline(add, objs, items, kids) {
   const root = add(null);
@@ -221,6 +289,7 @@ export function writeFixtures(dir) {
       encrypt: { user: PROTECTED.password, owner: "owner secret" },
     }),
   );
+  writeFileSync(join(dir, "letter.docx"), buildDocx([LETTER.page1, LETTER.page2]));
   return {
     sample: join(dir, "sample.pdf"),
     second: join(dir, "second.pdf"),
@@ -228,6 +297,7 @@ export function writeFixtures(dir) {
     specWatermark: join(dir, "spec-watermark.pdf"),
     outlined: join(dir, "outlined.pdf"),
     protected: join(dir, "protected.pdf"),
+    letter: join(dir, "letter.docx"),
   };
 }
 

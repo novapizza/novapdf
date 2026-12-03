@@ -33,11 +33,24 @@ lopdf = { version = "0.47.0", default-features = false }
 getrandom = "0.4"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
+# Word (.docx) import: the `docx` feature, on by default (`--no-default-features`
+# builds without it). Pinned exactly: the crate is young and its output changes
+# between releases. zip and roxmltree are the
+# versions docxide-pdf already uses, for the worker's pre-check of the file.
+docxide-pdf = { version = "=0.22.0", default-features = false, optional = true }
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+roxmltree = { version = "0.21", optional = true }
 
 [dev-dependencies]
 # Mock runtime, to test event handling (e.g. files to open) against a real AppHandle.
 tauri = { version = "2", features = ["test"] }
 
+
+# Dependencies are optimized in dev builds too: unoptimized image decoding made a Word
+# conversion take 60 s in `tauri dev` (1 s in release), past its 30 s timeout. The app's
+# own crate stays unoptimized, so rebuilds while working on it stay fast.
+[profile.dev.package."*"]
+opt-level = 2
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
@@ -51,3 +64,11 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 
 [target."cfg(target_os = \"macos\")".dependencies]
 libc = "0.2"
+
+[features]
+default = ["docx"]
+docx = ["dep:docxide-pdf", "dep:zip", "dep:roxmltree"]
+
+# The Word import corpus test (tests/worker_process.rs) reads the worker's peak memory.
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

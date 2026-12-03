@@ -37,6 +37,8 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { usePrefs } from "./lib/prefs";
 import { loadAuthor, saveAuthor } from "./lib/annotations";
 import { type Command, CommandPalette } from "./components/CommandPalette";
+import { baseName, convertedNotice, isWordFile, runsByKind } from "./lib/converted";
+import { ConvertingDialog } from "./components/ConvertingDialog";
 import "./App.css";
 
 /** Read and Edit show the whole document as one scroll; Organize ("grid") is the page grid. */
@@ -104,6 +106,12 @@ export default function App() {
   /** Files waiting for a password, in the order they were opened. */
   const [locked, setLocked] = useState<{ id: number; fileName: string; mode: "tabs" | "merge" }[]>([]);
   const [unlock, setUnlock] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
+  /** This build can import Word files (read from Rust once). Drops and launch files wait
+   *  for the answer, so a .docx that arrives first is not sent down the PDF path. */
+  const [wordImport, setWordImport] = useState(false);
+  const wordImportReady = useRef<Promise<boolean>>(Promise.resolve(false));
+  /** The Word file being converted, shown in a dialog until it opens. */
+  const [converting, setConverting] = useState<{ fileName: string; index: number; total: number } | null>(null);
 
   const notify = useCallback((message: string, kind: "info" | "error" = "info") => {
     const id = ++toastId;
@@ -114,6 +122,8 @@ export default function App() {
 
   useEffect(() => {
     api.listFonts().then(setFonts).catch(() => {});
+    wordImportReady.current = api.wordImportAvailable().catch(() => false);
+    wordImportReady.current.then(setWordImport);
   }, []);
 
   /** The list is a convenience: if it cannot be read, the Library simply has none. */
@@ -213,6 +223,10 @@ export default function App() {
   const addOutcomes = useCallback(
     (outcomes: OpenOutcome[], mode: "tabs" | "merge") => {
       for (const o of outcomes) if (o.error) notify(`${o.fileName}: ${o.error}`, "error");
+      for (const o of outcomes) {
+        const c = o.document?.converted;
+        if (c) notify(convertedNotice(o.fileName, c.missingFonts));
+      }
       // Protected files wait for their password; the rest open now.
       const waiting = outcomes.filter((o) => o.locked != null && !o.error);
       if (waiting.length) setLocked((q) => [...q, ...waiting.map((o) => ({ id: o.locked!, fileName: o.fileName, mode }))]);
@@ -281,14 +295,72 @@ export default function App() {
     setUnlock({ busy: false, error: null });
   };
 
-  const openRecent = async (id: number) => {
+  /** Runs opening and importing one batch at a time, in the order they were asked for
+   *  (drops, launch files, imports and recent files alike), so tabs appear in that order
+   *  and one batch's dialog or busy label is never cleared by another. `task` reports
+   *  its own errors. */
+  const enqueue = useCallback((label: string, task: () => Promise<void>) => {
+    const d = drops.current;
+    d.pending += 1;
+    setBusy(label);
+    d.chain = d.chain.then(async () => {
+      try {
+        await task();
+      } finally {
+        d.pending -= 1;
+        if (d.pending === 0) setBusy(null);
+      }
+    });
+    return d.chain;
+  }, []);
+
+  /** Opens a recent file. A Word file is converted again, which can take a while: the
+   *  converting dialog says so. */
+  const openRecentEntry = useCallback(
+    (id: number, fileName: string) => {
+      const word = isWordFile(fileName);
+      return enqueue(word ? "Converting…" : "Opening…", async () => {
+        if (word) setConverting({ fileName, index: 1, total: 1 });
+        try {
+          addOutcomes([await api.openRecent(id)], "tabs");
+        } catch (e) {
+          notify(errorMessage(e), "error");
+        } finally {
+          setConverting(null);
+        }
+      });
+    },
+    [enqueue, addOutcomes, notify],
+  );
+
+  const openRecent = (id: number) => openRecentEntry(id, recent?.items.find((r) => r.id === id)?.fileName ?? "");
+
+  /** Converts granted Word files one at a time, each opening in its own tab as it is done. */
+  const importWordFiles = useCallback(
+    (paths: string[]) =>
+      enqueue("Converting…", async () => {
+        try {
+          for (const [i, path] of paths.entries()) {
+            setConverting({ fileName: baseName(path), index: i + 1, total: paths.length });
+            try {
+              addOutcomes([await api.importWord(path)], "tabs");
+            } catch (err) {
+              notify(`${baseName(path)}: ${errorMessage(err)}`, "error");
+            }
+          }
+        } finally {
+          setConverting(null);
+        }
+      }),
+    [enqueue, addOutcomes, notify],
+  );
+
+  const importWord = async () => {
     try {
-      setBusy("Opening…");
-      addOutcomes([await api.openRecent(id)], "tabs");
+      const paths = await api.pickWordFiles();
+      if (paths.length) await importWordFiles(paths);
     } catch (e) {
       notify(errorMessage(e), "error");
-    } finally {
-      setBusy(null);
     }
   };
 
@@ -309,38 +381,37 @@ export default function App() {
     if (startupDone.current) return;
     startupDone.current = true;
     if (prefsRef.current.startup !== "last") return;
-    api.listRecent().then(async (r) => {
+    api.listRecent().then((r) => {
       const last = r.enabled ? r.items[0] : undefined;
       if (!last || stateRef.current.tabs.length) return;
-      try {
-        setBusy("Opening…");
-        addOutcomes([await api.openRecent(last.id)], "tabs");
-      } catch (e) {
-        notify(errorMessage(e), "error");
-      } finally {
-        setBusy(null);
-      }
+      openRecentEntry(last.id, last.fileName);
     }, () => {});
-  }, [addOutcomes, notify]);
+  }, [openRecentEntry]);
 
   useEffect(() => {
     // Dropped files, and files the OS launched the app with, open in new tabs. Batches
     // that overlap (a second drop while the first is still opening) are applied in
     // arrival order, so tabs appear in that order.
-    const openGranted = (paths: string[]) => {
-      if (paths.length === 0) return;
-      const d = drops.current;
-      d.pending += 1;
-      setBusy("Opening…");
-      const opening = api.openDropped(paths);
-      d.chain = d.chain.then(async () => {
-        try {
-          addOutcomes(await opening, "tabs");
-        } catch (err) {
-          notify(errorMessage(err), "error");
-        } finally {
-          d.pending -= 1;
-          if (d.pending === 0) setBusy(null);
+    const openGranted = (all: string[]) => {
+      if (all.length === 0) return;
+      // Dropped Word files are imported (converted), the rest opened as PDFs. Files of
+      // one kind that came together go together, so tabs keep the order of the drop.
+      // Every call waits on the same promise, so drops stay in the order they came.
+      wordImportReady.current.then((wordOn) => {
+        for (const run of runsByKind(all, (p) => wordOn && isWordFile(p))) {
+          if (run.word) {
+            importWordFiles(run.paths);
+            continue;
+          }
+          // PDFs start opening at once; their tabs still appear in turn.
+          const opening = api.openDropped(run.paths);
+          enqueue("Opening…", async () => {
+            try {
+              addOutcomes(await opening, "tabs");
+            } catch (err) {
+              notify(errorMessage(err), "error");
+            }
+          });
         }
       });
     };
@@ -364,7 +435,7 @@ export default function App() {
       unHover.then((f) => f());
       unLaunch.then((f) => f());
     };
-  }, [addOutcomes, notify, reopenLast]);
+  }, [addOutcomes, notify, importWordFiles, enqueue, reopenLast]);
 
   // Unsaved-changes guard on window close.
   useEffect(() => {
@@ -456,7 +527,7 @@ export default function App() {
   const save = async () => {
     if (!tab || ws.pages.length === 0 || busy) return;
     const savingTab = tab.id; // the user may switch tabs while the dialog is open
-    const suggestedName = tab.title.replace(/\.pdf$/i, "") + "-edited.pdf";
+    const suggestedName = tab.title.replace(/\.(pdf|docx)$/i, "") + "-edited.pdf";
     try {
       setBusy("Saving…");
       const saved = await api.saveWithDialog({
@@ -643,6 +714,9 @@ export default function App() {
     { id: "add", title: hasDoc ? "Merge PDFs into this document" : "Merge PDFs", description: hasDoc ? "Append pages from more files to the current tab" : "Combine several files into one new tab", icon: "merge", tag: "Action", shortcut: "Ctrl ⇧ O", run: () => openFiles("merge") },
     { id: "close", title: "Close tab", description: "Close the current document", icon: "x", tag: "Action", shortcut: "Ctrl W", run: tabId ? () => closeTab(tabId) : undefined },
     { id: "next-tab", title: "Next tab", description: "Switch to the next open document", icon: "chevronRight", tag: "View", shortcut: "Ctrl Tab", run: tabState.tabs.length > 1 ? () => tabsDispatch({ type: "activate", id: neighbourTab(tabState, 1)! }) : undefined },
+    ...(wordImport
+      ? [{ id: "import-word", title: "Import Word file", description: "Convert a Word (.docx) file to PDF and open it in a new tab", icon: "fileText" as const, tag: "Action" as const, run: importWord }]
+      : []),
     { id: "save", title: "Save as new PDF", description: "Write the workspace to a new file", icon: "save", tag: "Action", shortcut: "Ctrl S", run: ifDoc(save) },
     { id: "wm", title: "Add or change the watermark", description: "Text on every page: typeface, size, angle and opacity", icon: "stamp", tag: "Tool", run: ifDoc(openWatermark) },
     { id: "clean", title: "Remove existing watermarks", description: "Scan for tagged watermarks, watermark annotations and matching text", icon: "eraser", tag: "Tool", run: ifDoc(openClean) },
@@ -836,6 +910,7 @@ export default function App() {
               dirty={dirty}
               onOpen={() => openFiles("tabs")}
               onAdd={() => openFiles("merge")}
+              onImportWord={wordImport ? importWord : undefined}
               onShow={navigate}
               onWatermark={openWatermark}
               onClean={openClean}
@@ -966,6 +1041,7 @@ export default function App() {
         />
       )}
       {dialog?.kind === "palette" && <CommandPalette commands={commands} onClose={() => setDialog(null)} />}
+      {converting && <ConvertingDialog {...converting} />}
       {dialog?.kind === "settings" && (
         <SettingsDialog
           prefs={prefs}
@@ -1004,8 +1080,8 @@ export default function App() {
             <span className="tile-icon big">
               <Icon name="upload" size={24} />
             </span>
-            <b>Drop PDFs to open</b>
-            <span>Each file opens in its own tab.</span>
+            <b>{wordImport ? "Drop PDF or Word files" : "Drop PDFs to open"}</b>
+            <span>{wordImport ? "Each file opens in its own tab. Word files are converted to PDF first." : "Each file opens in its own tab."}</span>
           </div>
         </div>
       )}

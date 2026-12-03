@@ -481,3 +481,115 @@ fn sandbox_blocks_writes_reads_network_and_programs() {
     assert!(status.success(), "sandboxed probe reported a failure: {status:?}");
     assert!(!escaped);
 }
+
+// ---------- Word (.docx) import ----------
+
+/// A one-paragraph Word file in Arial.
+#[cfg(feature = "docx")]
+fn sample_docx() -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let parts = [
+        ("[Content_Types].xml", r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#),
+        ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#),
+        ("word/document.xml", r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><w:t>Hello from Word</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:body></w:document>"#),
+    ];
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in parts {
+        w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(data.as_bytes()).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+/// The sandboxed worker converts a Word file and the PDF it makes opens and renders.
+/// It reads installed fonts after sandboxing itself: if the font folders were
+/// blocked, the converter would report Arial as missing and draw Helvetica instead.
+/// (Its PDF keeps font dictionaries in compressed object streams, so the embedded
+/// font cannot be checked by searching the bytes, as for the worker's own saves.)
+#[cfg(feature = "docx")]
+#[test]
+fn sandboxed_worker_converts_word_files() {
+    let mut w = Worker::start();
+    let (r, pdf) = w.ok(json!({"op": "convertDocx"}), &sample_docx());
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert_eq!(r, json!({"missingFonts": []}));
+
+    let (pages, _) = w.ok(json!({"op": "open", "docId": 1}), &pdf);
+    assert_eq!(pages, json!([{"width": 612.0, "height": 792.0}]));
+    let (_, png) = w.ok(
+        json!({"op": "render", "docId": 1, "pageIndex": 0, "width": 200, "format": "png",
+               "edits": null, "watermark": null}),
+        &[],
+    );
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // A bad file is an error, and the worker keeps serving.
+    assert_eq!(w.err(json!({"op": "convertDocx"}), b"not a zip"), "This file is not a Word document.");
+    w.ok(json!({"op": "convertDocx"}), &sample_docx());
+    let _ = w.child.kill();
+}
+
+#[cfg(not(feature = "docx"))]
+#[test]
+fn worker_without_word_import_says_so() {
+    let mut w = Worker::start();
+    assert_eq!(w.err(json!({"op": "convertDocx"}), b"PK\x03\x04"), novapdf_lib::protocol::DOCX_UNSUPPORTED);
+    let _ = w.child.kill();
+}
+
+/// Peak memory of a process, in MB: private (committed) memory, and the working set,
+/// which also counts mapped files.
+#[cfg(all(feature = "docx", windows))]
+fn peak_mb(child: &Child) -> (u64, u64) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: a live process handle we own, and a counters struct of the size given.
+    let ok = unsafe { GetProcessMemoryInfo(child.as_raw_handle() as _, &mut c, c.cb) };
+    if ok == 0 { (0, 0) } else { ((c.PeakPagefileUsage as u64) >> 20, (c.PeakWorkingSetSize as u64) >> 20) }
+}
+
+/// Spike: converts every file listed (one path per line) in `NOVAPDF_DOCX_LIST`,
+/// each in a fresh sandboxed worker as the host does, and writes one CSV row per
+/// file to `NOVAPDF_DOCX_OUT`: size, result, time, the worker's peak memory, pages.
+///
+/// NOVAPDF_DOCX_LIST=list.txt NOVAPDF_DOCX_OUT=out.csv cargo test --features docx \
+///   --test worker_process docx_corpus -- --ignored --nocapture
+#[cfg(all(feature = "docx", windows))]
+#[test]
+#[ignore]
+fn docx_corpus() {
+    use std::time::Instant;
+    let list = std::fs::read_to_string(std::env::var("NOVAPDF_DOCX_LIST").expect("NOVAPDF_DOCX_LIST")).unwrap();
+    let mut out = String::from("bytes,result,convert_ms,peak_private_mb,peak_working_set_mb,pdf_bytes,pages,missing_fonts,message,file\n");
+    for path in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let bytes = std::fs::read(path).unwrap();
+        let mut w = Worker::start();
+        let started = Instant::now();
+        let (resp, pdf) = w.call(json!({"op": "convertDocx"}), &bytes);
+        let ms = started.elapsed().as_millis();
+        let (private, working) = peak_mb(&w.child);
+        let (result, pages, missing, message) = if resp["status"] == "ok" {
+            let missing = resp["result"]["missingFonts"].as_array().map_or(0, Vec::len);
+            let (r, _) = w.call(json!({"op": "open", "docId": 1}), &pdf);
+            match r["result"].as_array() {
+                Some(p) => ("ok", p.len(), missing, String::new()),
+                None => ("pdf-unreadable", 0, missing, r["message"].as_str().unwrap_or("").to_string()),
+            }
+        } else {
+            ("err", 0, 0, resp["message"].as_str().unwrap_or("").to_string())
+        };
+        let _ = w.child.kill();
+        let row = format!(
+            "{},{result},{ms},{private},{working},{},{pages},{missing},\"{}\",\"{}\"\n",
+            bytes.len(),
+            pdf.len(),
+            message.replace('"', "'"),
+            path.replace('"', "'")
+        );
+        eprint!("{row}");
+        out.push_str(&row);
+    }
+    std::fs::write(std::env::var("NOVAPDF_DOCX_OUT").expect("NOVAPDF_DOCX_OUT"), out).unwrap();
+}

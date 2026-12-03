@@ -202,6 +202,8 @@ export interface OpenedDocument {
   pages: PageInfo[];
   /** Opened with a password; a save keeps it. */
   protected?: boolean;
+  /** Converted from a Word file on opening (not set when switching to its open tab). */
+  converted?: { missingFonts: string[] };
 }
 
 export interface OpenOutcome {
