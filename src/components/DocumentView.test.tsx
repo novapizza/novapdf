@@ -254,6 +254,21 @@ describe("DocumentView: reading", () => {
     }
   });
 
+  it("opens at exactly 100% whatever the window width", async () => {
+    // The zoom is kept relative to fit-width; rounding it would land on 99% or 101% for
+    // many widths.
+    try {
+      for (let width = 700; width <= 1700; width += 37) {
+        Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => width });
+        setup({ mode: "read", zoom: "actual" });
+        expect(screen.getByRole("toolbar", { name: "Page and zoom" }), `width ${width}`).toHaveTextContent("100%");
+        cleanup();
+      }
+    } finally {
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 900 });
+    }
+  });
+
   it("starts without the thumbnail strip when Settings says so, and it can still be shown", async () => {
     setup({ mode: "read", strip: false });
     expect(screen.queryByRole("complementary", { name: "Pages" })).not.toBeInTheDocument();
