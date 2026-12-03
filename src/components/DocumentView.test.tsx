@@ -1,13 +1,14 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { useMemo, useReducer, useState } from "react";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { FIND_DELAY_MS, DocumentView } from "./DocumentView";
 import { type Workspace, initialHistory, reducer } from "../state/workspace";
 import type { AnnotInfo, LooseText, NewAnnot, Outline, PageEdits, PageText, TextChars } from "../lib/types";
 import { EMPTY_EDITS } from "../lib/types";
 import { DEFAULT_ANNOT_STYLE, type ReadTool } from "./AnnotationLayer";
-import { clearAnnotCache } from "../lib/annotations";
+import { clearAnnotCache, loadAuthor, saveAuthor } from "../lib/annotations";
+import type { ZoomPref } from "../lib/prefs";
 import { clearCharCache } from "../lib/textSelect";
 import { tauriMock } from "../test/tauri";
 import { JPEG_BYTES, annotInfo, doc, newHighlight, newNote, outlineItem, page, pageText, paragraph } from "../test/fixtures";
@@ -76,6 +77,9 @@ interface Opts {
   outline?: Outline;
   /** Find in document is open. */
   find?: boolean;
+  /** Settings: the zoom the view opens at, and whether the thumbnail strip starts shown. */
+  zoom?: ZoomPref;
+  strip?: boolean;
 }
 
 function setup(opts: Opts = {}) {
@@ -121,6 +125,7 @@ function setup(opts: Opts = {}) {
     const [mode, setMode] = useState(opts.mode ?? "edit");
     setModeOut = setMode;
     const docs = useMemo(() => new Map([[docId, doc(docId, opts.pages ?? 2)]]), []);
+    const [author, setAuthor] = useState(loadAuthor);
     return (
       <DocumentView
         pages={h.present.pages}
@@ -141,6 +146,13 @@ function setup(opts: Opts = {}) {
         readTool={readTool}
         annotStyle={DEFAULT_ANNOT_STYLE}
         onReadTool={setReadTool}
+        author={author}
+        onAuthor={(name) => {
+          setAuthor(name);
+          saveAuthor(name);
+        }}
+        zoomPref={opts.zoom ?? "width"}
+        showStrip={opts.strip ?? true}
       />
     );
   }
@@ -223,6 +235,30 @@ describe("DocumentView: reading", () => {
     expect(pill).toHaveTextContent("89%");
     fireEvent.wheel(scroll, { deltaY: -100 }); // plain wheel scrolls, does not zoom
     expect(pill).toHaveTextContent("89%");
+  });
+
+  it("opens at the zoom chosen in Settings", async () => {
+    // 100%: the printed size.
+    setup({ mode: "read", zoom: "actual" });
+    expect(screen.getByRole("toolbar", { name: "Page and zoom" })).toHaveTextContent("100%");
+    cleanup();
+    // Fit page in a short window: the whole first page (792 pt tall) fits in 600 - 48 px.
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 600 });
+    try {
+      setup({ mode: "read", zoom: "page" });
+      const pill = screen.getByRole("toolbar", { name: "Page and zoom" });
+      expect(pill).toHaveTextContent("52%");
+      expect(within(pill).getByRole("button", { name: "Fit width" })).toHaveAttribute("aria-pressed", "false");
+    } finally {
+      Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 2000 });
+    }
+  });
+
+  it("starts without the thumbnail strip when Settings says so, and it can still be shown", async () => {
+    setup({ mode: "read", strip: false });
+    expect(screen.queryByRole("complementary", { name: "Pages" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Toggle page thumbnails" }));
+    expect(screen.getByRole("complementary", { name: "Pages" })).toBeInTheDocument();
   });
 
   it("page number box: valid numbers jump, others reset", async () => {

@@ -1,8 +1,7 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import type { DocInfo } from "../state/workspace";
 import type { RecentView } from "../lib/types";
 import { whenOpened } from "../lib/recent";
-import type { ThemePref } from "../lib/theme";
 import { Icon, type IconName } from "./Icon";
 
 /** What the window shows: the Library (home), or one of three views of the document in front. */
@@ -31,104 +30,6 @@ export function ModeSwitch(props: { section: Section; onNavigate: (s: Section) =
           {m.label}
         </button>
       ))}
-    </div>
-  );
-}
-
-const THEMES: { key: ThemePref; label: string }[] = [
-  { key: "system", label: "System" },
-  { key: "light", label: "Light" },
-  { key: "dark", label: "Dark" },
-];
-
-/** The settings button in the top bar and its popover: sanitize on save, and the theme. */
-export function SettingsMenu(props: {
-  sanitize: boolean;
-  onSanitize: (v: boolean) => void;
-  /** Whether opened files are remembered in the Library's recent list. */
-  recentEnabled: boolean;
-  onRecentEnabled: (v: boolean) => void;
-  theme: ThemePref;
-  onTheme: (t: ThemePref) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
-  // Open: a click outside or Esc closes it.
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  return (
-    <div className="settings" ref={box}>
-      <button
-        className={`ghost icon-btn${open ? " active" : ""}`}
-        aria-label="Settings"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        title="Settings"
-        onClick={() => setOpen(!open)}
-      >
-        <Icon name="sliders" />
-      </button>
-      {open && (
-        <div className="settings-pop" role="dialog" aria-label="Settings">
-          <label className="settings-row" title="On save, remove links that run JavaScript or launch files, and embedded media and attachments">
-            <span>
-              <span className="settings-title">Sanitize on save</span>
-              <span className="settings-sub">Remove scripts, media and attachments</span>
-            </span>
-            <input
-              type="checkbox"
-              className="switch"
-              aria-label="Sanitize on save"
-              checked={props.sanitize}
-              onChange={(e) => props.onSanitize(e.target.checked)}
-            />
-          </label>
-          <label className="settings-row" title="Keep a list of files you opened in the Library. Turning it off also clears the list.">
-            <span>
-              <span className="settings-title">Remember recent files</span>
-              <span className="settings-sub">Shown in the Library. Off clears the list</span>
-            </span>
-            <input
-              type="checkbox"
-              className="switch"
-              aria-label="Remember recent files"
-              checked={props.recentEnabled}
-              onChange={(e) => props.onRecentEnabled(e.target.checked)}
-            />
-          </label>
-          <div className="settings-row">
-            <span className="settings-title">Theme</span>
-            <div className="segmented" role="radiogroup" aria-label="Theme">
-              {THEMES.map((t) => (
-                <button
-                  key={t.key}
-                  role="radio"
-                  aria-checked={props.theme === t.key}
-                  className={props.theme === t.key ? "active" : undefined}
-                  onClick={() => props.onTheme(t.key)}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <p className="settings-note">Files are processed on this computer. Nothing is uploaded.</p>
-        </div>
-      )}
     </div>
   );
 }

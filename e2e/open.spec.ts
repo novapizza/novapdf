@@ -143,12 +143,13 @@ test("the view switch moves between reading, organizing and editing", async ({ a
   await expect(page.getByRole("navigation", { name: "Reader tools" })).toBeVisible();
 });
 
-test("settings: sanitize and theme live in the top-bar popover", async ({ app }) => {
+test("settings: sanitize and theme live in the Settings dialog", async ({ app }) => {
   const { page } = app;
-  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
   const settings = page.getByRole("dialog", { name: "Settings" });
   await expect(settings.getByRole("checkbox", { name: "Sanitize on save" })).toBeChecked();
   await expect(settings.getByRole("checkbox", { name: "Remember recent files" })).toBeChecked();
+  await settings.getByRole("navigation", { name: "Settings pages" }).getByRole("button", { name: "Viewing" }).click();
   await settings.getByRole("radio", { name: "Dark" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await settings.getByRole("radio", { name: "Light" }).click();

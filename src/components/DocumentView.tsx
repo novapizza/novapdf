@@ -14,17 +14,16 @@ import {
   splitLink,
 } from "../lib/links";
 import { loadPageText } from "../lib/pageText";
+import { type ZoomPref, zoomFor } from "../lib/prefs";
 import {
   annotBounds,
   cachedPageAnnots,
   deletionSet,
   isNote,
-  loadAuthor,
   moveNote,
   newAnnotId,
   overlapsMarkup,
   pdfDate,
-  saveAuthor,
   visibleAnnots,
 } from "../lib/annotations";
 import { boxToRotated, toUnrotated } from "../lib/textSelect";
@@ -89,6 +88,13 @@ export interface DocumentViewProps {
   readTool: ReadTool;
   annotStyle: AnnotStyle;
   onReadTool: (tool: ReadTool) => void;
+  /** The name written on new comments, and where a change to it goes. */
+  author: string;
+  onAuthor: (name: string) => void;
+  /** How pages are sized when the view opens (Settings). */
+  zoomPref: ZoomPref;
+  /** Whether the thumbnail strip starts out shown (Settings). */
+  showStrip: boolean;
 }
 
 interface LinkDraft {
@@ -118,13 +124,13 @@ export function DocumentView(props: DocumentViewProps) {
   const [editing, setEditing] = useState<{ pageId: string; e: Editing } | null>(null);
   const [pick, setPick] = useState<{ fromPageId: string; para: Paragraph; dir: 1 | -1 } | null>(null);
   const [draft, setDraft] = useState<LinkDraft | null>(null);
-  const [showStrip, setShowStrip] = useState(true);
+  const [showStrip, setShowStrip] = useState(props.showStrip);
   const [stripTab, setStripTab] = useState<StripTab>("pages");
   // Comments (read view).
   const [annotSel, setAnnotSel] = useState<{ pageId: string; ref: AnnotRef } | null>(null);
   const [noteDraft, setNoteDraft] = useState<{ pageId: string; annot: NewAnnot } | null>(null);
   const [textSel, setTextSel] = useState<{ pageId: string; sel: TextSel } | null>(null);
-  const [author, setAuthor] = useState(loadAuthor);
+  const { author } = props;
 
   // ---------- geometry ----------
 
@@ -163,6 +169,20 @@ export function DocumentView(props: DocumentViewProps) {
     const contentW = Math.max(vw, Math.round(maxW * scale) + 2 * PAD);
     return { sizes, scale, tops, heights, total: y - GAP + PAD, contentW };
   }, [pages, docs, editMode, vw, zoom]);
+
+  // The default zoom, once the viewport is measured. Zoom is relative to fit-width,
+  // which is what `geo.scale` is while zoom is still 1.
+  const zoomSet = useRef(props.zoomPref === "width");
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (zoomSet.current || !el || el.clientWidth !== vw || el.clientHeight !== vh) return;
+    zoomSet.current = true;
+    const start = pages.findIndex((p) => p.id === props.initialPageId);
+    const page = geo.sizes[Math.max(0, start)];
+    if (!page) return;
+    const z = zoomFor(props.zoomPref, geo.scale, page, { width: vw - 2 * PAD, height: vh - 2 * PAD }, PX_PER_PT);
+    setZoom(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, round2(z))));
+  }, [geo, vh]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const pageAt = (y: number) => pageAtIn(geo, y);
   const live = useRef({ geo, pages });
@@ -1166,10 +1186,7 @@ export function DocumentView(props: DocumentViewProps) {
                 pages={pages}
                 docs={docs}
                 author={author}
-                onAuthor={(name) => {
-                  setAuthor(name);
-                  saveAuthor(name);
-                }}
+                onAuthor={props.onAuthor}
                 onOpen={openAnnot}
               />
             }

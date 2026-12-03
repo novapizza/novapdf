@@ -21,7 +21,8 @@ export interface Tabs {
 }
 
 export type TabsAction =
-  | { type: "open"; doc: DocInfo }
+  /** With `replace`, the new tab takes that tab's place (it is closed). */
+  | { type: "open"; doc: DocInfo; replace?: string }
   /** One new tab holding the pages of all `docs`, in order. */
   | { type: "openMerged"; docs: DocInfo[] }
   | { type: "activate"; id: string }
@@ -48,7 +49,7 @@ function update(s: Tabs, id: string, f: (t: Tab) => Tab): Tabs {
   return changed ? { ...s, tabs } : s;
 }
 
-function addTab(s: Tabs, docs: DocInfo[]): Tabs {
+function addTab(s: Tabs, docs: DocInfo[], replace?: string): Tabs {
   const pages = docs.flatMap(pagesFromDoc);
   const tab: Tab = {
     id: newTabId(),
@@ -58,7 +59,9 @@ function addTab(s: Tabs, docs: DocInfo[]): Tabs {
     currentPageId: pages[0]?.id ?? null,
   };
   if (docs.length > 1) tab.merged = true;
-  return { tabs: [...s.tabs, tab], active: tab.id };
+  const at = replace ? s.tabs.findIndex((t) => t.id === replace) : -1;
+  const tabs = at < 0 ? [...s.tabs, tab] : s.tabs.map((t, i) => (i === at ? tab : t));
+  return { tabs, active: tab.id };
 }
 
 export function tabsReducer(s: Tabs, a: TabsAction): Tabs {
@@ -67,7 +70,7 @@ export function tabsReducer(s: Tabs, a: TabsAction): Tabs {
       // A file that is already open in a tab switches to that tab.
       const existing = s.tabs.find((t) => t.docId === a.doc.docId && !t.merged);
       if (existing) return existing.id === s.active ? s : { ...s, active: existing.id };
-      return addTab(s, [a.doc]);
+      return addTab(s, [a.doc], a.replace);
     }
     case "openMerged":
       return a.docs.length ? addTab(s, a.docs) : s;

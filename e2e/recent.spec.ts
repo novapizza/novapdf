@@ -98,7 +98,7 @@ test("turning the list off forgets it, and nothing is recorded while off", async
       app.pick([FIXTURES.sample]);
       await page.getByRole("button", { name: /^Open$/ }).click();
       await expect(toast(page, "Opened sample.pdf (3 pages)")).toBeVisible();
-      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
       const remember = page.getByRole("dialog", { name: "Settings" }).getByRole("checkbox", { name: "Remember recent files" });
       await expect(remember).toBeChecked();
       await remember.click();
