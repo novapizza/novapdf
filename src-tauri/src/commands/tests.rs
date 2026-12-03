@@ -479,6 +479,18 @@ fn launch_files_are_granted_and_taken_once() {
     assert!(state.take_grant(&b));
 }
 
+#[test]
+fn early_launch_files_are_capped_and_taken_once() {
+    let early = EarlyLaunch::default();
+    assert!(early.take().is_empty());
+    early.hold(vec![PathBuf::from("/a.pdf")]);
+    early.hold((0..MAX_OPEN_BATCH + 10).map(|i| PathBuf::from(format!("/{i}.pdf"))).collect());
+    let taken = early.take();
+    assert_eq!(taken.len(), MAX_OPEN_BATCH);
+    assert_eq!(taken[0], PathBuf::from("/a.pdf"), "the first files are kept");
+    assert!(early.take().is_empty(), "taken once");
+}
+
 // ---------- argument / result JSON (must match src/lib/api.ts) ----------
 
 #[test]

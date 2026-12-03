@@ -95,6 +95,8 @@ export const api = {
 
   listFonts: () => invoke<string[]>("list_fonts"),
 
+  /** The running app's version (Tauri's app plugin, allowed by `core:default`). */
+  appVersion: () => invoke<string>("plugin:app|version"),
   checkUpdate: () => invoke<UpdateStatus>("check_update"),
   /** Downloads the update the last check found; it installs when the app quits. */
   downloadUpdate: () => invoke<void>("download_update"),

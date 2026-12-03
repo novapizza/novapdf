@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { EmptyNote, Library, ModeSwitch, SettingsMenu, paperName } from "./Shell";
+import { EmptyNote, Library, ModeSwitch, paperName } from "./Shell";
 import { Toasts } from "./Toasts";
 import { Icon } from "./Icon";
 import { doc } from "../test/fixtures";
@@ -37,60 +37,6 @@ describe("ModeSwitch", () => {
     // In the Library no view is checked.
     rerender(<ModeSwitch section="library" onNavigate={onNavigate} />);
     expect(within(view).queryByRole("radio", { checked: true })).not.toBeInTheDocument();
-  });
-});
-
-describe("SettingsMenu", () => {
-  const props = () => ({
-    sanitize: true,
-    onSanitize: vi.fn(),
-    recentEnabled: true,
-    onRecentEnabled: vi.fn(),
-    theme: "system" as const,
-    onTheme: vi.fn(),
-  });
-  const sanitize = () => screen.getByRole("checkbox", { name: "Sanitize on save" });
-  const button = () => screen.getByRole("button", { name: "Settings" });
-  const popover = () => screen.queryByRole("dialog", { name: "Settings" });
-
-  it("opens from the button: sanitize switch and theme", async () => {
-    const p = props();
-    render(<SettingsMenu {...p} />);
-    expect(popover()).not.toBeInTheDocument();
-    expect(button()).toHaveAttribute("aria-expanded", "false");
-    await userEvent.click(button());
-    expect(button()).toHaveAttribute("aria-expanded", "true");
-    expect(sanitize()).toBeChecked();
-    await userEvent.click(sanitize());
-    expect(p.onSanitize).toHaveBeenCalledWith(false);
-    const remember = screen.getByRole("checkbox", { name: "Remember recent files" });
-    expect(remember).toBeChecked();
-    await userEvent.click(remember);
-    expect(p.onRecentEnabled).toHaveBeenCalledWith(false);
-    expect(screen.getByRole("radio", { name: "System" })).toHaveAttribute("aria-checked", "true");
-    await userEvent.click(screen.getByRole("radio", { name: "Dark" }));
-    expect(p.onTheme).toHaveBeenCalledWith("dark");
-    // Using a control inside does not close it; the button does.
-    expect(popover()).toBeInTheDocument();
-    await userEvent.click(button());
-    expect(popover()).not.toBeInTheDocument();
-  });
-
-  it("closes on Esc and on a click outside", async () => {
-    render(
-      <div>
-        <SettingsMenu {...props()} />
-        <p>elsewhere</p>
-      </div>,
-    );
-    await userEvent.click(button());
-    fireEvent.keyDown(document.body, { key: "a" });
-    expect(popover()).toBeInTheDocument();
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(popover()).not.toBeInTheDocument();
-    await userEvent.click(button());
-    await userEvent.click(screen.getByText("elsewhere"));
-    expect(popover()).not.toBeInTheDocument();
   });
 });
 

@@ -37,7 +37,7 @@ const press = (init: KeyboardEventInit) => fireEvent.keyDown(document.activeElem
 const nav = (name: "Read" | "Organize" | "Edit") =>
   userEvent.click(within(screen.getByRole("radiogroup", { name: "View" })).getByRole("radio", { name }));
 const goLibrary = () => userEvent.click(screen.getByRole("button", { name: "Library" }));
-/** Opens the settings popover (sanitize, theme) if it is closed. */
+/** Opens the Settings dialog if it is closed. */
 const openSettings = async () => {
   if (!screen.queryByRole("dialog", { name: "Settings" })) await userEvent.click(screen.getByRole("button", { name: "Settings" }));
 };
@@ -75,7 +75,7 @@ describe("App: start and open", () => {
     expect(screen.getByRole("navigation", { name: "Reader tools" })).toBeInTheDocument();
     expect(status()).toHaveTextContent("Page 1 of 3");
     expect(status()).toHaveTextContent("Letter Portrait");
-    // Sanitize is on by default; the switch is in the settings popover.
+    // Sanitize is on by default; the switch is in the Settings dialog.
     await openSettings();
     expect(screen.getByRole("checkbox", { name: "Sanitize on save" })).toBeChecked();
     expect(document.querySelector(".doc-tab .name")).toHaveTextContent("report.pdf");
@@ -755,6 +755,105 @@ describe("App: recent files", () => {
     });
     await userEvent.click(screen.getByRole("button", { name: /^x\.pdf/ }));
     expect(await screen.findByText("Worker crashed.")).toBeInTheDocument();
+  });
+});
+
+describe("App: settings", () => {
+  const setPrefs = (prefs: Record<string, unknown>) => localStorage.setItem("novapdf.prefs", JSON.stringify(prefs));
+  const settings = () => screen.queryByRole("dialog", { name: "Settings" });
+  const item = (id: number, fileName: string) => ({ id, fileName, folder: "C:\\docs", openedAt: Date.now() });
+
+  it("opens from the top bar, Ctrl+, and the command palette", async () => {
+    render(<App />);
+    await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(settings()).toBeInTheDocument();
+    fireEvent.keyDown(settings()!, { key: "Escape" });
+    expect(settings()).not.toBeInTheDocument();
+    press({ key: ",", ctrlKey: true });
+    expect(settings()).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Close settings" }));
+    press({ key: "k", ctrlKey: true });
+    await userEvent.type(await screen.findByRole("textbox", { name: "Search commands" }), "settings");
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Search commands" }), { key: "Enter" });
+    expect(settings()).toBeInTheDocument();
+  });
+
+  it("sanitize on save is remembered across launches", async () => {
+    const first = render(<App />);
+    await openSettings();
+    await userEvent.click(screen.getByRole("checkbox", { name: "Sanitize on save" }));
+    first.unmount();
+    render(<App />);
+    await openDoc(1);
+    tauriMock.handle("save_with_dialog", () => null);
+    await userEvent.click(screen.getByRole("button", { name: /Save as/ }));
+    await waitFor(() => expect(tauriMock.calls("save_with_dialog")[0].args).toMatchObject({ sanitize: false }));
+  });
+
+  it("files open in the view chosen in Settings", async () => {
+    setPrefs({ openView: "grid" });
+    render(<App />);
+    await openDoc(2);
+    expect(within(screen.getByRole("radiogroup", { name: "View" })).getByRole("radio", { checked: true })).toHaveAccessibleName("Organize");
+  });
+
+  it("Replace tab: a new file takes the place of a clean front tab, never one with unsaved changes", async () => {
+    setPrefs({ openIn: "replace" });
+    render(<App />);
+    const a = await openDoc(2, "a.pdf");
+    await openDoc(2, "b.pdf");
+    expect(tabNames()).toEqual(["b.pdf"]);
+    expect(tauriMock.calls("close_document")).toEqual([{ docId: a.docId }]);
+    // Unsaved changes: the tab stays and the file gets its own.
+    await nav("Organize");
+    press({ key: "r" });
+    expect(status()).toHaveTextContent("Unsaved changes");
+    await openDoc(2, "c.pdf");
+    expect(tabNames()).toEqual(["b.pdf", "c.pdf"]);
+    expect(tauriMock.calls("close_document")).toHaveLength(1);
+  });
+
+  it("Last file: reopens the newest recent file at launch", async () => {
+    setPrefs({ startup: "last" });
+    recentList = { enabled: true, items: [item(7, "last.pdf"), item(3, "older.pdf")] };
+    tauriMock.handle("open_recent", () => opened(doc(nextDoc++, 2, "last.pdf")));
+    render(<App />);
+    expect(await screen.findByText("Opened last.pdf (2 pages)")).toBeInTheDocument();
+    expect(tauriMock.calls("open_recent")).toEqual([{ id: 7 }]);
+    expect(tabNames()).toEqual(["last.pdf"]);
+  });
+
+  it("Last file: not when the OS opened a file, when the list is off, or when the open fails", async () => {
+    setPrefs({ startup: "last" });
+    recentList = { enabled: true, items: [item(7, "last.pdf")] };
+    tauriMock.handle("take_launch_files", () => ["double-clicked.pdf"]);
+    tauriMock.handle("open_dropped", () => [opened(doc(nextDoc++, 1, "double-clicked.pdf"))]);
+    const launched = render(<App />);
+    expect(await screen.findByText("Opened double-clicked.pdf (1 page)")).toBeInTheDocument();
+    expect(tauriMock.calls("open_recent")).toHaveLength(0);
+    launched.unmount();
+
+    tauriMock.handle("take_launch_files", () => []);
+    recentList = { enabled: false, items: [] };
+    const off = render(<App />);
+    await waitFor(() => expect(tauriMock.calls("list_recent").length).toBeGreaterThanOrEqual(4));
+    expect(tauriMock.calls("open_recent")).toHaveLength(0);
+    off.unmount();
+
+    recentList = { enabled: true, items: [item(7, "last.pdf")] };
+    tauriMock.handle("open_recent", () => {
+      throw "Worker crashed.";
+    });
+    render(<App />);
+    expect(await screen.findByText("Worker crashed.")).toBeInTheDocument();
+  });
+
+  it("the comment author name set in Settings is remembered", async () => {
+    render(<App />);
+    await openSettings();
+    await userEvent.click(screen.getByRole("button", { name: /Comments/ }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Your name" }), "Linh");
+    expect(localStorage.getItem("novapdf.author")).toBe("Linh");
   });
 });
 
