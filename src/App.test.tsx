@@ -593,6 +593,50 @@ describe("App: save", () => {
     expect(await screen.findByText("Disk full")).toBeInTheDocument();
   });
 
+  it("compress saves a smaller copy with the level picked and reports the sizes", async () => {
+    render(<App />);
+    const d = await openDoc(1, "Scan.pdf");
+    await nav("Read");
+    tauriMock.handle("save_with_dialog", () => ({
+      path: "C:\\out\\Scan-compressed.pdf",
+      warnings: [],
+      size: 3_100_000,
+      originalSize: 12_400_000,
+    }));
+    await userEvent.click(screen.getByRole("button", { name: /^Compress$/ }));
+    const dialog = screen.getByRole("dialog", { name: "Compress PDF" });
+    await userEvent.click(within(dialog).getByRole("radio", { name: /Smallest file/ }));
+    await userEvent.click(within(dialog).getByRole("button", { name: /Compress and save/ }));
+    expect(await screen.findByText("Saved C:\\out\\Scan-compressed.pdf: 12 MB → 3.1 MB (75% smaller)")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Compress PDF" })).not.toBeInTheDocument();
+    expect(tauriMock.calls("save_with_dialog")).toEqual([
+      {
+        args: {
+          pages: [{ docId: d.docId, pageIndex: 0, rotation: 0, edits: null }],
+          watermark: null,
+          sanitize: true,
+          suggestedName: "Scan-compressed.pdf",
+          compress: "smallest",
+        },
+      },
+    ]);
+  });
+
+  it("compress is in the command palette and the Library; Cancel saves nothing", async () => {
+    render(<App />);
+    await openDoc(1);
+    press({ key: "k", ctrlKey: true });
+    await userEvent.type(await screen.findByRole("textbox", { name: "Search commands" }), "compress pdf");
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Search commands" }), { key: "Enter" });
+    expect(screen.getByRole("dialog", { name: "Compress PDF" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Compress PDF" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Library" }));
+    await userEvent.click(screen.getByRole("button", { name: /Compress PDF/ }));
+    expect(screen.getByRole("dialog", { name: "Compress PDF" })).toBeInTheDocument();
+    expect(tauriMock.calls("save_with_dialog")).toHaveLength(0);
+  });
+
   it("sanitize can be turned off in settings", async () => {
     render(<App />);
     await openDoc(1);
@@ -963,6 +1007,11 @@ describe("App: password-protected files", () => {
     await screen.findByText("Opened secret.pdf (1 page)");
     await userEvent.click(screen.getByRole("button", { name: /Save as/ }));
     expect(await screen.findByText("Saved C:\\out\\secret-edited.pdf. It opens with the same password.")).toBeInTheDocument();
+    // A compressed copy says the same, after its size (here without the original's).
+    tauriMock.handle("save_with_dialog", () => ({ path: "C:\\out\\s.pdf", warnings: [], protected: true, size: 2000 }));
+    await userEvent.click(screen.getByRole("button", { name: /^Compress$/ }));
+    await userEvent.click(screen.getByRole("button", { name: /Compress and save/ }));
+    expect(await screen.findByText("Saved C:\\out\\s.pdf: 2.0 KB. It opens with the same password.")).toBeInTheDocument();
   });
 });
 

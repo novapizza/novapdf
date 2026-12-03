@@ -263,11 +263,11 @@ fn tokenize(s: &[u8]) -> Result<Vec<Op>, String> {
 
 // ---------- interpretation ----------
 
-type M = [f32; 6];
-const IDENTITY: M = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+pub(super) type M = [f32; 6];
+pub(super) const IDENTITY: M = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// `a` then `b`.
-fn mul(a: &M, b: &M) -> M {
+pub(super) fn mul(a: &M, b: &M) -> M {
     [
         a[0] * b[0] + a[1] * b[2],
         a[0] * b[1] + a[1] * b[3],
@@ -524,6 +524,77 @@ pub fn describe_objects(page: &super::pdf::Page) -> Vec<ObjDesc> {
             ObjDesc { kind, origin }
         })
         .collect()
+}
+
+// ---------- XObjects a content stream draws ----------
+
+/// One `Do` operator: the XObject's resource name and the transformation in effect when
+/// it is drawn. An image fills the unit square of that transformation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draw {
+    pub name: Vec<u8>,
+    pub ctm: [f32; 6],
+}
+
+/// Deepest `q` nesting tracked. Deeper saves are counted, not stored, so a hostile
+/// stream of `q`s cannot use much memory.
+const MAX_GSTATE_DEPTH: usize = 4096;
+
+/// Every XObject the content draws, in order, with `start` as the initial transformation.
+pub fn xobject_draws(content: &[u8], start: &[f32; 6]) -> Result<Vec<Draw>, String> {
+    let ops = tokenize(content)?;
+    let mut draws = Vec::new();
+    let mut ctm = *start;
+    let mut stack: Vec<M> = Vec::new();
+    let mut untracked = 0usize;
+    for op in &ops {
+        match op.name.as_slice() {
+            b"q" if stack.len() < MAX_GSTATE_DEPTH => stack.push(ctm),
+            b"q" => untracked += 1,
+            b"Q" if untracked > 0 => untracked -= 1,
+            b"Q" => {
+                if let Some(c) = stack.pop() {
+                    ctm = c;
+                }
+            }
+            b"cm" => {
+                let n = nums(op);
+                if n.len() == 6 {
+                    ctm = mul(&[n[0], n[1], n[2], n[3], n[4], n[5]], &ctm);
+                }
+            }
+            b"Do" => {
+                if let (Some(Operand::Other), Some(&(a, b))) = (op.operands.last(), op.operand_spans.last())
+                    && let Some(name) = decode_name(&content[a..b])
+                {
+                    draws.push(Draw { name, ctm });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(draws)
+}
+
+/// A name token (`/Im#201`) as the bytes of the name (`Im 1`); `None` if it is not a name.
+fn decode_name(token: &[u8]) -> Option<Vec<u8>> {
+    let body = token.strip_prefix(b"/")?;
+    let mut out = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        let hex = body.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (body[i], hex) {
+            (b'#', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Some(out)
 }
 
 // ---------- applying removals to a saved document ----------

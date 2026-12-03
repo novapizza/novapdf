@@ -426,9 +426,27 @@ fn worker_opens_password_protected_files_and_saves_them_protected() {
     let (text, _) = w.ok(json!({"op": "extract", "docId": 2, "pageIndex": 0}), &[]);
     assert!(text["paragraphs"].to_string().contains("Hello worker"));
 
+    // Compressed and encrypted: still opens with the password.
+    let (_, packed) = w.ok(
+        json!({"op": "save", "pages": [{"docId": 1, "pageIndex": 0}], "watermark": null, "sanitize": true,
+               "encrypt": {"password": "open sesame", "key": key}, "compress": "smallest"}),
+        &[],
+    );
+    assert_eq!(w.err(json!({"op": "open", "docId": 4}), &packed), needs);
+    w.ok(json!({"op": "open", "docId": 4, "password": "open sesame"}), &packed);
+    let (text, _) = w.ok(json!({"op": "extract", "docId": 4, "pageIndex": 0}), &[]);
+    assert!(text["paragraphs"].to_string().contains("Hello worker"));
+
     // Without `encrypt`, a save is plain, as before.
     let (_, plain) = w.ok(json!({"op": "save", "pages": [{"docId": 1, "pageIndex": 0}], "watermark": null, "sanitize": true}), &[]);
     w.ok(json!({"op": "open", "docId": 3}), &plain);
+    let (meta, packed) = w.ok(
+        json!({"op": "save", "pages": [{"docId": 1, "pageIndex": 0}], "watermark": null, "sanitize": true, "compress": "lossless"}),
+        &[],
+    );
+    assert_eq!(meta["warnings"], json!([]));
+    assert!(packed.len() <= plain.len());
+    w.ok(json!({"op": "open", "docId": 5}), &packed);
 
     // Bad encryption settings are refused in the worker too.
     assert_eq!(

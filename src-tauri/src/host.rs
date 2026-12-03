@@ -392,6 +392,11 @@ impl Pool {
         killed
     }
 
+    /// The size of an open document's file, in bytes.
+    pub fn size_of(&self, id: DocId) -> Option<u64> {
+        self.docs.read().unwrap().get(&id).map(|b| b.len() as u64)
+    }
+
     /// The password a document was opened with, if it needed one.
     pub fn password_of(&self, id: DocId) -> Option<String> {
         self.passwords.read().unwrap().get(&id).map(|p| p.0.clone())

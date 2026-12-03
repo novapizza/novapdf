@@ -187,6 +187,18 @@ pub enum ImageFormat {
     Png,
 }
 
+/// How hard a save compresses (see `worker/compress.rs`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CompressLevel {
+    /// Pictures stay as they are; only the file's structure is compressed.
+    Lossless,
+    /// Pictures over 150 ppi are shrunk, and pictures are re-encoded as JPEG (quality 75).
+    Balanced,
+    /// Pictures over 96 ppi are shrunk, and pictures are re-encoded as JPEG (quality 60).
+    Smallest,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputPage {
@@ -433,6 +445,9 @@ pub enum Request {
         /// Encrypts the saved file: set when a page comes from a password-protected file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         encrypt: Option<Encrypt>,
+        /// Compresses the saved file (before it is encrypted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compress: Option<CompressLevel>,
     },
     /// Line breaks for text drawn with the given style (no document needed).
     Layout(LayoutArgs),

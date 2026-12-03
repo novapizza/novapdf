@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use novapdf_lib::protocol::{
-    Align, AnnotChange, AnnotShape, FontSpec, ImageFormat, NewAnnot, OutputPage, PageEdits, Point,
+    Align, AnnotChange, AnnotShape, CompressLevel, FontSpec, ImageFormat, NewAnnot, OutputPage, PageEdits, Point,
     Rect, TextBlock, Watermark,
 };
 use novapdf_lib::worker::annots;
+use novapdf_lib::worker::compress;
 use novapdf_lib::worker::edit::{self, Writer};
 use novapdf_lib::worker::extract;
 use novapdf_lib::worker::fonts::Fonts;
@@ -580,6 +581,62 @@ fn full_pipeline() {
     // A document without an outline has none.
     let plain = Doc::load(&lib, comment_pdf()).unwrap();
     assert_eq!(outline::list(&plain), Default::default());
+
+    // ---- 18. Compression: a save of a page with a large picture drawn 2 inches wide is
+    // much smaller, opens in PDFium and draws the picture in the same place.
+    let mut docs = HashMap::new();
+    docs.insert(7, Doc::load(&lib, image_pdf()).unwrap());
+    let page = OutputPage { doc_id: 7, page_index: 0, rotation: 0, edits: None };
+    let saved = edit::save(&lib, &docs, &[page], None, true, &mut fonts).unwrap().bytes;
+    let (small, warning) = compress::compress_checked(&lib, saved.clone(), CompressLevel::Balanced, 1);
+    assert_eq!(warning, None);
+    assert!(small.len() * 5 < saved.len(), "{} -> {}", saved.len(), small.len());
+    let before = Doc::load(&lib, saved.clone()).unwrap();
+    let after = Doc::load(&lib, small).unwrap();
+    let png = |d: &Doc| edit::render(&lib, d, 0, 612, ImageFormat::Png, 0, None, None, &mut Fonts::new()).unwrap();
+    let (b, a) = (ink_box(&png(&before)), ink_box(&png(&after)));
+    assert!((b.0 as i32 - 72).abs() <= 1 && (b.2 as i32 - 216).abs() <= 1, "{b:?}");
+    assert!([(b.0, a.0), (b.1, a.1), (b.2, a.2), (b.3, a.3)].iter().all(|(x, y)| x.abs_diff(*y) <= 1), "{b:?} {a:?}");
+    // A file that cannot be compressed, or a result with the wrong page count, keeps the
+    // save as it was, with a warning.
+    let junk = b"%PDF-1.7
+not really".to_vec();
+    assert_eq!(compress::compress_checked(&lib, junk.clone(), CompressLevel::Lossless, 1), (junk, Some(compress::COMPRESS_FAILED.into())));
+    let (kept, warning) = compress::compress_checked(&lib, saved.clone(), CompressLevel::Lossless, 2);
+    assert_eq!((kept == saved, warning.as_deref()), (true, Some(compress::COMPRESS_FAILED)));
+}
+
+/// A Letter page with a dark 1000-pixel-square picture drawn 2 inches wide at (72, 500).
+fn image_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let mut seed = 7u32;
+    let pixels: Vec<u8> = (0..1000 * 1000 * 3)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((seed >> 16) & 0x3f) as u8
+        })
+        .collect();
+    let image = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 1000, "Height" => 1000,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+        },
+        pixels,
+    ));
+    let content = doc.add_object(Stream::new(dictionary! {}, b"q 144 0 0 144 72 500 cm /Im1 Do Q".to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => image } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
 }
 
 /// Three pages (the third with a CropBox offset from its MediaBox) and an outline:

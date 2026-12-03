@@ -56,6 +56,7 @@ describe("Library", () => {
     onShow: vi.fn(),
     onWatermark: vi.fn(),
     onClean: vi.fn(),
+    onCompress: vi.fn(),
     onOpenRecent: vi.fn(),
     onRemoveRecent: vi.fn(),
     onClearRecent: vi.fn(),
@@ -68,6 +69,7 @@ describe("Library", () => {
     expect(screen.getByText(/Nothing open/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Add watermark/ })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Remove watermarks/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Compress PDF/ })).toBeDisabled();
     // Nothing unbuilt is offered.
     expect(screen.queryByText(/coming soon/i)).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Open a PDF to start/ }));
@@ -95,6 +97,8 @@ describe("Library", () => {
     expect(h.onWatermark).toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: /Remove watermarks/ }));
     expect(h.onClean).toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: /Compress PDF/ }));
+    expect(h.onCompress).toHaveBeenCalled();
     await userEvent.click(screen.getAllByRole("button", { name: "Organize" })[0]);
     expect(h.onShow).toHaveBeenCalledWith("grid");
     await userEvent.click(screen.getAllByRole("button", { name: "Open" })[1]);
