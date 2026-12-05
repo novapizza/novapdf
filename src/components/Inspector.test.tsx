@@ -100,15 +100,16 @@ describe("Inspector: text block", () => {
     expect(p.onUpdateBlock).not.toHaveBeenCalled();
   });
 
-  // KNOWN BUG: Number("") is 0, which clamps to the minimum, so clearing Size and
-  // leaving the field shrinks the text to 1 pt. It should revert to the current size.
-  // `it.fails` passes while the bug exists; when it is fixed this goes red: change it to `it`.
-  it.fails("clearing Size reverts instead of setting 1 pt", () => {
+  it("clearing a field that has no blank meaning reverts it instead of committing 0", () => {
     const p = base();
     render(<Inspector {...p} block={block("b1")} />);
-    const size = screen.getByLabelText("Size") as HTMLInputElement;
-    fireEvent.change(size, { target: { value: "" } });
-    fireEvent.blur(size);
+    for (const label of ["Size", "X (pt)"]) {
+      const field = screen.getByLabelText(label) as HTMLInputElement;
+      const before = field.value;
+      fireEvent.change(field, { target: { value: "  " } });
+      fireEvent.blur(field);
+      expect(field.value).toBe(before);
+    }
     expect(p.onUpdateBlock).not.toHaveBeenCalled();
   });
 

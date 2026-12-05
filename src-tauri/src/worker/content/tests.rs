@@ -238,3 +238,127 @@ fn names_decode_hex_escapes() {
     assert_eq!(decode_name(b"/#zz"), Some(b"#zz".to_vec()));
     assert_eq!(decode_name(b"Im1"), None);
 }
+
+mod watermark_tests {
+    use super::super::*;
+    use std::collections::HashSet;
+
+    fn sections(content: &str, named: &[&str]) -> Vec<bool> {
+        let ops = tokenize(content.as_bytes()).unwrap();
+        let named: HashSet<Vec<u8>> = named.iter().map(|n| n.as_bytes().to_vec()).collect();
+        let inside = watermark_sections(&ops, content.as_bytes(), &named);
+        // Only the painting operators matter: one flag per Tj.
+        ops.iter().zip(inside).filter(|(op, _)| op.name == b"Tj").map(|(_, w)| w).collect()
+    }
+
+    #[test]
+    fn finds_artifact_watermarks_with_a_name_or_a_string_subtype() {
+        let c = "/Artifact << /Type /Pagination /Subtype /Watermark >> BDC BT (a) Tj ET EMC \
+                 /Artifact <</Type(Pagination)/Subtype(Watermark)>> BDC BT (b) Tj ET EMC \
+                 /Artifact << /Subtype /Header >> BDC BT (c) Tj ET EMC \
+                 /Span << /Subtype /Watermark >> BDC BT (d) Tj ET EMC \
+                 /Watermark BMC BT (e) Tj ET EMC \
+                 /Artifact BMC BT (f) Tj ET EMC BT (g) Tj ET";
+        assert_eq!(sections(c, &[]), [true, true, false, false, true, false, false]);
+    }
+
+    #[test]
+    fn reads_hex_escaped_names_and_skips_nested_values() {
+        let c = "/Artifact << /Attached [/Top] /BBox [0 0 1 1] /Sub#74ype /Water#6Dark >> BDC BT (a) Tj ET EMC \
+                 /Artifact << /Watermark /Subtype /Subtype /Header >> BDC BT (b) Tj ET EMC";
+        assert_eq!(sections(c, &[]), [true, false]);
+    }
+
+    #[test]
+    fn named_properties_come_from_the_page_resources() {
+        let c = "/Artifact /MC0 BDC BT (a) Tj ET EMC /Artifact /MC1 BDC BT (b) Tj ET EMC";
+        assert_eq!(sections(c, &["MC0"]), [true, false]);
+    }
+
+    #[test]
+    fn nested_sections_inherit_and_end_at_emc() {
+        let c = "/Artifact << /Subtype /Watermark >> BDC /Span << /Lang (en) >> BDC BT (a) Tj ET EMC BT (b) Tj ET EMC \
+                 BT (c) Tj ET EMC EMC BT (d) Tj ET";
+        assert_eq!(sections(c, &[]), [true, true, false, false]);
+    }
+
+    #[test]
+    fn deep_nesting_is_bounded_but_stays_balanced() {
+        let mut c = String::from("/Watermark BMC ");
+        for _ in 0..MAX_MARK_DEPTH + 10 {
+            c.push_str("/Span BMC ");
+        }
+        c.push_str("BT (a) Tj ET ");
+        for _ in 0..MAX_MARK_DEPTH + 10 {
+            c.push_str("EMC ");
+        }
+        c.push_str("BT (b) Tj ET EMC BT (c) Tj ET");
+        assert_eq!(sections(&c, &[]), [true, true, false]);
+    }
+
+    #[test]
+    fn malformed_dictionaries_are_not_watermarks() {
+        assert!(!dict_is_watermark(b"/Subtype /Watermark"));
+        assert!(!dict_is_watermark(b"<< /Subtype"));
+        assert!(!dict_is_watermark(b"<< /Subtype >>"));
+        assert!(dict_is_watermark(b"<< /Subtype /Watermark >>  "));
+    }
+
+    /// A one-page PDF with the given page /Resources entries and content.
+    fn pdf(resources: &str, content: &str) -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << {resources} >> /Contents 5 0 R >>"),
+            "<< /Subtype /Watermark >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len() + 1),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).into_bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+        for off in offsets {
+            out.extend(format!("{off:010} 00000 n \n").into_bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).into_bytes());
+        out
+    }
+
+    fn text(x: f32, y: f32) -> ObjDesc {
+        ObjDesc { kind: ObjKind::Text, origin: Some((x, y)) }
+    }
+    const PATH: ObjDesc = ObjDesc { kind: ObjKind::Path, origin: None };
+
+    #[test]
+    fn pairs_pdfium_objects_with_their_sections() {
+        let props = "/Properties << /W 4 0 R /D << /Subtype (Watermark) >> /H << /Subtype /Header >> /X 9 >>";
+        let c = "BT 1 0 0 1 72 700 Tm (Body) Tj ET \
+                 /Artifact /W BDC 0 0 10 10 re f BT 1 0 0 1 100 100 Tm (DRAFT) Tj ET EMC \
+                 /Artifact /D BDC BT 1 0 0 1 100 200 Tm (D) Tj ET EMC \
+                 /Artifact /H BDC BT 1 0 0 1 72 760 Tm (Header) Tj ET EMC \
+                 /Artifact << /Subtype /Watermark >> BDC BT 1 0 0 1 100 300 Tm (Inline) Tj ET EMC";
+        let objects = [text(72.0, 700.0), PATH, text(100.0, 100.0), text(100.0, 200.0), text(72.0, 760.0), text(100.0, 300.0)];
+        assert_eq!(watermark_objects(&pdf(props, c), &objects).unwrap(), [false, true, true, true, false, true]);
+    }
+
+    #[test]
+    fn properties_may_be_an_indirect_dictionary_or_missing() {
+        let c = "/Artifact /W BDC BT 1 0 0 1 100 100 Tm (DRAFT) Tj ET EMC";
+        let objects = [text(100.0, 100.0)];
+        assert_eq!(watermark_objects(&pdf("/Properties 4 0 R", c), &objects).unwrap(), [false]);
+        assert_eq!(watermark_objects(&pdf("", c), &objects).unwrap(), [false]);
+    }
+
+    #[test]
+    fn errors_when_the_page_cannot_be_read_or_matched() {
+        let c = "BT 1 0 0 1 72 700 Tm (Body) Tj ET";
+        assert!(watermark_objects(&pdf("", c), &[PATH]).is_err());
+        assert!(watermark_objects(&pdf("", ""), &[]).is_ok());
+        assert!(watermark_objects(b"not a pdf", &[]).is_err());
+        assert!(watermark_objects(&pdf("", "BT (unterminated Tj"), &[]).is_err());
+    }
+}

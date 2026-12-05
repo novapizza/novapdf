@@ -606,7 +606,20 @@ not really".to_vec();
     let (kept, warning) = compress::compress_checked(&lib, saved.clone(), CompressLevel::Lossless, 2);
     assert_eq!((kept == saved, warning.as_deref()), (true, Some(compress::COMPRESS_FAILED)));
 
-    // ---- 19. Font subsetting: text that needs an installed TrueType font embeds only
+    // ---- 19. Watermarks tagged as the PDF spec and Acrobat do, with the name
+    // /Subtype /Watermark (PDFium cannot read name values), inline or through the
+    // /Properties the page inherits. A /Header artifact is not a watermark.
+    let spec = Doc::load(&lib, spec_watermark_pdf()).unwrap();
+    let scan = extract::find_watermarks(&spec, None).unwrap();
+    assert_eq!(scan.marked_objects, 2, "{scan:?}");
+    assert_eq!(scan.pages[0].objects, [1, 2]);
+    let text = extract::extract_page(&spec, 0, &mut fonts).unwrap();
+    let marked: Vec<(&str, bool)> = text.loose.iter().map(|l| (l.text.as_str(), l.watermark_mark)).collect();
+    assert_eq!(marked, [("DRAFT", true), ("SPEC", true)]);
+    let paragraphs: Vec<&str> = text.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(paragraphs, ["Running header", "Body text"]);
+
+    // ---- 20. Font subsetting: text that needs an installed TrueType font embeds only
     // the glyphs used. The page draws exactly as with the whole font, its text reads
     // back the same, and a save through `edit::save` is subset too.
     let text = "Xin chào Việt Nam — tiếng Việt có dấu";
@@ -659,6 +672,49 @@ not really".to_vec();
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(found.iter().all(|(name, mapped)| *mapped && name.as_bytes()[6] == b'+'), "{found:?}");
     assert!(saved.len() * 4 < full.len(), "{} -> {}", full.len(), saved.len());
+}
+
+/// A page with body text, two watermarks tagged with the name /Subtype /Watermark (one
+/// inline, one through /Properties inherited from the page tree) and a header artifact.
+fn spec_watermark_pdf() -> Vec<u8> {
+    let content = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (Body text) Tj ET                    /Artifact << /Type /Pagination /Subtype /Watermark >> BDC                    BT /F1 60 Tf 1 0 0 1 150 400 Tm (DRAFT) Tj ET EMC                    /Artifact /WM BDC BT /F1 60 Tf 1 0 0 1 150 200 Tm (SPEC) Tj ET EMC                    /Artifact /HD BDC BT /F1 10 Tf 1 0 0 1 72 760 Tm (Running header) Tj ET EMC";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /Font << /F1 4 0 R >>          /Properties << /WM << /Type /Pagination /Subtype /Watermark >> /HD << /Type /Pagination /Subtype /Header >> >> >> >>"
+            .to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!("<< /Length {} >>
+stream
+{content}
+endstream", content.len() + 1),
+    ];
+    let mut pdf = b"%PDF-1.7
+".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj
+{o}
+endobj
+", i + 1).into_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref
+0 {}
+0000000000 65535 f 
+", objects.len() + 1).into_bytes());
+    for off in offsets {
+        pdf.extend(format!("{off:010} 00000 n 
+").into_bytes());
+    }
+    pdf.extend(format!("trailer
+<< /Size {} /Root 1 0 R >>
+startxref
+{xref}
+%%EOF
+", objects.len() + 1).into_bytes());
+    pdf
 }
 
 /// A Letter page with a dark 1000-pixel-square picture drawn 2 inches wide at (72, 500).
