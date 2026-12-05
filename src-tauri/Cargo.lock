@@ -2684,6 +2684,7 @@ dependencies = [
  "roxmltree 0.21.2",
  "serde",
  "serde_json",
+ "subsetter",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

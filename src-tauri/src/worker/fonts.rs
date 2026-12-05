@@ -4,7 +4,8 @@
 //! the glyphs a user types) or in formats PDFium cannot re-embed. Instead, a
 //! standard-14 font (Helvetica / Times / Courier) is used when the family matches and
 //! every character is in WinAnsi, so nothing is embedded. Otherwise an installed
-//! TrueType font that covers every character is embedded in full. Only system font
+//! TrueType font that covers every character is embedded (PDFium embeds the whole
+//! file; `subset.rs` cuts it down to the glyphs used when saving). Only system font
 //! files are ever handed to PDFium's font loader.
 
 use std::collections::HashMap;

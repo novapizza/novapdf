@@ -16,6 +16,7 @@ use novapdf_lib::worker::extract;
 use novapdf_lib::worker::fonts::Fonts;
 use novapdf_lib::worker::outline;
 use novapdf_lib::worker::pdf::{Doc, Lib};
+use novapdf_lib::worker::subset;
 
 fn helvetica() -> FontSpec {
     FontSpec { family: "Helvetica".into(), bold: false, italic: false }
@@ -604,6 +605,60 @@ not really".to_vec();
     assert_eq!(compress::compress_checked(&lib, junk.clone(), CompressLevel::Lossless, 1), (junk, Some(compress::COMPRESS_FAILED.into())));
     let (kept, warning) = compress::compress_checked(&lib, saved.clone(), CompressLevel::Lossless, 2);
     assert_eq!((kept == saved, warning.as_deref()), (true, Some(compress::COMPRESS_FAILED)));
+
+    // ---- 19. Font subsetting: text that needs an installed TrueType font embeds only
+    // the glyphs used. The page draws exactly as with the whole font, its text reads
+    // back the same, and a save through `edit::save` is subset too.
+    let text = "Xin chào Việt Nam — tiếng Việt có dấu";
+    let (full, files) = {
+        let doc = Doc::new_empty(&lib).unwrap();
+        let page = doc.new_page(612.0, 792.0).unwrap();
+        let mut w = Writer::new(&doc, &mut fonts);
+        w.apply_edits(&page, &PageEdits { blocks: vec![block("t", 72.0, 100.0, None, text)], ..Default::default() }).unwrap();
+        let files = w.embedded_fonts();
+        drop(w);
+        page.generate_content().unwrap();
+        drop(page);
+        (doc.save().unwrap(), files)
+    };
+    assert_eq!(files.len(), 1, "one TrueType font is embedded");
+    let file_refs: Vec<&[u8]> = files.iter().map(|f| f.as_slice()).collect();
+    let small = subset::subset_checked(&lib, full.clone(), &file_refs, 1);
+    assert!(small.len() * 4 < full.len(), "{} -> {}", full.len(), small.len());
+    let (before, after) = (Doc::load(&lib, full.clone()).unwrap(), Doc::load(&lib, small.clone()).unwrap());
+    let pixels = |d: &Doc| {
+        let png = edit::render(&lib, d, 0, 612, ImageFormat::Png, 0, None, None, &mut Fonts::new()).unwrap();
+        image::load_from_memory(&png).unwrap().to_rgba8().into_raw()
+    };
+    assert!(pixels(&before) == pixels(&after), "the subset page draws differently");
+    let read = |d: &Doc| extract::extract_page(d, 0, &mut Fonts::new()).unwrap().paragraphs[0].text.clone();
+    assert_eq!(read(&after), read(&before));
+    // Not this save's font: left alone.
+    assert_eq!(subset::subset_checked(&lib, full.clone(), &[b"other".as_slice()], 1), full);
+
+    let mut docs = HashMap::new();
+    docs.insert(9, Doc::load(&lib, full.clone()).unwrap());
+    let edits = PageEdits { blocks: vec![block("u", 72.0, 300.0, None, "Đây là một dòng mới")], ..Default::default() };
+    let page = OutputPage { doc_id: 9, page_index: 0, rotation: 0, edits: Some(edits) };
+    let saved = edit::save(&lib, &docs, &[page], None, false, &mut fonts).unwrap().bytes;
+    let fonts_in = |pdf: &[u8]| -> Vec<(String, bool)> {
+        let d = lopdf::Document::load_mem(pdf).unwrap();
+        let mut v: Vec<(String, bool)> = d
+            .objects
+            .values()
+            .filter_map(|o| o.as_dict().ok())
+            .filter(|f| f.get(b"Subtype").and_then(lopdf::Object::as_name).ok() == Some(b"CIDFontType2".as_slice()))
+            .map(|f| (String::from_utf8_lossy(f.get(b"BaseFont").unwrap().as_name().unwrap()).into_owned(), f.get(b"CIDToGIDMap").is_ok()))
+            .collect();
+        v.sort();
+        v
+    };
+    // Both the new text's font and the source page's whole copy of the same file (from a
+    // save without subsetting) are subset, each to the glyphs its own page text uses.
+    let found = fonts_in(&saved);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|(name, mapped)| *mapped && name.as_bytes()[6] == b'+'), "{found:?}");
+    assert!(saved.len() * 4 < full.len(), "{} -> {}", full.len(), saved.len());
 }
 
 /// A Letter page with a dark 1000-pixel-square picture drawn 2 inches wide at (72, 500).

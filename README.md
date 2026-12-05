@@ -80,7 +80,9 @@ edit model (JSON)           restart, doc bytes kept in RAM   stdin/   edit.rs   
 * **Fonts.** Embedded PDF fonts are not reused: they are usually subsets and may not be
   re-embeddable. New text uses a standard-14 font when the family matches and the text is
   WinAnsi (nothing embedded). Otherwise it uses an installed TrueType font that covers every
-  character, embedded in full; Vietnamese, for example, takes this path.
+  character; Vietnamese, for example, takes this path. Saving cuts that font down to the
+  glyphs the pages use (unless its license forbids subsetting), so one line of text adds
+  tens of kilobytes rather than the whole font file.
 
 ## Security model
 
