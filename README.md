@@ -141,6 +141,9 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
   breaks can differ slightly from the original.
 * Text inside Form XObjects, rotated text and invisible OCR text are not editable as
   paragraphs (rotated text can still be deleted).
+* Watermarks added by NovaQuire are tagged `/Artifact` with `/Subtype (Watermark)`, a
+  string: PDFium cannot write the name `/Watermark` that the PDF spec uses. NovaQuire
+  finds both, but other tools may not recognise its watermarks as tagged.
 * Page-level `/AA` actions cannot be removed through PDFium's API. Copied form widgets keep
   their appearance but lose the AcroForm dictionary.
 * Password-protected PDFs: a save keeps the open password (AES-256), but not the

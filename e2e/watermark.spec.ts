@@ -70,12 +70,9 @@ test("untagged watermark text can be found by its text", async ({ app }) => {
   await expect(dialog).toContainText("3 tagged, 0 annotations, 0 matching text.");
 });
 
-// KNOWN BUG (worker/extract.rs has_watermark_mark, worker/edit.rs draw_watermark):
-// /Artifact /Subtype is a *name* in the PDF spec (Acrobat writes /Watermark), but the
-// app only reads it as a string, and writes it as the string (Watermark). So tagged
-// watermarks from other tools are not found. `test.fail` passes while the bug exists;
-// when it is fixed this goes red: change it to `test`.
-test.fail("finds watermarks tagged the way the PDF spec and Acrobat do", async ({ app }) => {
+// /Artifact /Subtype is a *name* in the PDF spec (Acrobat writes /Watermark), which
+// PDFium cannot read; the worker reads those tags from the page content instead.
+test("finds watermarks tagged the way the PDF spec and Acrobat do", async ({ app }) => {
   const { page } = app;
   await app.drop([FIXTURES.specWatermark]);
   await expect(statusBar(page)).toContainText("Page 1 of 1");

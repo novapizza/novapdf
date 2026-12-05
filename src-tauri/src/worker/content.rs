@@ -413,16 +413,9 @@ fn compatible(d: &ObjDesc, e: &Event) -> bool {
     }
 }
 
-/// Removes the objects with the given indices (into `objects`, PDFium's top-level
-/// object list for this page) from the decoded page content.
-pub fn remove_objects(content: &[u8], objects: &[ObjDesc], remove: &[u32]) -> Result<Vec<u8>, String> {
-    if remove.is_empty() {
-        return Ok(content.to_vec());
-    }
-    let ops = tokenize(content)?;
-    let events = interpret(&ops);
-
-    // Pair PDFium's objects with operators, in order.
+/// Pairs PDFium's objects with painting events, in order: `map[i]` is the event of
+/// object `i`.
+fn pair(objects: &[ObjDesc], events: &[Event]) -> Result<Vec<usize>, String> {
     let mut map: Vec<usize> = Vec::with_capacity(objects.len());
     let mut ev = 0;
     for d in objects {
@@ -437,6 +430,18 @@ pub fn remove_objects(content: &[u8], objects: &[ObjDesc], remove: &[u32]) -> Re
             }
         }
     }
+    Ok(map)
+}
+
+/// Removes the objects with the given indices (into `objects`, PDFium's top-level
+/// object list for this page) from the decoded page content.
+pub fn remove_objects(content: &[u8], objects: &[ObjDesc], remove: &[u32]) -> Result<Vec<u8>, String> {
+    if remove.is_empty() {
+        return Ok(content.to_vec());
+    }
+    let ops = tokenize(content)?;
+    let events = interpret(&ops);
+    let map = pair(objects, &events)?;
 
     // Edits as (start, end, replacement), applied back to front.
     let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
@@ -597,6 +602,132 @@ fn decode_name(token: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+// ---------- watermarks tagged with a name ----------
+//
+// The PDF spec (and Acrobat) tags a watermark as `/Artifact << /Subtype /Watermark >>
+// BDC`, the subtype a *name*. PDFium's mark API reads string, integer and blob values
+// only: for a name it can tell that /Subtype is a name, but not which. So for those
+// pages the marked-content sections are read from the content itself.
+
+/// Deepest marked-content nesting tracked; deeper sections count as not watermarks.
+const MAX_MARK_DEPTH: usize = 64;
+/// Most entries read from one marked-content dictionary.
+const MAX_DICT_TOKENS: usize = 256;
+
+/// The top-level tokens of a dictionary (`<< … >>`), each as its bytes: keys and values
+/// alternate.
+fn dict_tokens(dict: &[u8]) -> Vec<&[u8]> {
+    let Some(inner) = dict.strip_prefix(b"<<").and_then(|d| d.trim_ascii_end().strip_suffix(b">>")) else {
+        return Vec::new();
+    };
+    let mut lx = Lexer { s: inner, i: 0 };
+    let mut out = Vec::new();
+    while out.len() < MAX_DICT_TOKENS
+        && let Ok(Some((start, tok))) = lx.next()
+    {
+        if matches!(tok, Tok::Operand(_) | Tok::Keyword(..)) {
+            out.push(&inner[start..lx.i]);
+        }
+    }
+    out
+}
+
+/// A /Subtype value that names a watermark: the name `/Watermark`, or the string
+/// `(Watermark)` that NovaQuire writes (PDFium cannot write names).
+fn is_watermark_subtype(value: &[u8]) -> bool {
+    value == b"(Watermark)" || decode_name(value).as_deref() == Some(b"Watermark".as_slice())
+}
+
+/// Whether an inline marked-content dictionary has `/Subtype /Watermark`.
+fn dict_is_watermark(dict: &[u8]) -> bool {
+    dict_tokens(dict)
+        .chunks(2)
+        .any(|kv| kv.len() == 2 && decode_name(kv[0]).as_deref() == Some(b"Subtype".as_slice()) && is_watermark_subtype(kv[1]))
+}
+
+/// For each operator, whether it is inside a watermark section: `/Watermark` marked
+/// content, or `/Artifact` whose properties have `/Subtype /Watermark`, given inline or
+/// as a name in the page's /Properties (`named` lists those that are watermarks).
+fn watermark_sections(ops: &[Op], content: &[u8], named: &std::collections::HashSet<Vec<u8>>) -> Vec<bool> {
+    let mut stack: Vec<bool> = Vec::new();
+    let mut untracked = 0usize;
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op.name.as_slice() {
+            b"BMC" | b"BDC" => {
+                let token = |k: usize| op.operand_spans.get(k).map(|&(a, b)| &content[a..b]);
+                let watermark = match token(0).and_then(decode_name).as_deref() {
+                    Some(b"Watermark") => true,
+                    Some(b"Artifact") if op.name == b"BDC" => token(1).is_some_and(|props| {
+                        if props.starts_with(b"<<") {
+                            dict_is_watermark(props)
+                        } else {
+                            decode_name(props).is_some_and(|n| named.contains(&n))
+                        }
+                    }),
+                    _ => false,
+                };
+                if stack.len() < MAX_MARK_DEPTH {
+                    stack.push(watermark);
+                } else {
+                    untracked += 1;
+                }
+            }
+            b"EMC" => {
+                if untracked > 0 {
+                    untracked -= 1;
+                } else {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+        out.push(stack.contains(&true));
+    }
+    out
+}
+
+/// Names in a page's /Properties whose dictionary has `/Subtype /Watermark`.
+fn named_watermarks(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> std::collections::HashSet<Vec<u8>> {
+    use lopdf::{Dictionary, Object};
+    let dict = |o: &Object| -> Option<Dictionary> {
+        match o {
+            Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+            Object::Dictionary(d) => Some(d.clone()),
+            _ => None,
+        }
+    };
+    let watermark = |d: &Dictionary| match d.get(b"Subtype") {
+        Ok(Object::Name(n)) => n == b"Watermark",
+        Ok(Object::String(s, _)) => s == b"Watermark",
+        _ => false,
+    };
+    let props = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|p| p.get(b"Resources").ok().and_then(dict))
+        .and_then(|r| r.get(b"Properties").ok().and_then(dict));
+    props
+        .map(|p| p.iter().filter(|(_, v)| dict(v).is_some_and(|d| watermark(&d))).map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Which of PDFium's top-level objects (`objects`) are inside a watermark section of
+/// the first page of `pdf`. `pdf` is a one-page copy of the page written by PDFium, so
+/// it is never encrypted.
+pub fn watermark_objects(pdf: &[u8], objects: &[ObjDesc]) -> Result<Vec<bool>, String> {
+    use lopdf::{Document, LoadOptions};
+    let options = LoadOptions { max_decompressed_size: Some(MAX_PAGE_CONTENT), strict: false, ..Default::default() };
+    let doc = Document::load_mem_with_options(pdf, options).map_err(|e| e.to_string())?;
+    let &page_id = doc.get_pages().get(&1).ok_or("The page copy has no page")?;
+    let content = page_content(&doc, page_id).ok_or("The page content could not be read")?;
+    let ops = tokenize(&content)?;
+    let events = interpret(&ops);
+    let map = pair(objects, &events)?;
+    let inside = watermark_sections(&ops, &content, &named_watermarks(&doc, page_id));
+    Ok(map.iter().map(|&e| inside[events[e].op]).collect())
+}
+
 // ---------- applying removals to a saved document ----------
 
 /// Objects to remove from one page of a saved document.
@@ -619,6 +750,23 @@ pub enum RemovalError {
 /// Most decoded content we read for one page.
 const MAX_PAGE_CONTENT: usize = 256 * 1024 * 1024;
 
+/// A page's decoded content: its streams concatenated (a newline keeps tokens apart).
+/// `None` if a stream cannot be decoded within `MAX_PAGE_CONTENT`, or there is none.
+fn page_content(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Option<Vec<u8>> {
+    let mut content = Vec::new();
+    for id in doc.get_page_contents(page_id) {
+        let remaining = MAX_PAGE_CONTENT.saturating_sub(content.len());
+        let data = doc
+            .get_object(id)
+            .and_then(lopdf::Object::as_stream)
+            .and_then(|s| s.decompressed_content_with_limit(remaining))
+            .ok()?;
+        content.extend_from_slice(&data);
+        content.push(b'\n');
+    }
+    (!content.is_empty()).then_some(content)
+}
+
 /// Replaces the content of each listed page with its content minus the removed
 /// objects. Old content streams are dropped from the file, so removed text is gone
 /// from the saved PDF, not just hidden.
@@ -637,24 +785,8 @@ pub fn apply_removals(pdf: &[u8], removals: &[PageRemoval]) -> Result<Vec<u8>, R
             failed.push(r.page);
             continue;
         };
-        // Concatenate the page's streams (a newline keeps tokens apart).
-        let mut content = Vec::new();
-        let mut ok = true;
-        for id in doc.get_page_contents(page_id) {
-            let remaining = MAX_PAGE_CONTENT.saturating_sub(content.len());
-            match doc.get_object(id).and_then(Object::as_stream).and_then(|s| s.decompressed_content_with_limit(remaining)) {
-                Ok(data) => {
-                    content.extend_from_slice(&data);
-                    content.push(b'\n');
-                }
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        match remove_objects(&content, &r.objects, &r.remove) {
-            Ok(new) if ok && !content.is_empty() => replacements.push((page_id, new)),
+        match page_content(&doc, page_id).map(|c| remove_objects(&c, &r.objects, &r.remove)) {
+            Some(Ok(new)) => replacements.push((page_id, new)),
             _ => failed.push(r.page),
         }
     }

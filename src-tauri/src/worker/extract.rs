@@ -7,7 +7,7 @@ use pdfium_render::prelude::{FPDF_PAGEOBJECT, PdfiumLibraryBindings};
 use super::edit::Writer;
 use super::fonts::{Fonts, guess_from_pdf};
 use super::pdf::{
-    Doc, FPDF_ANNOT_WATERMARK, FPDF_PAGEOBJ_TEXT, FPDF_TEXTRENDERMODE_INVISIBLE, Page, TextPage,
+    Doc, FPDF_ANNOT_WATERMARK, FPDF_OBJECT_NAME, FPDF_PAGEOBJ_TEXT, FPDF_TEXTRENDERMODE_INVISIBLE, Page, TextPage,
     obj_bounds, obj_fill, obj_matrix, read_cstr, read_utf16, read_utf16_out,
 };
 use crate::geometry::Matrix;
@@ -39,8 +39,19 @@ pub struct TextObj {
     pub color: [u8; 3],
 }
 
-pub(crate) fn has_watermark_mark(b: &dyn PdfiumLibraryBindings, obj: FPDF_PAGEOBJECT) -> bool {
+/// What an object's marked-content tags say about it being a watermark.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WatermarkTag {
+    Yes,
+    No,
+    /// Inside `/Artifact` with a *name* as /Subtype (as the PDF spec writes
+    /// `/Watermark`), which PDFium cannot read: see `content::watermark_objects`.
+    NameSubtype,
+}
+
+fn watermark_tag(b: &dyn PdfiumLibraryBindings, obj: FPDF_PAGEOBJECT) -> WatermarkTag {
     let n = unsafe { b.FPDFPageObj_CountMarks(obj) }.clamp(0, 64);
+    let mut tag = WatermarkTag::No;
     for i in 0..n {
         let mark = unsafe { b.FPDFPageObj_GetMark(obj, i as c_ulong) };
         if mark.is_null() {
@@ -51,18 +62,52 @@ pub(crate) fn has_watermark_mark(b: &dyn PdfiumLibraryBindings, obj: FPDF_PAGEOB
         })
         .unwrap_or_default();
         if name == "Watermark" {
-            return true;
+            return WatermarkTag::Yes;
         }
         if name == "Artifact" {
             let sub = read_utf16_out(|buf, len, out| unsafe {
                 b.FPDFPageObjMark_GetParamStringValue(mark, "Subtype", buf, len, out) != 0
             });
             if sub.as_deref() == Some("Watermark") {
-                return true;
+                return WatermarkTag::Yes;
+            }
+            if unsafe { b.FPDFPageObjMark_GetParamValueType(mark, "Subtype") } == FPDF_OBJECT_NAME {
+                tag = WatermarkTag::NameSubtype;
             }
         }
     }
-    false
+    tag
+}
+
+/// For each of the page's first `count` objects, whether it is tagged as a watermark.
+/// Tags with a name subtype are read from a one-page copy of the page, only for pages
+/// that have them; if that copy cannot be read, those objects count as not tagged.
+pub(crate) fn watermark_flags(doc: &Doc, page_index: i32, page: &Page, count: i32) -> Vec<bool> {
+    let b = page.b();
+    let tags: Vec<WatermarkTag> = (0..count)
+        .map(|i| {
+            let obj = page.object(i);
+            if obj.is_null() { WatermarkTag::No } else { watermark_tag(b, obj) }
+        })
+        .collect();
+    let named = tags.contains(&WatermarkTag::NameSubtype).then(|| named_watermarks(doc, page_index, page)).flatten();
+    tags.iter()
+        .enumerate()
+        .map(|(i, &t)| match t {
+            WatermarkTag::Yes => true,
+            WatermarkTag::No => false,
+            WatermarkTag::NameSubtype => named.as_ref().and_then(|n| n.get(i).copied()).unwrap_or(false),
+        })
+        .collect()
+}
+
+/// `content::watermark_objects` for one page, through a one-page copy written by PDFium
+/// (decrypted, and with the page's inherited resources).
+fn named_watermarks(doc: &Doc, page_index: i32, page: &Page) -> Option<Vec<bool>> {
+    let copy = Doc::new_empty(doc.lib).ok()?;
+    copy.import_pages(doc, &[page_index]).ok()?;
+    let bytes = copy.save().ok()?;
+    super::content::watermark_objects(&bytes, &super::content::describe_objects(page)).ok()
 }
 
 /// Maps the odd whitespace PDFs produce (NBSP from font CMaps, en/em spaces, line
@@ -85,6 +130,7 @@ pub(crate) fn read_text_obj(
     display: &Matrix,
     index: i32,
     obj: FPDF_PAGEOBJECT,
+    watermark_mark: bool,
 ) -> Option<TextObj> {
     let b = page.b();
     if unsafe { b.FPDFPageObj_GetType(obj) } != FPDF_PAGEOBJ_TEXT {
@@ -138,7 +184,7 @@ pub(crate) fn read_text_obj(
         upright,
         invisible: unsafe { b.FPDFTextObj_GetTextRenderMode(obj) } == FPDF_TEXTRENDERMODE_INVISIBLE,
         transparent: unsafe { b.FPDFPageObj_HasTransparency(obj) } != 0,
-        watermark_mark: has_watermark_mark(b, obj),
+        watermark_mark,
         font_spec: guess_from_pdf(&font_name, weight, italic_angle, flags),
         font_name,
         font_flags: flags,
@@ -153,6 +199,7 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
     let tp = page.text_page()?;
 
     let count = page.object_count().min(MAX_TEXT_OBJECTS);
+    let watermarks = watermark_flags(doc, page_index, &page, count);
     let mut items = Vec::new();
     let mut loose = Vec::new();
     for i in 0..count {
@@ -160,7 +207,7 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
         if obj.is_null() {
             continue;
         }
-        let Some(t) = read_text_obj(&page, &tp, &display, i, obj) else {
+        let Some(t) = read_text_obj(&page, &tp, &display, i, obj, watermarks[i as usize]) else {
             continue;
         };
         if t.invisible {
@@ -523,18 +570,20 @@ pub fn find_watermarks(doc: &Doc, text: Option<&str>) -> Result<WatermarkScan, S
 
         let display = page.display_matrix();
         let tp = if query.is_some() { Some(page.text_page()?) } else { None };
-        for i in 0..page.object_count().min(MAX_TEXT_OBJECTS) {
+        let count = page.object_count().min(MAX_TEXT_OBJECTS);
+        let watermarks = watermark_flags(doc, page_index, &page, count);
+        for i in 0..count {
             let obj = page.object(i);
             if obj.is_null() {
                 continue;
             }
-            if has_watermark_mark(b, obj) {
+            if watermarks[i as usize] {
                 found.objects.push(i as u32);
                 scan.marked_objects += 1;
                 continue;
             }
             if let (Some(q), Some(tp)) = (&query, &tp)
-                && let Some(t) = read_text_obj(&page, tp, &display, i, obj)
+                && let Some(t) = read_text_obj(&page, tp, &display, i, obj, false)
             {
                 let s = t.text.trim().to_lowercase();
                 let exact = s == *q;
