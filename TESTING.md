@@ -206,7 +206,4 @@ starts, shows the new name in the menu bar and Dock, keeps its settings, and upd
 These tests are marked `it.fails` or `test.fail`. They pass while the bug exists and fail
 once someone fixes it. When that happens, change the marker to `it` or `test`.
 
-| Test | Bug |
-|---|---|
-| `src/components/Inspector.test.tsx`: "clearing Size reverts…" | Clearing the *Size* field and leaving it sets the text to 1 pt. `Number("")` is 0, which is then clamped to the minimum. |
-| `e2e/watermark.spec.ts`: "finds watermarks tagged the way the PDF spec and Acrobat do" | `/Artifact /Subtype` is a name in the PDF spec (`/Watermark`). `has_watermark_mark` only reads it as a string, and `draw_watermark` writes it as the string `(Watermark)`. Tagged watermarks from other tools are not found, and NovaPDF's own tags are not spec-compliant. |
+None at the moment.

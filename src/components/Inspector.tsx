@@ -52,9 +52,12 @@ function NumberField(props: {
   const [text, setText] = useState(props.value == null ? "" : String(props.value));
   useEffect(() => setText(props.value == null ? "" : String(props.value)), [props.value]);
   const commit = () => {
-    if (text.trim() === "" && props.placeholder) return props.onCommit(null);
+    const revert = () => setText(props.value == null ? "" : String(props.value));
+    // A blank field means "none" only where that is allowed (a placeholder says what
+    // none means); elsewhere it reverts, since Number("") is 0.
+    if (text.trim() === "") return props.placeholder ? props.onCommit(null) : revert();
     const n = Number(text);
-    if (!Number.isFinite(n)) return setText(props.value == null ? "" : String(props.value));
+    if (!Number.isFinite(n)) return revert();
     const v = Math.min(props.max, Math.max(props.min, n));
     if (v !== props.value) props.onCommit(v);
     else setText(String(v));
