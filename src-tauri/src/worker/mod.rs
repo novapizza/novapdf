@@ -18,6 +18,7 @@ pub mod extract;
 pub mod fonts;
 pub mod outline;
 pub mod pdf;
+pub mod subset;
 
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter};

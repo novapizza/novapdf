@@ -55,7 +55,8 @@ There are three tiers. One executable is both the app and the worker: `main.rs` 
    - `extract.rs` groups text into lines and then paragraphs
    - `edit.rs` handles layout, text objects, watermark, sanitize and save
    - `content.rs` handles page-object and content handling
-   - `fonts.rs` picks fonts: standard-14 if the text is WinAnsi and the family matches, otherwise an installed TrueType font embedded in full
+   - `fonts.rs` picks fonts: standard-14 if the text is WinAnsi and the family matches, otherwise an installed TrueType font, embedded whole by PDFium
+   - `subset.rs` cuts those embedded fonts down to the glyphs used, at the end of `edit::save`. It adds a `/CIDToGIDMap` from the old glyph ids to the subset's, so content streams, `/W` and `/ToUnicode` stay as they are. It only touches fonts whose file is byte-identical to one the save embedded, and leaves a font whole when any use of it cannot be traced (a reference from outside page font resources, a Form XObject drawn while it is the current font, content that does not parse to the end)
    - `annots.rs` handles comments (annotations): lists the ones in a file, returns character boxes for text selection, changes existing ones in place and creates new ones (notes, highlights, ink)
    - `outline.rs` lists the bookmarks, flat in document order with a depth each. The walk is iterative and bounded (entries, depth, loops), and loads at most `MAX_POSITIONED_PAGES` pages to place bookmarks on their page
    - `docx.rs` converts Word files to PDF with docxide-pdf (the `docx` feature, on by default). `check` reads the zip directory itself first and enforces the limits there (entries, unpacked size, ratio, picture pixels, size of every other part), and `same_directory` makes sure the zip crate docxide-pdf reads with sees the directory those limits were checked on; keep new limits in `check`, not after conversion

@@ -7,7 +7,7 @@ CLAUDE.md (architecture and invariants).
 
 | Feature | Size | Status | Main risk |
 |---|---|---|---|
-| [Compress PDF](#1-compress-pdf) | M | Done (font subsetting still open) | The many image formats inside PDFs |
+| [Compress PDF](#1-compress-pdf) | M | Done, font subsetting included | The many image formats inside PDFs |
 | [Images: insert, replace, delete](#2-images-insert-replace-delete) | M | Proposed | Hostile image files; drawing order of replaced images |
 | [PDF forms](#3-pdf-forms) | L | Proposed | Appearance streams; keeping forms through a save |
 
@@ -72,10 +72,11 @@ The lossless pass:
 
 ### Later
 
-* **Font subsetting.** `fonts.rs` embeds the installed TrueType font in full for edited
-  text. Subsetting it (the `subsetter` crate is already in the lock file through
-  docxide-pdf) would make every edited save smaller, not only compressed ones. It needs
-  care: PDFium writes the font as a CIDFont, so glyph ids must stay as they are.
+* **Font subsetting: done** (`worker/subset.rs`, on every save, not only compressed
+  ones). PDFium writes the font as a CIDFont whose CIDs are glyph ids; the subset keeps
+  the CIDs and adds a `/CIDToGIDMap` to the new glyph ids, so no text is rewritten. One
+  line of Arial text: 590 KB → 37 KB. What is left of that is mostly `/W` and
+  `/ToUnicode`, which still list every glyph of the font; trimming them is possible.
 * Downsampling of soft masks, CMYK pictures and 1-bit scans (CCITT G4 or JBIG2).
 * A "compress on every save" setting.
 

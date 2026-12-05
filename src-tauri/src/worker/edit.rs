@@ -15,6 +15,7 @@ use pdfium_render::prelude::{FPDF_FONT, FPDF_PAGEOBJECT, FS_MATRIX};
 
 use super::annots;
 use super::content;
+use super::subset;
 use super::fonts::{FontSource, Fonts};
 use super::pdf::{
     Doc, FPDF_ANNOT_FILEATTACHMENT, FPDF_ANNOT_LINK, FPDF_ANNOT_MOVIE, FPDF_ANNOT_RICHMEDIA,
@@ -126,11 +127,18 @@ pub struct Writer<'a, 'l> {
     doc: &'a Doc<'l>,
     cache: FontCache<'l>,
     fonts: &'a mut Fonts,
+    /// TrueType files embedded in `doc`, for `subset::subset_checked`.
+    embedded: Vec<std::sync::Arc<Vec<u8>>>,
 }
 
 impl<'a, 'l> Writer<'a, 'l> {
     pub fn new(doc: &'a Doc<'l>, fonts: &'a mut Fonts) -> Self {
-        Self { doc, cache: FontCache::new(doc.lib), fonts }
+        Self { doc, cache: FontCache::new(doc.lib), fonts, embedded: Vec::new() }
+    }
+
+    /// The TrueType font files this writer embedded, each once.
+    pub fn embedded_fonts(&self) -> Vec<std::sync::Arc<Vec<u8>>> {
+        self.embedded.clone()
     }
 
     fn font_for(&mut self, spec: &FontSpec, text: &str) -> Result<(FPDF_FONT, Metrics), String> {
@@ -153,6 +161,9 @@ impl<'a, 'l> Writer<'a, 'l> {
                         1,
                     )
                 })?;
+                if !self.embedded.iter().any(|d| std::sync::Arc::ptr_eq(d, &data)) {
+                    self.embedded.push(data.clone());
+                }
                 Ok((f, Metrics::Ttf { advances: HashMap::new(), data }))
             }
         }
@@ -559,10 +570,16 @@ pub fn save(
     // page byte-for-byte as it was (see `content.rs`). Pages where that cannot be done
     // safely fall back to PDFium removing them, which may disturb the page's layout.
     let mut fallback: HashSet<usize> = HashSet::new();
+    // Fonts embedded whole for new text are cut down to the glyphs used (`subset.rs`).
+    let finish = |bytes: Vec<u8>, embedded: &[std::sync::Arc<Vec<u8>>], fallback: &HashSet<usize>| {
+        let files: Vec<&[u8]> = embedded.iter().map(|d| d.as_slice()).collect();
+        let bytes = if files.is_empty() { bytes } else { subset::subset_checked(lib, bytes, &files, pages.len()) };
+        Saved { bytes, warnings: fallback_warnings(fallback) }
+    };
     for _ in 0..2 {
-        let (bytes, removals) = build(lib, docs, pages, watermark, sanitize, fonts, &fallback)?;
+        let Built { bytes, removals, embedded } = build(lib, docs, pages, watermark, sanitize, fonts, &fallback)?;
         if removals.is_empty() {
-            return Ok(Saved { bytes, warnings: fallback_warnings(&fallback) });
+            return Ok(finish(bytes, &embedded, &fallback));
         }
         match content::apply_removals(&bytes, &removals) {
             Ok(bytes) => {
@@ -571,7 +588,7 @@ pub fn save(
                 if check.page_count() as usize != pages.len() {
                     return Err("The edited file failed a check: page count changed.".into());
                 }
-                return Ok(Saved { bytes, warnings: fallback_warnings(&fallback) });
+                return Ok(finish(bytes, &embedded, &fallback));
             }
             Err(content::RemovalError::Pages(failed)) => fallback.extend(failed),
             Err(content::RemovalError::Document(_)) => fallback.extend(removals.iter().map(|r| r.page)),
@@ -604,7 +621,7 @@ fn build(
     sanitize: bool,
     fonts: &mut Fonts,
     pdfium_removal: &HashSet<usize>,
-) -> Result<(Vec<u8>, Vec<content::PageRemoval>), String> {
+) -> Result<Built, String> {
     // Only catalog-free page copies end up in `out`: document-level JavaScript,
     // OpenAction, embedded files and XFA from the sources are never carried over.
     let out = Doc::new_empty(lib)?;
@@ -623,6 +640,7 @@ fn build(
     }
 
     let mut removals = Vec::new();
+    let embedded;
     {
         let mut writer = Writer::new(&out, fonts);
         for (k, p) in pages.iter().enumerate() {
@@ -662,8 +680,17 @@ fn build(
                 page.generate_content()?;
             }
         }
+        embedded = writer.embedded_fonts();
     }
-    Ok((out.save()?, removals))
+    Ok(Built { bytes: out.save()?, removals, embedded })
+}
+
+/// A save built by PDFium, before removals are applied and fonts subset.
+struct Built {
+    bytes: Vec<u8>,
+    removals: Vec<content::PageRemoval>,
+    /// TrueType files embedded whole for new text (see `subset.rs`).
+    embedded: Vec<std::sync::Arc<Vec<u8>>>,
 }
 
 #[cfg(test)]
