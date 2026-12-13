@@ -3068,3 +3068,45 @@ button.mark-item .icon {
     opacity: 0.6;
   }
 }
+
+/* Print progress: the bar follows the pages rendered. */
+.progress-bar.determinate {
+  animation: none;
+  transition: width 0.2s ease-out;
+}
+
+/* ---------- printing ----------
+   Only the document's pages print, never the app. `lib/print.ts` puts one image per
+   page in #print-root; a print started any other way (the WebView's own menu) comes
+   out blank instead of showing the interface. */
+#print-root {
+  display: none;
+}
+@media print {
+  @page {
+    margin: 0;
+  }
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    background: #fff;
+  }
+  body > :not(#print-root) {
+    display: none !important;
+  }
+  #print-root {
+    display: block;
+  }
+  .print-page {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    object-fit: contain;
+    break-after: page;
+    break-inside: avoid;
+  }
+  .print-page:last-child {
+    break-after: auto;
+  }
+}

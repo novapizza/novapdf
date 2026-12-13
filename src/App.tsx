@@ -41,6 +41,8 @@ import { loadAuthor, saveAuthor } from "./lib/annotations";
 import { type Command, CommandPalette } from "./components/CommandPalette";
 import { baseName, convertedNotice, isWordFile, runsByKind } from "./lib/converted";
 import { ConvertingDialog } from "./components/ConvertingDialog";
+import { PrintingDialog } from "./components/PrintingDialog";
+import { PrintCanceled, type PrintPage, printPages, renderForPrint } from "./lib/print";
 import "./App.css";
 
 /** Read and Edit show the whole document as one scroll; Organize ("grid") is the page grid. */
@@ -115,6 +117,9 @@ export default function App() {
   const wordImportReady = useRef<Promise<boolean>>(Promise.resolve(false));
   /** The Word file being converted, shown in a dialog until it opens. */
   const [converting, setConverting] = useState<{ fileName: string; index: number; total: number } | null>(null);
+  /** Pages rendered for printing so far, while the print is being prepared. */
+  const [printing, setPrinting] = useState<{ done: number; total: number } | null>(null);
+  const printAbort = useRef<AbortController | null>(null);
 
   const notify = useCallback((message: string, kind: "info" | "error" = "info") => {
     const id = ++toastId;
@@ -560,6 +565,37 @@ export default function App() {
   };
 
   const save = () => saveAs();
+
+  // ---------- printing ----------
+
+  /** Prints the workspace as it stands (rotation, edits, comments, watermark), through
+   *  the system print dialog. The pages are rendered by the PDF engine first; the
+   *  WebView only ever prints those images, never the app. */
+  const printDocument = async () => {
+    if (!tab || ws.pages.length === 0 || busy || printAbort.current) return;
+    const pages: PrintPage[] = [];
+    for (const p of ws.pages) {
+      const size = docs.get(p.docId)?.pages[p.pageIndex];
+      if (size) pages.push({ docId: p.docId, pageIndex: p.pageIndex, rotation: p.rotation, edits: p.edits, size });
+    }
+    const abort = new AbortController();
+    printAbort.current = abort;
+    setPrinting({ done: 0, total: pages.length });
+    try {
+      const urls = await renderForPrint(pages, ws.watermark, {
+        signal: abort.signal,
+        onProgress: (done, total) => setPrinting({ done, total }),
+      });
+      setPrinting(null);
+      await printPages(urls);
+    } catch (e) {
+      if (!(e instanceof PrintCanceled)) notify(`Couldn't print: ${errorMessage(e)}`, "error");
+    } finally {
+      printAbort.current = null;
+      setPrinting(null);
+    }
+  };
+  const cancelPrint = () => printAbort.current?.abort();
   const compressAndSave = (level: CompressLevel) => {
     setDialog(null);
     saveAs(level);
@@ -646,8 +682,14 @@ export default function App() {
       const target = e.target as HTMLElement;
       const typing = !!target.closest("input, textarea, select");
       const mod = e.ctrlKey || e.metaKey;
+      // Always taken, so the WebView never prints the app itself as a web page.
+      if (mod && !e.altKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        if (!dialog && !locked.length && !converting) printDocument();
+        return;
+      }
       // A dialog (including the password prompt) has the keyboard to itself.
-      if (dialog || locked.length) return;
+      if (dialog || locked.length || printing) return;
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setDialog({ kind: "palette" });
@@ -731,6 +773,7 @@ export default function App() {
       ? [{ id: "import-word", title: "Import Word file", description: "Convert a Word (.docx) file to PDF and open it in a new tab", icon: "fileText" as const, tag: "Action" as const, run: importWord }]
       : []),
     { id: "save", title: "Save as new PDF", description: "Write the workspace to a new file", icon: "save", tag: "Action", shortcut: "Ctrl S", run: ifDoc(save) },
+    { id: "print", title: "Print", description: "Print the document as it is now, with edits, comments and watermark", icon: "printer", tag: "Action", shortcut: "Ctrl P", run: ifDoc(printDocument) },
     { id: "compress", title: "Compress PDF", description: "Save a smaller copy: shrink large pictures and pack the file", icon: "compress", tag: "Tool", run: ifDoc(openCompress) },
     { id: "wm", title: "Add or change the watermark", description: "Text on every page: typeface, size, angle and opacity", icon: "stamp", tag: "Tool", run: ifDoc(openWatermark) },
     { id: "clean", title: "Remove existing watermarks", description: "Scan for tagged watermarks, watermark annotations and matching text", icon: "eraser", tag: "Tool", run: ifDoc(openClean) },
@@ -820,6 +863,15 @@ export default function App() {
           </button>
           <button className="secondary" onClick={() => openFiles("tabs")} title="Open PDF (Ctrl+O)">
             <Icon name="folderOpen" size={16} /> Open
+          </button>
+          <button
+            className="ghost icon-btn"
+            onClick={printDocument}
+            disabled={!hasDoc || !!busy || !!printing}
+            title="Print (Ctrl+P)"
+            aria-label="Print"
+          >
+            <Icon name="printer" />
           </button>
           <button className="primary" onClick={save} disabled={!hasDoc || !!busy} title="Save as (Ctrl+S)">
             <Icon name="save" size={16} /> Save as…
@@ -1061,6 +1113,7 @@ export default function App() {
       {dialog?.kind === "compress" && <CompressDialog onCompress={compressAndSave} onClose={() => setDialog(null)} />}
       {dialog?.kind === "palette" && <CommandPalette commands={commands} onClose={() => setDialog(null)} />}
       {converting && <ConvertingDialog {...converting} />}
+      {printing && <PrintingDialog {...printing} onCancel={cancelPrint} />}
       {dialog?.kind === "settings" && (
         <SettingsDialog
           prefs={prefs}

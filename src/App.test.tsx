@@ -1,6 +1,6 @@
 // Integration tests: the whole UI against a fake backend (src/test/tauri.ts).
 // The real backend + PDFium is exercised by the E2E suite in e2e/.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "./App";
@@ -547,6 +547,112 @@ describe("App: organize pages", () => {
     await nav("Organize");
     fireEvent.change(screen.getByRole("slider"), { target: { value: "300" } });
     expect(screen.getByLabelText("Page 1")).toHaveStyle({ width: "300px" });
+  });
+});
+
+describe("App: print", () => {
+  /** Renders made for printing: thumbnail-lane renders wider than any thumbnail. */
+  const printRenders = () =>
+    tauriMock
+      .calls("render_page")
+      .map((c) => (c as { args: { width: number; pageIndex: number; rotation: number; priority: string } }).args)
+      .filter((a) => a.priority === "thumb" && a.width > 1000);
+  const printImages = () => document.querySelectorAll("#print-root img.print-page");
+  afterEach(() => {
+    window.dispatchEvent(new Event("afterprint"));
+    vi.restoreAllMocks();
+  });
+
+  it("Ctrl+P prints the document's pages, never the app", async () => {
+    const print = vi.spyOn(window, "print").mockImplementation(() => {});
+    render(<App />);
+    await openDoc(2);
+    await nav("Organize");
+    await userEvent.click(screen.getByLabelText("Page 2"));
+    await userEvent.click(screen.getByRole("button", { name: /Rotate \+90°/ }));
+
+    const ev = new KeyboardEvent("keydown", { key: "p", ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => void document.body.dispatchEvent(ev));
+    expect(ev.defaultPrevented).toBe(true);
+    await waitFor(() => expect(print).toHaveBeenCalledOnce());
+    expect(printImages()).toHaveLength(2);
+    expect(printRenders()).toEqual([
+      expect.objectContaining({ pageIndex: 0, rotation: 0, width: 1700, priority: "thumb" }),
+      expect.objectContaining({ pageIndex: 1, rotation: 90, width: 2200, priority: "thumb" }),
+    ]);
+    expect(screen.queryByRole("dialog", { name: "Preparing to print" })).toBeNull();
+
+    window.dispatchEvent(new Event("afterprint"));
+    expect(printImages()).toHaveLength(0);
+  });
+
+  it("takes Ctrl+P even with no document or a dialog open, and prints nothing", async () => {
+    const print = vi.spyOn(window, "print").mockImplementation(() => {});
+    render(<App />);
+    const bare = new KeyboardEvent("keydown", { key: "P", ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => void document.body.dispatchEvent(bare));
+    expect(bare.defaultPrevented).toBe(true);
+
+    await openDoc(1);
+    press({ key: "k", ctrlKey: true });
+    const inDialog = new KeyboardEvent("keydown", { key: "p", ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => void document.body.dispatchEvent(inDialog));
+    expect(inDialog.defaultPrevented).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(print).not.toHaveBeenCalled();
+    expect(printRenders()).toEqual([]);
+  });
+
+  it("prints from the top bar and the command palette", async () => {
+    const print = vi.spyOn(window, "print").mockImplementation(() => {});
+    render(<App />);
+    expect(screen.getByRole("button", { name: "Print" })).toBeDisabled();
+    await openDoc(1);
+    await userEvent.click(screen.getByRole("button", { name: "Print" }));
+    await waitFor(() => expect(print).toHaveBeenCalledTimes(1));
+
+    press({ key: "k", ctrlKey: true });
+    await userEvent.type(await screen.findByRole("textbox", { name: "Search commands" }), "print");
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Search commands" }), { key: "Enter" });
+    await waitFor(() => expect(print).toHaveBeenCalledTimes(2));
+  });
+
+  it("shows progress, and Cancel stops before the print dialog", async () => {
+    const print = vi.spyOn(window, "print").mockImplementation(() => {});
+    render(<App />);
+    await openDoc(3);
+    const held: (() => void)[] = [];
+    tauriMock.handle("render_page", () => new Promise((r) => held.push(() => r(JPEG_BYTES))));
+    press({ key: "p", ctrlKey: true });
+    const dialog = await screen.findByRole("dialog", { name: "Preparing to print" });
+    expect(dialog).toHaveTextContent("Page 0 of 3.");
+    // Other shortcuts wait while it is open, and a second Ctrl+P starts nothing new.
+    press({ key: "k", ctrlKey: true });
+    press({ key: "p", ctrlKey: true });
+    expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
+
+    await waitFor(() => expect(held.length).toBeGreaterThan(0));
+    act(() => held.shift()!());
+    await waitFor(() => expect(dialog).toHaveTextContent("Page 1 of 3."));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    act(() => held.splice(0).forEach((r) => r()));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Preparing to print" })).toBeNull());
+    expect(print).not.toHaveBeenCalled();
+    expect(printImages()).toHaveLength(0);
+    expect(screen.queryByText(/Couldn't print/)).toBeNull();
+  });
+
+  it("says when the pages could not be made ready", async () => {
+    const print = vi.spyOn(window, "print").mockImplementation(() => {});
+    render(<App />);
+    await openDoc(1);
+    tauriMock.handle("render_page", (a) => {
+      if ((a.args as { width: number }).width > 1000) throw "The PDF engine stopped.";
+      return JPEG_BYTES;
+    });
+    press({ key: "p", ctrlKey: true });
+    expect(await screen.findByText("Couldn't print: The PDF engine stopped.")).toBeInTheDocument();
+    expect(print).not.toHaveBeenCalled();
   });
 });
 
