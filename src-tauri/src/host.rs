@@ -50,6 +50,9 @@ pub const BACKGROUND_IDLE: Duration = Duration::from_secs(30);
 pub enum Lane {
     Interactive,
     Background,
+    /// Whichever worker is free, the interactive one included. For printing: it is
+    /// modal, so nothing interactive is waiting, and every worker can help.
+    Any,
 }
 
 struct Proc {
@@ -273,17 +276,20 @@ impl Pool {
     async fn lock_slot(&self, lane: Lane) -> tokio::sync::MutexGuard<'_, Slot> {
         match lane {
             Lane::Interactive => self.workers[0].lock().await,
-            Lane::Background => {
-                let bg = &self.workers[1..];
-                for w in bg {
-                    if let Ok(g) = w.try_lock() {
-                        return g;
-                    }
-                }
-                let i = self.next_bg.fetch_add(1, Ordering::Relaxed) % bg.len();
-                bg[i].lock().await
+            Lane::Background => self.first_free(&self.workers[1..]).await,
+            Lane::Any => self.first_free(&self.workers).await,
+        }
+    }
+
+    /// The first of `slots` that is free, or else the next one in turn.
+    async fn first_free<'a>(&self, slots: &'a [Mutex<Slot>]) -> tokio::sync::MutexGuard<'a, Slot> {
+        for w in slots {
+            if let Ok(g) = w.try_lock() {
+                return g;
             }
         }
+        let i = self.next_bg.fetch_add(1, Ordering::Relaxed) % slots.len();
+        slots[i].lock().await
     }
 
     async fn ensure_loaded(&self, slot: &mut Slot, ids: &[DocId]) -> Result<(), String> {
@@ -315,7 +321,8 @@ impl Pool {
         self.ensure_loaded(&mut slot, &req.doc_ids()).await?;
         let result = self.exchange(&mut slot, &req, &[], timeout).await;
         slot.last_used = Some(Instant::now());
-        if is_render && matches!(lane, Lane::Background) {
+        // Large print renders count too: they grow PDFium's caches the most.
+        if is_render && !matches!(lane, Lane::Interactive) {
             slot.renders += 1;
             if slot.renders >= RECYCLE_AFTER_RENDERS {
                 slot.retire();
@@ -461,6 +468,5 @@ impl Drop for Password {
     }
 }
 
-// The tests drive the macOS memory watchdog.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests;

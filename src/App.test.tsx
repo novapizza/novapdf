@@ -551,12 +551,12 @@ describe("App: organize pages", () => {
 });
 
 describe("App: print", () => {
-  /** Renders made for printing: thumbnail-lane renders wider than any thumbnail. */
+  /** Renders made for printing. */
   const printRenders = () =>
     tauriMock
       .calls("render_page")
       .map((c) => (c as { args: { width: number; pageIndex: number; rotation: number; priority: string } }).args)
-      .filter((a) => a.priority === "thumb" && a.width > 1000);
+      .filter((a) => a.priority === "print");
   const printImages = () => document.querySelectorAll("#print-root img.print-page");
   afterEach(() => {
     window.dispatchEvent(new Event("afterprint"));
@@ -577,8 +577,8 @@ describe("App: print", () => {
     await waitFor(() => expect(print).toHaveBeenCalledOnce());
     expect(printImages()).toHaveLength(2);
     expect(printRenders()).toEqual([
-      expect.objectContaining({ pageIndex: 0, rotation: 0, width: 1700, priority: "thumb" }),
-      expect.objectContaining({ pageIndex: 1, rotation: 90, width: 2200, priority: "thumb" }),
+      expect.objectContaining({ pageIndex: 0, rotation: 0, width: 1275 }),
+      expect.objectContaining({ pageIndex: 1, rotation: 90, width: 1650 }),
     ]);
     expect(screen.queryByRole("dialog", { name: "Preparing to print" })).toBeNull();
 
@@ -647,7 +647,7 @@ describe("App: print", () => {
     render(<App />);
     await openDoc(1);
     tauriMock.handle("render_page", (a) => {
-      if ((a.args as { width: number }).width > 1000) throw "The PDF engine stopped.";
+      if ((a.args as { priority: string }).priority === "print") throw "The PDF engine stopped.";
       return JPEG_BYTES;
     });
     press({ key: "p", ctrlKey: true });

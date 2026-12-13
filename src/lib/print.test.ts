@@ -3,9 +3,8 @@ import { tauriMock } from "../test/tauri";
 import { JPEG_BYTES } from "../test/fixtures";
 import type { RenderRequest } from "./api";
 import { EMPTY_EDITS } from "./types";
+import { requestRender } from "./renderCache";
 import {
-  LONG_PRINT_DPI,
-  LONG_PRINT_PAGES,
   PRINT_DPI,
   PRINT_ROOT_ID,
   PrintCanceled,
@@ -57,7 +56,7 @@ describe("printWidth", () => {
 });
 
 describe("renderForPrint", () => {
-  it("renders every page in order with edits and watermark, on the thumbnail workers", async () => {
+  it("renders every page in order with edits and watermark, on any free worker", async () => {
     tauriMock.handle("render_page", () => JPEG_BYTES);
     const watermark = { text: "DRAFT" } as never;
     const edits = { ...EMPTY_EDITS, removedObjects: [3] };
@@ -79,18 +78,38 @@ describe("renderForPrint", () => {
       edits,
       watermark,
       format: "jpeg",
-      priority: "thumb",
+      priority: "print",
     });
   });
 
-  it("drops to a lower resolution for long documents", async () => {
+  it("prints at 150 dpi, whatever the length", async () => {
     tauriMock.handle("render_page", () => JPEG_BYTES);
-    await renderForPrint(pages(LONG_PRINT_PAGES + 1), null);
+    await renderForPrint(pages(250), null);
     const widths = new Set(tauriMock.calls("render_page").map((c) => (c as { args: RenderRequest }).args.width));
-    expect([...widths]).toEqual([printWidth(LETTER, 0, LONG_PRINT_DPI)]);
+    expect(PRINT_DPI).toBe(150);
+    expect([...widths]).toEqual([1275]); // Letter: 8.5 in × 150
   });
 
-  it("keeps two renders in flight", async () => {
+  it("holds thumbnails back until the pages are ready, then lets them go", async () => {
+    const held: (() => void)[] = [];
+    tauriMock.handle("render_page", (a) =>
+      (a.args as RenderRequest).priority === "print"
+        ? new Promise((r) => held.push(() => r(JPEG_BYTES)))
+        : JPEG_BYTES,
+    );
+    const printing = renderForPrint(pages(1), null);
+    const thumb = requestRender({ ...page(9), width: 120, format: "jpeg", edits: null, watermark: null, priority: "thumb" });
+    await new Promise((r) => setTimeout(r, 0));
+    const priorities = () => tauriMock.calls("render_page").map((c) => (c as { args: RenderRequest }).args.priority);
+    expect(priorities()).toEqual(["print"]);
+
+    held.shift()!();
+    await printing;
+    await thumb;
+    expect(priorities()).toEqual(["print", "thumb"]);
+  });
+
+  it("keeps three renders in flight, one per worker", async () => {
     let inFlight = 0;
     let most = 0;
     tauriMock.handle("render_page", async () => {
@@ -99,8 +118,8 @@ describe("renderForPrint", () => {
       inFlight--;
       return JPEG_BYTES;
     });
-    await renderForPrint(pages(5), null);
-    expect(most).toBe(2);
+    await renderForPrint(pages(7), null);
+    expect(most).toBe(3);
   });
 
   it("returns nothing for no pages", async () => {

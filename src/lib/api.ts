@@ -37,7 +37,8 @@ export interface RenderRequest {
   rotation: Rotation;
   edits: PageEdits | null;
   watermark: Watermark | null;
-  priority: "view" | "thumb";
+  /** view: the interactive worker; thumb: the thumbnail workers; print: any free worker. */
+  priority: "view" | "thumb" | "print";
 }
 
 export const api = {

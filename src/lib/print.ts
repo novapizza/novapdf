@@ -1,4 +1,5 @@
 import { api } from "./api";
+import { pauseThumbnails } from "./renderCache";
 import type { DocId, PageEdits, PageInfo, Rotation, Watermark } from "./types";
 
 /** One page to print, as the workspace holds it. `size` is the page's own size in
@@ -11,13 +12,13 @@ export interface PrintPage {
   size: PageInfo;
 }
 
-/** Print resolution. 200 dpi keeps text sharp on paper; long documents drop to 150 dpi
- *  so all the page images together stay within a few hundred megabytes. */
-export const PRINT_DPI = 200;
-export const LONG_PRINT_DPI = 150;
-export const LONG_PRINT_PAGES = 200;
-/** Renders in flight at once. They run on the thumbnail workers, so editing stays free. */
-const IN_FLIGHT = 2;
+/** Print resolution. 150 dpi is draft quality (300 dpi is the usual print standard):
+ *  text stays readable, and each page is about half the pixels of 200 dpi, so pages
+ *  are ready sooner and the print preview builds faster. */
+export const PRINT_DPI = 150;
+/** Renders in flight at once: one per worker at most (the host runs 2 or 3). Printing
+ *  is modal, so the host may use every worker, the interactive one included. */
+const IN_FLIGHT = 3;
 /** The worker's own render cap (`MAX_RENDER_WIDTH` in `worker/edit.rs`). */
 const MAX_WIDTH = 4000;
 
@@ -36,13 +37,12 @@ export class PrintCanceled extends Error {
 }
 
 /** Renders every page for print and returns one blob URL per page, in order. Every URL
- *  is revoked again if a render fails or `signal` aborts. */
+ *  is revoked again if a render fails or `signal` aborts. Thumbnails wait meanwhile. */
 export async function renderForPrint(
   pages: PrintPage[],
   watermark: Watermark | null,
   opts: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void } = {},
 ): Promise<string[]> {
-  const dpi = pages.length > LONG_PRINT_PAGES ? LONG_PRINT_DPI : PRINT_DPI;
   const urls: string[] = new Array(pages.length);
   let nextIndex = 0;
   let done = 0;
@@ -55,19 +55,20 @@ export async function renderForPrint(
       const blob = await api.renderPage({
         docId: p.docId,
         pageIndex: p.pageIndex,
-        width: printWidth(p.size, p.rotation, dpi),
+        width: printWidth(p.size, p.rotation, PRINT_DPI),
         format: "jpeg",
         rotation: p.rotation,
         // Full edits, comments included: what is printed is what a save would write.
         edits: p.edits,
         watermark,
-        priority: "thumb",
+        priority: "print",
       });
       if (stopped) return; // the other render failed meanwhile: drop this one
       urls[i] = URL.createObjectURL(blob);
       opts.onProgress?.(++done, pages.length);
     }
   };
+  const resumeThumbnails = pauseThumbnails();
   try {
     await Promise.all(Array.from({ length: Math.min(IN_FLIGHT, pages.length) }, worker));
     if (opts.signal?.aborted) throw new PrintCanceled();
@@ -76,6 +77,8 @@ export async function renderForPrint(
     stopped = true;
     for (const u of urls) if (u) URL.revokeObjectURL(u);
     throw e;
+  } finally {
+    resumeThumbnails();
   }
 }
 

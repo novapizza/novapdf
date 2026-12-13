@@ -34,10 +34,10 @@ test("Ctrl+P prints every page, turned as in the workspace, and none of the app"
 
   const [job] = await page.evaluate(() => window.__printed!);
   expect(job.pages).toBe(3);
-  // Rendered at print resolution (Letter at 200 dpi is 1700 px wide; turned, 2200).
-  expect(job.widths[0]).toBe(1700);
-  expect(job.widths[1]).toBe(2200);
-  expect(job.widths[2]).toBe(1700);
+  // Rendered at print resolution (Letter at 150 dpi is 1275 px wide; turned, 1650).
+  expect(job.widths[0]).toBe(1275);
+  expect(job.widths[1]).toBe(1650);
+  expect(job.widths[2]).toBe(1275);
 
   // In print media only the page images show.
   await page.emulateMedia({ media: "print" });
