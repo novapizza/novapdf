@@ -511,6 +511,11 @@ fn render_args_parse_as_the_ui_sends_them() {
     .unwrap();
     assert_eq!(args.rotation, 0);
     assert!(matches!(args.priority, Priority::View));
+    let args: RenderArgs = serde_json::from_value(json!({
+        "docId": 1, "pageIndex": 0, "width": 1275, "format": "jpeg", "priority": "print"
+    }))
+    .unwrap();
+    assert!(matches!(args.priority, Priority::Print));
     assert!(serde_json::from_value::<RenderArgs>(json!({
         "docId": 1, "pageIndex": 0, "width": 100, "format": "png", "priority": "urgent"
     }))

@@ -14,7 +14,8 @@
 
 import { api, type RenderRequest } from "./api";
 
-type Kind = RenderRequest["priority"];
+/** Print renders bypass the cache (see lib/print.ts). */
+type Kind = "view" | "thumb";
 const MB = 1024 * 1024;
 /**
  * Encoded bytes kept alive per kind. Thumbnail JPEGs are ~20-40 KB, so the thumbnail
@@ -54,6 +55,24 @@ interface Job {
 }
 const queues: Record<Kind, Job[]> = { thumb: [], view: [] };
 const active: Record<Kind, number> = { thumb: 0, view: 0 };
+/** Holders of `pauseThumbnails`; queued thumbnails wait while any is held. */
+let thumbPauses = 0;
+
+/**
+ * Holds back thumbnail renders (those already sent finish) so the workers are free
+ * for something more urgent, like printing. Returns the function that resumes them;
+ * calling it again does nothing.
+ */
+export function pauseThumbnails(): () => void {
+  thumbPauses += 1;
+  let resumed = false;
+  return () => {
+    if (resumed) return;
+    resumed = true;
+    thumbPauses -= 1;
+    if (thumbPauses === 0) pump("thumb");
+  };
+}
 
 function hash(str: string): string {
   // cyrb53
@@ -141,6 +160,7 @@ function next(kind: Kind, queue: Job[]): number {
 }
 
 function pump(kind: Kind) {
+  if (kind === "thumb" && thumbPauses > 0) return;
   const queue = queues[kind];
   while (active[kind] < CONCURRENCY[kind] && queue.length > 0) {
     const [job] = queue.splice(next(kind, queue), 1);
@@ -168,7 +188,7 @@ export function requestRender(req: RenderRequest, signal?: AbortSignal, rank?: R
   const existing = inflight.get(key);
   if (existing) return existing;
 
-  const kind = req.priority;
+  const kind = req.priority as Kind;
   const queued = new Promise<string>((resolve, reject) => {
     const job: Job = { key, req, resolve, reject, signal, rank };
     queues[kind].push(job);

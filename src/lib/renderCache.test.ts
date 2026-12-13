@@ -259,3 +259,24 @@ describe("requestRender", () => {
     expect(rc.cached(views[max])).toBeDefined();
   });
 });
+
+describe("pauseThumbnails", () => {
+  it("holds queued thumbnails until every pause is lifted; page views go on", async () => {
+    tauriMock.handle("render_page", () => new Uint8Array(4).buffer);
+    const first = rc.pauseThumbnails();
+    const second = rc.pauseThumbnails();
+    const thumb = rc.requestRender(req({ priority: "thumb" }));
+    await rc.requestRender(req({ priority: "view" }));
+    const sent = () => tauriMock.calls("render_page").map((c) => (c.args as RenderRequest).priority);
+    expect(sent()).toEqual(["view"]);
+
+    first();
+    first(); // a second call does nothing: still paused by the other holder
+    await flush();
+    expect(sent()).toEqual(["view"]);
+
+    second();
+    await thumb;
+    expect(sent()).toEqual(["view", "thumb"]);
+  });
+});

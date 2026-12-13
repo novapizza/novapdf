@@ -660,6 +660,8 @@ pub async fn close_document(state: State<'_, AppState>, doc_id: DocId) -> Result
 pub enum Priority {
     View,
     Thumb,
+    /// Printing: any free worker, the interactive one included.
+    Print,
 }
 
 #[derive(Deserialize)]
@@ -690,6 +692,7 @@ pub async fn render_page(state: State<'_, AppState>, args: RenderArgs) -> Result
     let lane = match args.priority {
         Priority::View => Lane::Interactive,
         Priority::Thumb => Lane::Background,
+        Priority::Print => Lane::Any,
     };
     let req = Request::Render {
         doc_id: args.doc_id,

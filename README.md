@@ -45,6 +45,7 @@ a bump also updates the hashes.
 | Watermark | Text watermark on every page (font, size, colour, opacity, angle), written as a real PDF object tagged `/Artifact /Watermark` |
 | Remove watermarks | Finds tagged watermark artifacts, watermark annotations, and, given the text, untagged watermark text (fragments only when rotated or transparent, so body text is never touched) |
 | Compress | *Compress* (read toolbar, Library or command palette) saves a smaller copy. *Balanced* shrinks pictures to 150 ppi of the size they are drawn at and re-encodes them as JPEG; *Smallest file* uses 96 ppi and stronger compression; *Lossless* leaves pictures as they are. Every level drops page thumbnails and private application data, merges identical streams and writes compressed object streams. The message after saving gives the size before and after |
+| Print | Ctrl+P (top bar or command palette) prints the workspace as it is now: rotation, edits, comments and watermark, the same pages a save would write. The sandboxed workers render each page at 150 dpi, using every worker while thumbnails wait, and the system print dialog gets only those images, never the app's interface |
 | Save | Builds a new PDF with PDFium. Unchanged pages are copied untouched (vector, links, annotations kept); the "Sanitize" option removes risky annotations |
 
 Every preview is the real PDFium render of the edited page, so what you see is what is saved.
@@ -174,6 +175,11 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
 * Find searches the text of the file as opened, in read view only: text you changed or
   added in the editor is not found until the document is saved and reopened. Scanned
   pages without a text layer have nothing to find. A search stops after 2,000 matches.
+* Printing sends page images, not the PDF itself: pages print at 150 dpi, which is draft
+  quality (text readable, edges a little soft; 300 dpi is the usual print standard), rather
+  than as vectors, and all the page images are held in
+  memory until the print dialog closes. On macOS the dialog is the system's print panel;
+  printing has only been tested on Windows.
 * Bookmarks are shown but not edited, and a saved PDF has none: saving builds a new
   document page by page, and the outline is not carried over. Long outlines are capped
   (10,000 entries, 32 levels); past 200 distinct pages, a bookmark goes to the top of its
