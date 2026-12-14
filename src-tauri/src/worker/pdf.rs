@@ -67,12 +67,12 @@ impl Lib {
 
     fn last_error(&self) -> String {
         match unsafe { self.b.FPDF_GetLastError() } {
-            2 => "The file could not be read.".into(),
+            2 => "The file couldn't be read.".into(),
             3 => "This file is not a valid PDF or is damaged.".into(),
             4 => crate::protocol::NEEDS_PASSWORD.into(),
-            5 => "This PDF uses an unsupported security handler.".into(),
+            5 => "This PDF uses a kind of protection NovaQuire can't open.".into(),
             6 => "A page could not be loaded.".into(),
-            _ => "PDFium could not process this document.".into(),
+            _ => "NovaQuire couldn't read this file.".into(),
         }
     }
 }

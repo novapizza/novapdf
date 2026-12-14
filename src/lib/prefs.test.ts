@@ -11,10 +11,15 @@ describe("prefs", () => {
   });
 
   it("reads stored values and drops ones it does not understand", () => {
-    localStorage.setItem(KEY, JSON.stringify({ sanitize: false, startup: "last", openIn: "replace", zoom: "page", openView: "grid", showStrip: false }));
-    expect(loadPrefs()).toEqual({ sanitize: false, startup: "last", openIn: "replace", zoom: "page", openView: "grid", showStrip: false });
+    localStorage.setItem(KEY, JSON.stringify({ sanitize: false, startup: "last", openIn: "replace", zoom: "page", openView: "grid" }));
+    expect(loadPrefs()).toEqual({ sanitize: false, startup: "last", openIn: "replace", zoom: "page", openView: "grid" });
     localStorage.setItem(KEY, JSON.stringify({ sanitize: "no", startup: "never", zoom: 3, openView: "library", showStrip: null }));
     expect(loadPrefs()).toEqual(DEFAULT_PREFS);
+    // Stored before the restyle: the Library is Home, Read and Edit the document view.
+    localStorage.setItem(KEY, JSON.stringify({ startup: "library", openView: "read" }));
+    expect(loadPrefs()).toMatchObject({ startup: "home", openView: "doc" });
+    localStorage.setItem(KEY, JSON.stringify({ openView: "edit" }));
+    expect(loadPrefs().openView).toBe("doc");
     for (const bad of ["not json", "[]", "null", "7"]) {
       localStorage.setItem(KEY, bad);
       expect(loadPrefs()).toEqual(DEFAULT_PREFS);
@@ -37,8 +42,8 @@ describe("prefs", () => {
     };
     try {
       const { result } = renderHook(() => usePrefs());
-      act(() => result.current[1]({ showStrip: false }));
-      expect(result.current[0].showStrip).toBe(false);
+      act(() => result.current[1]({ openIn: "replace" }));
+      expect(result.current[0].openIn).toBe("replace");
     } finally {
       Storage.prototype.setItem = set;
     }

@@ -103,8 +103,34 @@ function npmPackages() {
     }
   };
   walk(tree.dependencies);
+  // Dev dependencies that put code of their own into dist/, which the
+  // production tree above leaves out (checked against a build, 2026-12-11).
+  for (const { name, section } of BUNDLED_FROM_DEV) {
+    const dir = join(root, "node_modules", name);
+    if (out.has(dir)) continue;
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    const license = typeof pkg.license === "object" ? pkg.license.type : pkg.license;
+    const repo = typeof pkg.repository === "object" ? pkg.repository.url : pkg.repository;
+    out.set(dir, {
+      name: pkg.name,
+      version: pkg.version,
+      license: license ?? "see license file",
+      url: repo ?? pkg.homepage ?? "",
+      authors: pkg.author ? [typeof pkg.author === "object" ? pkg.author.name : pkg.author] : [],
+      texts: licenseTexts(dir, license).map(section ?? ((t) => t)),
+    });
+  }
   return [...out.values()];
 }
+
+// tailwindcss: the stylesheet it writes (its base layer and utilities) ships
+// in dist/assets. vite: its module preload polyfill ships in the entry
+// script. Vite's LICENSE.md also lists the tools bundled into Vite itself,
+// none of which reach the app, so only its own MIT section is kept.
+const BUNDLED_FROM_DEV = [
+  { name: "tailwindcss" },
+  { name: "vite", section: (t) => t.split(/\n# Licenses of bundled dependencies/)[0].replace(/^# Vite core license\n+/, "").trim() },
+];
 
 // Standard texts for the few packages that publish no license file. Only the
 // licenses actually needed are here; an unknown one fails the run.

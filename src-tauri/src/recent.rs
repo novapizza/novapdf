@@ -148,6 +148,18 @@ impl Recent {
         self.items.iter().find(|it| it.id == id).map(|it| it.path.clone())
     }
 
+    /// The listed paths, newest first.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.items.iter().map(|it| it.path.clone()).collect()
+    }
+
+    /// Takes one path off the list. Returns whether it was there.
+    pub fn remove_path(&mut self, path: &Path) -> bool {
+        let before = self.items.len();
+        self.items.retain(|it| it.path != path);
+        self.items.len() != before
+    }
+
     /// Puts a file at the top of the list. Returns whether the list changed.
     pub fn record(&mut self, path: PathBuf, now: u64) -> bool {
         if !self.enabled || !path.is_absolute() || path.as_os_str().len() > MAX_PATH_BYTES {
@@ -193,7 +205,7 @@ impl Recent {
                 .collect(),
         };
         let bytes = serde_json::to_vec(&stored).map_err(|e| e.to_string())?;
-        write_atomically(file, &bytes).map_err(|e| format!("Could not save the recent files list: {e}"))
+        write_atomically(file, &bytes).map_err(|e| format!("Couldn't save recent files: {e}"))
     }
 }
 

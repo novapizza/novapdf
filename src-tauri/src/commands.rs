@@ -5,7 +5,8 @@
 //! launch command lines (a double-clicked PDF), which Rust records as one-time grants
 //! before the UI hears about them. Recently opened files (`recent.rs`) are kept here
 //! too, and the UI names one only by an id. A file that needs a password is held the
-//! same way: the UI gets an id for it and sends the password with that id.
+//! same way: the UI gets an id for it and sends the password with that id. Files on
+//! the Home page (`home.rs`) are named by id as well.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,14 +18,17 @@ use tauri::ipc::Response;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::home::{Home, HomeView, Listing, list_folder, stamped};
 use crate::recent::{Recent, RecentView, now_ms};
-use crate::host::{EXTRACT_TIMEOUT, Lane, Pool, RENDER_TIMEOUT, SAVE_TIMEOUT, SCAN_TIMEOUT};
+use crate::host::{EXTRACT_TIMEOUT, Lane, NOT_HELD, Pool, RENDER_TIMEOUT, SAVE_TIMEOUT, SCAN_TIMEOUT};
 use crate::protocol::{
-    CompressLevel, Converted, DocId, Encrypt, ImageFormat, MAX_DOCX_BYTES, NEEDS_PASSWORD, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots,
+    CompressLevel, Converted, DocId, Encrypt, ImageFormat, MAX_DOCX_BYTES, NEEDS_PASSWORD, WORD_COVER, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots,
     PageEdits, PageInfo, PageText, Request, TextChars, Watermark, WatermarkScan,
 };
 
 const MAX_FILE_BYTES: u64 = crate::protocol::MAX_DOC_BYTES;
+/// Home covers read from disk at once (each read can be up to `MAX_FILE_BYTES`).
+pub const COVER_READS: usize = 2;
 
 pub struct AppState {
     pub pool: Pool,
@@ -35,6 +39,12 @@ pub struct AppState {
     recent: Mutex<Recent>,
     /// Files waiting for a password, by the id the UI was given.
     locked: Mutex<Locked>,
+    /// Called after the recent list changed (the native menu shows it too).
+    recent_listener: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// What the Home page shows, and the ids of its files.
+    pub(crate) home: Mutex<Home>,
+    /// Bounds the cover reads in memory; a permit is held across read and render.
+    pub(crate) cover_reads: tokio::sync::Semaphore,
 }
 
 /// How many files may wait for a password at once (the oldest is dropped).
@@ -138,6 +148,12 @@ impl OpenFiles {
     pub(crate) fn forget(&mut self, doc_id: DocId) {
         self.0.retain(|_, f| f.doc_id != doc_id);
     }
+
+    /// The open files' paths. A file changed on disk since it was opened still counts:
+    /// its tab is still open (a save over it changes its stamp, for one).
+    pub(crate) fn paths(&self) -> HashSet<PathBuf> {
+        self.0.keys().cloned().collect()
+    }
 }
 
 /// The key and stamp a path is remembered by. `None` when it cannot be read, in
@@ -149,8 +165,9 @@ fn identify(path: &Path) -> Option<(PathBuf, FileStamp)> {
 }
 
 impl AppState {
-    /// `recent_file` is where the recent files list is stored; `None` keeps it in memory.
-    pub fn new(pool: Pool, recent_file: Option<PathBuf>) -> Self {
+    /// `recent_file` is where the recent files list is stored and `home_file` where the
+    /// Home setting is; `None` keeps it in memory.
+    pub fn new(pool: Pool, recent_file: Option<PathBuf>, home_file: Option<PathBuf>) -> Self {
         Self {
             pool,
             grants: Mutex::new(HashSet::new()),
@@ -158,22 +175,79 @@ impl AppState {
             launch: Mutex::new(Vec::new()),
             recent: Mutex::new(Recent::load(recent_file)),
             locked: Mutex::new(Locked::default()),
+            recent_listener: OnceLock::new(),
+            home: Mutex::new(Home::load(home_file)),
+            cover_reads: tokio::sync::Semaphore::new(COVER_READS),
         }
+    }
+
+    // ---------- Home ----------
+
+    /// The Home page: the recent files, or the PDFs in the chosen folder. The disk is
+    /// read off the async threads; a folder that can't be read shows as missing.
+    pub(crate) async fn home_view(&self) -> HomeView {
+        let folder = self.home.lock().unwrap().folder();
+        let listing = match folder {
+            Some(dir) => tokio::task::spawn_blocking(move || {
+                list_folder(&dir).map_or(Listing::Missing, Listing::Files)
+            })
+            .await
+            .unwrap_or(Listing::Missing),
+            None => {
+                let (enabled, paths) = {
+                    let r = self.recent.lock().unwrap();
+                    (r.view().enabled, r.paths())
+                };
+                if enabled {
+                    tokio::task::spawn_blocking(move || Listing::Files(stamped(paths)))
+                        .await
+                        .unwrap_or(Listing::Files(Vec::new()))
+                } else {
+                    Listing::RecentOff
+                }
+            }
+        };
+        let open = self.open_files.lock().unwrap().paths();
+        self.home.lock().unwrap().view(listing, &open)
+    }
+
+    /// Home goes back to the recent files. A failed write is logged, not returned: the
+    /// change still applies for this session, like the recent list.
+    pub(crate) async fn use_recent_on_home(&self) -> HomeView {
+        if let Err(e) = self.home.lock().unwrap().set_folder(None) {
+            eprintln!("{e}");
+        }
+        self.home_view().await
     }
 
     // ---------- recent files ----------
 
-    fn recent_view(&self) -> RecentView {
+    pub(crate) fn recent_view(&self) -> RecentView {
         self.recent.lock().unwrap().view()
     }
 
+    /// Sets what runs after each change to the recent list (once, at setup).
+    pub fn on_recent_change(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.recent_listener.set(Box::new(f));
+    }
+
     /// Applies a change to the list and stores it. A failed write is not an error for
-    /// the caller: the list in memory is still right for this session.
+    /// the caller: the list in memory is still right for this session. The listener
+    /// runs after the lock is let go.
     fn change_recent(&self, f: impl FnOnce(&mut Recent) -> bool) {
-        let mut r = self.recent.lock().unwrap();
-        if f(&mut r) {
-            if let Err(e) = r.save() {
-                eprintln!("{e}");
+        let changed = {
+            let mut r = self.recent.lock().unwrap();
+            let changed = f(&mut r);
+            if changed {
+                if let Err(e) = r.save() {
+                    eprintln!("{e}");
+                }
+            }
+            changed
+        };
+        if changed {
+            if let Some(listener) = self.recent_listener.get() {
+                listener();
             }
         }
     }
@@ -188,13 +262,13 @@ impl AppState {
     fn recent_target(&self, id: u32) -> Result<PathBuf, OpenOutcome> {
         let found = self.recent.lock().unwrap().path_of(id);
         let Some(path) = found else {
-            return Err(OpenOutcome::failed("?".into(), "This file is no longer in the recent list."));
+            return Err(OpenOutcome::failed(String::new(), "It's no longer in recent files."));
         };
         if std::fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             self.change_recent(|r| r.remove(id));
             return Err(OpenOutcome::failed(
                 file_name_of(&path),
-                "This file was moved or deleted, so it was taken off the recent list.",
+                "It was moved or deleted, so it's off the list now",
             ));
         }
         Ok(path)
@@ -257,6 +331,8 @@ pub struct OpenedDocument {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenOutcome {
+    /// Empty when the file isn't known (a stale recent id or password wait); the UI
+    /// then names it itself or says "file".
     file_name: String,
     document: Option<OpenedDocument>,
     error: Option<String>,
@@ -290,11 +366,11 @@ pub(crate) enum Kind {
 const HEAD: usize = 1024;
 const OLE2: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 pub(crate) const NOT_SUPPORTED: &str =
-    if cfg!(feature = "docx") { "This file is not a PDF or a Word document." } else { "This file is not a PDF." };
+    if cfg!(feature = "docx") { "This file isn't a PDF or a Word file." } else { "This file isn't a PDF." };
 /// Word wraps a password-protected .docx in the same container (OLE2) as the old
 /// .doc format. Neither is supported, so both get one message and no parsing.
 pub(crate) const PROTECTED_OR_DOC: &str =
-    "This Word file is password-protected or in the old .doc format. In Word, remove the password or save it as .docx, then open it again.";
+    "This Word file has a password or is in the old .doc format. Remove the password in Word or save it as .docx, then try again.";
 
 /// The type of a file from its first `HEAD` bytes.
 pub(crate) fn sniff(head: &[u8]) -> Result<Kind, String> {
@@ -313,12 +389,23 @@ pub(crate) fn sniff(head: &[u8]) -> Result<Kind, String> {
     Err(NOT_SUPPORTED.into())
 }
 
-fn check_size(kind: Kind, len: u64) -> Result<(), String> {
+/// The most bytes a file of this type may have.
+fn size_limit(kind: Kind) -> u64 {
     match kind {
-        Kind::Pdf if len > MAX_FILE_BYTES => Err("Files larger than 512 MB are not supported.".into()),
-        Kind::Docx if len > MAX_DOCX_BYTES => Err("Word files larger than 25 MB are not supported.".into()),
-        _ => Ok(()),
+        Kind::Pdf => MAX_FILE_BYTES,
+        Kind::Docx => MAX_DOCX_BYTES,
     }
+}
+
+fn too_big(kind: Kind) -> String {
+    match kind {
+        Kind::Pdf => "Files over 512 MB can't be opened.".into(),
+        Kind::Docx => "Word files over 25 MB can't be opened.".into(),
+    }
+}
+
+fn check_size(kind: Kind, len: u64) -> Result<(), String> {
+    if len > size_limit(kind) { Err(too_big(kind)) } else { Ok(()) }
 }
 
 fn read_document(path: &Path) -> Result<(Kind, Vec<u8>), String> {
@@ -326,22 +413,34 @@ fn read_document(path: &Path) -> Result<(Kind, Vec<u8>), String> {
     let read_err = |e: std::io::Error| format!("Could not read the file: {e}");
     let meta = std::fs::metadata(path).map_err(read_err)?;
     if !meta.is_file() {
-        return Err("Not a regular file.".into());
+        return Err("This isn't a file.".into());
     }
     if meta.len() > MAX_FILE_BYTES {
-        return Err("Files larger than 512 MB are not supported.".into());
+        return Err(too_big(Kind::Pdf));
     }
     // The limit depends on the type, so look at the first bytes before reading it all.
+    let mut file = std::fs::File::open(path).map_err(read_err)?;
     let mut head = Vec::with_capacity(HEAD);
-    std::fs::File::open(path)
-        .and_then(|f| f.take(HEAD as u64).read_to_end(&mut head))
-        .map_err(read_err)?;
-    check_size(sniff(&head)?, meta.len())?;
-    let bytes = std::fs::read(path).map_err(read_err)?;
-    // Checked again on what was read: the file may have changed in between.
-    let kind = sniff(&bytes[..bytes.len().min(HEAD)])?;
-    check_size(kind, bytes.len() as u64)?;
-    Ok((kind, bytes))
+    (&mut file).take(HEAD as u64).read_to_end(&mut head).map_err(read_err)?;
+    let kind = sniff(&head)?;
+    check_size(kind, meta.len())?;
+    // The size can change after the check (a download still writing): read within
+    // the limit, on from the head already read.
+    let limit = size_limit(kind);
+    let rest = read_capped(file, limit - head.len() as u64, (meta.len() as usize).saturating_sub(head.len()))
+        .map_err(read_err)?
+        .ok_or_else(|| too_big(kind))?;
+    head.extend(rest);
+    Ok((kind, head))
+}
+
+/// Reads at most `limit` bytes, or `None` when there is more. `size` is the
+/// expected length, so a file is read into one allocation.
+fn read_capped(r: impl std::io::Read, limit: u64, size: usize) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(size.saturating_add(1));
+    r.take(limit + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
 /// What a way of opening files takes. *Open* takes PDFs and *Import Word file* Word
@@ -354,10 +453,10 @@ pub(crate) enum Accept {
     Any,
 }
 
-pub(crate) const NOT_PDF: &str = "This file is not a PDF.";
-pub(crate) const NOT_WORD: &str = "This file is not a Word document.";
-pub(crate) const USE_IMPORT: &str = "This is a Word file. Use Import Word file to convert it to PDF.";
-pub(crate) const USE_OPEN: &str = "This file is a PDF. Use Open to open it.";
+pub(crate) const NOT_PDF: &str = "This file isn't a PDF.";
+pub(crate) const NOT_WORD: &str = "This file isn't a Word file.";
+pub(crate) const USE_IMPORT: &str = "It's a Word file. Use Import Word file to convert it to PDF.";
+pub(crate) const USE_OPEN: &str = "It's a PDF. Use Open instead.";
 
 /// Checks a file's type against what the way it was opened takes.
 pub(crate) fn accepts(accept: Accept, read: Result<Kind, String>) -> Result<Kind, String> {
@@ -451,7 +550,7 @@ async fn open_file(state: &AppState, path: PathBuf, unlock: Option<(u32, String)
             Some((id, _)) => OpenOutcome {
                 file_name,
                 document: None,
-                error: Some("Wrong password. Try again.".into()),
+                error: Some("Wrong password".into()),
                 locked: Some(id),
             },
             None => {
@@ -472,7 +571,7 @@ async fn open_file(state: &AppState, path: PathBuf, unlock: Option<(u32, String)
 #[tauri::command]
 pub async fn unlock_file(state: State<'_, AppState>, locked_id: u32, password: String) -> Result<OpenOutcome, String> {
     let Some(path) = state.locked.lock().unwrap().get(locked_id) else {
-        return Ok(OpenOutcome::failed("?".into(), "This file is no longer waiting for a password. Open it again."));
+        return Ok(OpenOutcome::failed(String::new(), "Open the file again."));
     };
     if let Err(e) = validate_password(&password) {
         return Ok(OpenOutcome { file_name: file_name_of(&path), document: None, error: Some(e), locked: Some(locked_id) });
@@ -515,7 +614,7 @@ pub async fn open_with_dialog(
     for f in files {
         match f.into_path() {
             Ok(p) => out.push(open_path(&state, p, Accept::Pdf).await),
-            Err(e) => out.push(OpenOutcome::failed("?".into(), e.to_string())),
+            Err(e) => out.push(OpenOutcome::failed(String::new(), e.to_string())),
         }
     }
     Ok(out)
@@ -648,6 +747,189 @@ pub fn set_recent_enabled(state: State<'_, AppState>, enabled: bool) -> RecentVi
     state.recent_view()
 }
 
+// ---------- Home ----------
+
+#[tauri::command]
+pub async fn list_home(state: State<'_, AppState>) -> Result<HomeView, String> {
+    Ok(state.home_view().await)
+}
+
+#[tauri::command]
+pub async fn set_home_recent(state: State<'_, AppState>) -> Result<HomeView, String> {
+    Ok(state.use_recent_on_home().await)
+}
+
+/// Asks for a folder for Home to show. `None` when the user cancels.
+#[tauri::command]
+pub async fn choose_home_folder(app: AppHandle, state: State<'_, AppState>) -> Result<Option<HomeView>, String> {
+    // Debug builds only: NOVAPDF_DEV_PICK_FOLDER names a text file, read at each call,
+    // whose first line is the folder to "pick" (an empty file cancels), for the
+    // scripted E2E tests (e2e/). Compiled out of release builds.
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os("NOVAPDF_DEV_PICK_FOLDER").filter(|v| !v.is_empty()) {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        return choose_home_folder_entry(&state, dev_folder_pick(&text)).await;
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    let picked = match rx.await.ok().flatten() {
+        Some(f) => Some(f.into_path().map_err(|e| e.to_string())?),
+        None => None,
+    };
+    choose_home_folder_entry(&state, picked).await
+}
+
+/// The folder named in a `NOVAPDF_DEV_PICK_FOLDER` file: its first non-empty line.
+#[cfg(debug_assertions)]
+pub(crate) fn dev_folder_pick(text: &str) -> Option<PathBuf> {
+    text.lines().map(str::trim).find(|l| !l.is_empty()).map(PathBuf::from)
+}
+
+/// Stores a picked folder (canonical) as Home's source and lists it.
+pub(crate) async fn choose_home_folder_entry(
+    state: &AppState,
+    picked: Option<PathBuf>,
+) -> Result<Option<HomeView>, String> {
+    let Some(dir) = picked else {
+        return Ok(None);
+    };
+    let dir = tokio::task::spawn_blocking(move || {
+        let dir = std::fs::canonicalize(dir).map_err(|e| format!("Couldn't open that folder: {e}"))?;
+        if dir.is_dir() { Ok(dir) } else { Err("That isn't a folder.".to_string()) }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    {
+        let mut home = state.home.lock().unwrap();
+        if let Err(e) = home.set_folder(Some(dir.clone())) {
+            // Refused: nothing changed. Otherwise only the write failed, which is
+            // logged: the folder still applies for this session.
+            if home.folder() != Some(dir) {
+                return Err(e);
+            }
+            eprintln!("{e}");
+        }
+    }
+    Ok(Some(state.home_view().await))
+}
+
+/// Opens a file shown on Home. The UI names it only by its id.
+#[tauri::command]
+pub async fn open_home(state: State<'_, AppState>, id: u32) -> Result<OpenOutcome, String> {
+    Ok(open_home_entry(&state, id).await)
+}
+
+/// A file that was moved or deleted also comes off the recent list. Home showing
+/// the recent files takes what the list takes (a Word file is converted again);
+/// a folder lists PDFs, so it takes only those, as Open does.
+pub(crate) async fn open_home_entry(state: &AppState, id: u32) -> OpenOutcome {
+    let (found, accept) = {
+        let home = state.home.lock().unwrap();
+        (home.path_of(id), if home.folder().is_some() { Accept::Pdf } else { Accept::Any })
+    };
+    let Some(path) = found else {
+        return OpenOutcome::failed(String::new(), "It's no longer on Home.");
+    };
+    let probe = path.clone();
+    let gone = tokio::task::spawn_blocking(move || {
+        std::fs::metadata(&probe).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+    .await
+    .unwrap_or(false);
+    if gone {
+        state.change_recent(|r| r.remove_path(&path));
+        return OpenOutcome::failed(file_name_of(&path), "It was moved or deleted");
+    }
+    open_path(state, path, accept).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverArgs {
+    id: u32,
+    page_index: i32,
+    width: i32,
+    /// The user is flipping through this file's pages: keep it loaded.
+    hold: bool,
+}
+
+pub fn check_cover_args(a: &CoverArgs) -> Result<(), String> {
+    if a.page_index < 0 || !(16..=1200).contains(&a.width) {
+        return Err("Cover page or size is invalid.".into());
+    }
+    Ok(())
+}
+
+/// The reply to `render_cover`: the page count as 4 bytes (little-endian), then the
+/// JPEG. Worker output is untrusted: anything that isn't plainly a JPEG is refused.
+pub fn cover_reply(pages: usize, image: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !image.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err("The PDF engine returned an invalid image.".into());
+    }
+    let mut out = Vec::with_capacity(4 + image.len());
+    out.extend_from_slice(&(pages as u32).to_le_bytes());
+    out.extend(image);
+    Ok(out)
+}
+
+/// Renders one page of a Home file as a cover: `[page count, u32 LE][JPEG]`. Errors
+/// pass through as text, so the UI can tell a file that needs a password.
+#[tauri::command]
+pub async fn render_cover(state: State<'_, AppState>, args: CoverArgs) -> Result<Response, String> {
+    Ok(Response::new(render_cover_entry(&state, args).await?))
+}
+
+pub(crate) async fn render_cover_entry(state: &AppState, args: CoverArgs) -> Result<Vec<u8>, String> {
+    check_cover_args(&args)?;
+    let found = state.home.lock().unwrap().path_of(args.id);
+    let path = found.ok_or("It's no longer on Home.")?;
+    let (pages, image) = if args.hold {
+        if !state.pool.holds(args.id).await {
+            let _permit = state.cover_reads.acquire().await.map_err(|e| e.to_string())?;
+            // Another request may have held it while this one waited.
+            if !state.pool.holds(args.id).await {
+                let bytes = read_blocking(path.clone()).await?;
+                state.pool.hold(args.id, bytes).await?;
+            }
+        }
+        match state.pool.render_held(args.id, args.page_index, args.width).await {
+            // Another file was held in between: render this page without holding.
+            Err(e) if e == NOT_HELD => read_and_cover(state, path, &args).await?,
+            other => other?,
+        }
+    } else {
+        read_and_cover(state, path, &args).await?
+    };
+    cover_reply(pages, image)
+}
+
+/// Reads a file and renders one page of it, opened only for that render.
+async fn read_and_cover(state: &AppState, path: PathBuf, args: &CoverArgs) -> Result<(usize, Vec<u8>), String> {
+    let _permit = state.cover_reads.acquire().await.map_err(|e| e.to_string())?;
+    let bytes = read_blocking(path).await?;
+    state.pool.cover(bytes, args.page_index, args.width).await
+}
+
+/// Reads a Home file for its cover. A Word file has no cover: converting it only
+/// to draw one would cost seconds of a worker, so it fails with `WORD_COVER`.
+async fn read_blocking(path: PathBuf) -> Result<Vec<u8>, String> {
+    let (kind, bytes) = tokio::task::spawn_blocking(move || read_document(&path)).await.map_err(|e| e.to_string())??;
+    match kind {
+        Kind::Pdf => Ok(bytes),
+        Kind::Docx => Err(WORD_COVER.into()),
+    }
+}
+
+/// Lets go of the file Home kept loaded for page flipping.
+#[tauri::command]
+pub async fn release_cover_hold(state: State<'_, AppState>) -> Result<(), String> {
+    state.pool.release_hold().await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn close_document(state: State<'_, AppState>, doc_id: DocId) -> Result<(), String> {
     state.open_files.lock().unwrap().forget(doc_id);
@@ -742,19 +1024,29 @@ pub async fn find_watermarks(
     state: State<'_, AppState>,
     doc_id: DocId,
     text: Option<String>,
+    first: i32,
+    count: i32,
 ) -> Result<WatermarkScan, String> {
     if text.as_ref().is_some_and(|t| t.chars().count() > 500) {
         return Err("Search text is too long.".into());
     }
+    page_range(first, count)?;
     let (v, _) = state
         .pool
-        .call(Lane::Background, Request::FindWatermarks { doc_id, text }, SCAN_TIMEOUT)
+        .call(Lane::Background, Request::FindWatermarks { doc_id, text, first, count }, SCAN_TIMEOUT)
         .await?;
-    serde_json::from_value(v).map_err(|e| e.to_string())
+    check_watermarks(v, count)
 }
 
-/// Checks a page range for `list_annotations`.
-pub fn annotation_range(first: i32, count: i32) -> Result<(), String> {
+/// Worker output is untrusted: at most one entry per page asked for, candidates bounded.
+pub fn check_watermarks(v: serde_json::Value, count: i32) -> Result<WatermarkScan, String> {
+    let scan: WatermarkScan = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    scan.validate(count.max(0) as usize)?;
+    Ok(scan)
+}
+
+/// Checks a page range for `list_annotations` and `find_watermarks`.
+pub fn page_range(first: i32, count: i32) -> Result<(), String> {
     if first < 0 || !(1..=MAX_ANNOT_PAGES).contains(&count) {
         return Err("Page range is invalid.".into());
     }
@@ -771,13 +1063,25 @@ pub async fn list_annotations(
     count: i32,
     background: bool,
 ) -> Result<Vec<PageAnnots>, String> {
-    annotation_range(first, count)?;
+    page_range(first, count)?;
     let lane = if background { Lane::Background } else { Lane::Interactive };
     let (v, _) = state
         .pool
         .call(lane, Request::Annotations { doc_id, first, count }, EXTRACT_TIMEOUT)
         .await?;
-    serde_json::from_value(v).map_err(|e| e.to_string())
+    check_annotations(v)
+}
+
+/// Worker output is untrusted: decode it, then check the bounds of every page.
+pub fn check_annotations(v: serde_json::Value) -> Result<Vec<PageAnnots>, String> {
+    let pages: Vec<PageAnnots> = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    if pages.len() > MAX_ANNOT_PAGES as usize {
+        return Err("The PDF engine returned invalid comments.".into());
+    }
+    for p in &pages {
+        p.validate()?;
+    }
+    Ok(pages)
 }
 
 /// Characters of a page with their boxes, for text selection and highlights.
@@ -852,6 +1156,9 @@ pub struct SaveOutcome {
     warnings: Vec<String>,
     /// The saved file needs a password to open.
     protected: bool,
+    /// The pages came from files with different passwords; a warning says which one
+    /// the saved file takes, so the UI doesn't say "the same password".
+    mixed_passwords: bool,
     /// Size of the saved file, in bytes.
     size: u64,
     /// For a compressed save: the size of the source files the pages come from, together.
@@ -897,7 +1204,7 @@ pub(crate) fn save_encryption(
         return Ok((None, None));
     };
     let warning = (passwords.len() > 1).then(|| {
-        "These pages come from files with different passwords. The saved file opens with the password of the first of them in the page order.".to_string()
+        "Opens with the first page's password (the files had different ones)".to_string()
     });
     Ok((Some(Encrypt { password: first, key: key()? }), warning))
 }
@@ -988,8 +1295,9 @@ pub async fn save_with_dialog(
     tokio::task::spawn_blocking(move || write_atomically(&path_for_write, &bytes))
         .await
         .map_err(|e| e.to_string())??;
+    let mixed_passwords = mixed.is_some();
     warnings.extend(mixed);
-    Ok(Some(SaveOutcome { path: target.to_string_lossy().into_owned(), warnings, protected, size, original_size }))
+    Ok(Some(SaveOutcome { path: target.to_string_lossy().into_owned(), warnings, protected, mixed_passwords, size, original_size }))
 }
 
 /// Writes to a temporary file in the same folder, then renames over the target, so a
@@ -1007,7 +1315,7 @@ fn write_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not save {}: {e}", target.display()));
+        return Err(format!("Couldn't write the file: {e}"));
     }
     Ok(())
 }

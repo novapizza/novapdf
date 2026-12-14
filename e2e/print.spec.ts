@@ -2,7 +2,7 @@
 // the app's own interface. The system print dialog cannot be driven from a test, so
 // window.print is replaced by a recorder that checks what the dialog would get.
 import { FIXTURES } from "./paths";
-import { expect, statusBar, test, showView } from "./app";
+import { expect, pageField, showView, test } from "./app";
 
 test.use({ appOptions: { grants: [FIXTURES.sample] } });
 
@@ -15,12 +15,12 @@ declare global {
 test("Ctrl+P prints every page, turned as in the workspace, and none of the app", async ({ app }) => {
   const { page } = app;
   await app.drop([FIXTURES.sample]);
-  await expect(statusBar(page)).toContainText("of 3");
+  await expect(pageField(page)).toHaveAttribute("data-tip", /of 3\b/);
 
-  // Turn page 2 on its side: it must print turned, like a save would write it.
+  // Turn page 1 on its side (Organize comes in with the current page selected): it
+  // must print turned, like a save would write it.
   await showView(page, "Organize");
-  await page.getByLabel("Page 2", { exact: true }).click();
-  await page.getByRole("button", { name: /Rotate \+90°/ }).click();
+  await page.keyboard.press("r");
 
   await page.evaluate(() => {
     window.__printed = [];
@@ -35,9 +35,7 @@ test("Ctrl+P prints every page, turned as in the workspace, and none of the app"
   const [job] = await page.evaluate(() => window.__printed!);
   expect(job.pages).toBe(3);
   // Rendered at print resolution (Letter at 150 dpi is 1275 px wide; turned, 1650).
-  expect(job.widths[0]).toBe(1275);
-  expect(job.widths[1]).toBe(1650);
-  expect(job.widths[2]).toBe(1275);
+  expect(job.widths).toEqual([1650, 1275, 1275]);
 
   // In print media only the page images show.
   await page.emulateMedia({ media: "print" });

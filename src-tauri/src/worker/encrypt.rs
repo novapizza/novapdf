@@ -17,7 +17,7 @@ use lopdf::{Document, EncryptionState, EncryptionVersion, Permissions};
 /// Encrypts `pdf` so it opens only with `password`. `key` is the 32-byte file
 /// encryption key, which must be random.
 pub fn encrypt(pdf: &[u8], password: &str, key: &[u8]) -> Result<Vec<u8>, String> {
-    let fail = |e: lopdf::Error| format!("The file could not be password-protected: {e}");
+    let fail = |e: lopdf::Error| format!("Couldn't add the password: {e}");
     if key.len() != 32 {
         return Err("The encryption key is invalid.".into());
     }
@@ -35,10 +35,10 @@ pub fn encrypt(pdf: &[u8], password: &str, key: &[u8]) -> Result<Vec<u8>, String
         user_password: password,
         permissions: Permissions::all(),
     })
-    .map_err(|e| format!("The file could not be password-protected: {e}"))?;
+    .map_err(|e| format!("Couldn't add the password: {e}"))?;
     doc.encrypt(&state).map_err(fail)?;
     let mut out = Vec::with_capacity(pdf.len() + 4096);
-    doc.save_to(&mut out).map_err(|e| format!("The file could not be password-protected: {e}"))?;
+    doc.save_to(&mut out).map_err(|e| format!("Couldn't add the password: {e}"))?;
     Ok(out)
 }
 

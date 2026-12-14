@@ -138,9 +138,9 @@ fn full_pipeline() {
     assert!(y1 as f32 <= 203.0 && y0 as f32 >= 185.0, "rendered y {y0}..{y1}");
 
     // ---- 4. Watermark detection.
-    let scan = extract::find_watermarks(&src, None).unwrap();
+    let scan = extract::find_watermarks(&src, None, 0, 50).unwrap();
     assert_eq!(scan.marked_objects, 1);
-    let scan_text = extract::find_watermarks(&src, Some("confidential")).unwrap();
+    let scan_text = extract::find_watermarks(&src, Some("confidential"), 0, 50).unwrap();
     assert!(scan_text.marked_objects + scan_text.matching_text >= 1);
 
     // ---- 5. Edit: replace the paragraph with Vietnamese text (needs an embedded
@@ -314,21 +314,28 @@ fn full_pipeline() {
         assert!((q.bounds.width - p.bounds.width).abs() < 0.05, "{:?} lost its spacing", p.text);
     }
 
-    // ---- 11. Text search for watermarks: exact body-text matches count, fragments of
-    // upright opaque text do not, and a blank query is the same as no query.
+    // ---- 11. Text search for watermarks: upright opaque text never matches, not even
+    // when it reads exactly the phrase, and a blank query is the same as no query.
     let wm_src = Doc::load(&lib, source_bytes.clone()).unwrap();
-    let scan = extract::find_watermarks(&wm_src, Some("  Second Paragraph ")).unwrap();
-    assert_eq!((scan.marked_objects, scan.matching_text), (1, 1), "{scan:?}");
-    let scan = extract::find_watermarks(&wm_src, Some("Second paragraph and more")).unwrap();
+    let scan = extract::find_watermarks(&wm_src, Some("  Second Paragraph "), 0, 50).unwrap();
+    assert_eq!((scan.marked_objects, scan.matching_text), (1, 0), "upright body text stays: {scan:?}");
+    assert!(scan.pages[0].text.is_empty(), "{scan:?}");
+    // The tagged watermark is listed once, as tagged, even when the search names it.
+    let scan = extract::find_watermarks(&wm_src, Some("confidential"), 0, 50).unwrap();
+    assert_eq!((scan.marked_objects, scan.matching_text), (1, 0), "{scan:?}");
+    // A page range past the end finds nothing; a range scans only its own pages.
+    let past = extract::find_watermarks(&wm_src, None, wm_src.page_count(), 5).unwrap();
+    assert!(past.pages.is_empty() && past.marked_objects == 0);
+    let scan = extract::find_watermarks(&wm_src, Some("Second paragraph and more"), 0, 50).unwrap();
     assert_eq!(scan.matching_text, 0, "upright body text is never a fragment match");
-    let scan = extract::find_watermarks(&wm_src, Some("   ")).unwrap();
+    let scan = extract::find_watermarks(&wm_src, Some("   "), 0, 50).unwrap();
     assert_eq!((scan.marked_objects, scan.matching_text), (1, 0));
 
     // ---- 12. Sanitizing on save removes annotations that can run code or carry files,
     // keeps safe links, notes and watermark annotations; without sanitize all stay.
     let annotated = annotated_pdf();
     let adoc = Doc::load(&lib, annotated.clone()).unwrap();
-    let scan = extract::find_watermarks(&adoc, None).unwrap();
+    let scan = extract::find_watermarks(&adoc, None, 0, 50).unwrap();
     assert_eq!(scan.annotations, 1);
     assert_eq!(scan.pages[0].annots, [6]);
     let mut docs = HashMap::new();
@@ -355,7 +362,9 @@ fn full_pipeline() {
     let stamped = edit::save(&lib, &docs, &[page0(), page0()], Some(&wm), false, &mut fonts).unwrap();
     let stamped = Doc::load(&lib, stamped.bytes).unwrap();
     assert_eq!(stamped.page_count(), 2);
-    assert_eq!(extract::find_watermarks(&stamped, None).unwrap().marked_objects, 2);
+    assert_eq!(extract::find_watermarks(&stamped, None, 0, 50).unwrap().marked_objects, 2);
+    let second = extract::find_watermarks(&stamped, None, 1, 1).unwrap();
+    assert_eq!((second.marked_objects, second.pages[0].page_index), (1, 1));
     assert!(edit::save(&lib, &docs, &[], None, true, &mut fonts).is_err());
     let missing = OutputPage { doc_id: 404, ..page0() };
     assert!(edit::save(&lib, &docs, &[missing], None, true, &mut fonts).is_err());
@@ -531,7 +540,7 @@ fn full_pipeline() {
     let d = annot_dicts(&moved).into_iter().find(|d| d.contains("/NM (n1)")).unwrap();
     assert!(d.contains("/RC") && d.contains(&format!("/M ({date})")), "{d}");
     // Highlights stay with their text; nothing goes off the page (412 × 692 here).
-    assert!(save_with(move_to(3, 10.0, 10.0)).unwrap_err().contains("Only notes"));
+    assert!(save_with(move_to(3, 10.0, 10.0)).unwrap_err().contains("Only notes and drawings"));
     assert!(save_with(move_to(0, 400.0, 10.0)).unwrap_err().contains("outside the page"));
     let off = PageEdits {
         annotations: vec![NewAnnot { shape: AnnotShape::Note { x: 10.0, y: 690.0 }, ..new_annots[0].clone() }],
@@ -556,7 +565,86 @@ fn full_pipeline() {
     // Display space of the turned page is 692 × 412: (60, 100) maps to (692 - 100 - 20, 60).
     assert!((turned_note.rect.x - 572.0).abs() < 0.5 && (turned_note.rect.y - 60.0).abs() < 0.5, "{:?}", turned_note.rect);
 
-    // ---- 17. Outline: flat, in document order, with depth, page and display-space y.
+    // ---- 17. Drawings in the file: listed with their strokes in display space, and
+    // moved in place (Rect and InkList), drawn at the new place after a save. First the
+    // app's own drawing saved above (its appearance stream written by PDFium).
+    let own = annots::list(&reloaded, 0, 1).unwrap().remove(0).annots;
+    let own = own.iter().find(|a| a.subtype == "Ink").expect("the saved drawing is listed");
+    let info = own.ink.as_ref().expect("its strokes are listed");
+    assert_eq!(info.strokes, [vec![Point { x: 200.0, y: 300.0 }, Point { x: 300.0, y: 300.0 }]]);
+    assert_eq!((info.width, info.opacity), (6.0, 1.0));
+    let mut cdocs = HashMap::new();
+    cdocs.insert(10, Doc::load(&lib, saved.clone()).unwrap());
+    let shift = |index: u32, at: (f32, f32)| PageEdits {
+        changed_annots: vec![AnnotChange { index, contents: None, at: Some(Point { x: at.0, y: at.1 }), date: date.into() }],
+        ..Default::default()
+    };
+    let edits = shift(own.index, (own.rect.x + 40.0, own.rect.y + 100.0));
+    let out = OutputPage { doc_id: 10, page_index: 0, rotation: 0, edits: Some(edits.clone()) };
+    let moved = Doc::load(&lib, edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).unwrap().bytes).unwrap();
+    let after = annots::list(&moved, 0, 1).unwrap().remove(0).annots;
+    let after = after.iter().find(|a| a.index == own.index).unwrap();
+    assert!((after.rect.x - own.rect.x - 40.0).abs() < 0.05 && (after.rect.y - own.rect.y - 100.0).abs() < 0.05, "{:?}", after.rect);
+    let pts = &after.ink.as_ref().unwrap().strokes[0];
+    assert!((pts[0].x - 240.0).abs() < 0.05 && (pts[0].y - 400.0).abs() < 0.05 && (pts[1].x - 340.0).abs() < 0.05, "{pts:?}");
+    let blue = |png: &[u8], x: u32, y: u32| {
+        let px = image::load_from_memory(png).unwrap().to_rgb8().get_pixel(x, y).0;
+        px[2] > 150 && px[0] < 100
+    };
+    let png = edit::render(&lib, &moved, 0, 412, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    assert!(blue(&png, 290, 400) && !blue(&png, 250, 300), "the saved drawing is drawn where it was moved to");
+    // Thumbnails render the move through the scratch path.
+    let thumb = edit::render(&lib, &cdocs[&10], 0, 412, ImageFormat::Png, 0, Some(&edits), None, &mut fonts).unwrap();
+    assert!(blue(&thumb, 290, 400) && !blue(&thumb, 250, 300), "a moved drawing in a thumbnail");
+
+    // Drawings from other tools on a page turned in the file (/Rotate 90): one with an
+    // appearance stream in its own form space, one without (PDFium draws it from the
+    // InkList), and one with more points than are listed.
+    let inked = ink_pdf();
+    cdocs.insert(11, Doc::load(&lib, inked.clone()).unwrap());
+    let listed = annots::list(&cdocs[&11], 0, 1).unwrap().remove(0).annots;
+    assert_eq!(listed.iter().map(|a| a.subtype.as_str()).collect::<Vec<_>>(), ["Ink", "Ink", "Ink"]);
+    let (with_ap, plain, huge) = (&listed[0], &listed[1], &listed[2]);
+    // Page (55..145, 60) on a page turned 90° shows as a vertical line at x 60.
+    let s = &with_ap.ink.as_ref().unwrap().strokes[0];
+    assert!((s[0].x - 60.0).abs() < 0.05 && (s[0].y - 55.0).abs() < 0.05 && (s[1].y - 145.0).abs() < 0.05, "{s:?}");
+    assert_eq!((with_ap.ink.as_ref().unwrap().width, with_ap.ink.as_ref().unwrap().opacity), (4.0, 0.5));
+    assert_eq!(plain.ink.as_ref().unwrap().width, 1.0, "no /Border: 1 pt");
+    assert!(huge.ink.is_none(), "past the point cap no strokes are listed");
+    let centre = |a: &novapdf_lib::protocol::AnnotInfo| {
+        let s = &a.ink.as_ref().unwrap().strokes[0];
+        ((s[0].x + s[s.len() - 1].x) / 2.0, (s[0].y + s[s.len() - 1].y) / 2.0)
+    };
+    let ((ax, ay), (bx, by)) = (centre(with_ap), centre(plain));
+    let edits = PageEdits {
+        changed_annots: vec![
+            AnnotChange { index: 0, contents: None, at: Some(Point { x: with_ap.rect.x + 100.0, y: with_ap.rect.y + 50.0 }), date: date.into() },
+            AnnotChange { index: 1, contents: None, at: Some(Point { x: plain.rect.x - 50.0, y: plain.rect.y + 30.0 }), date: date.into() },
+        ],
+        ..Default::default()
+    };
+    let out = OutputPage { doc_id: 11, page_index: 0, rotation: 0, edits: Some(edits) };
+    let saved_ink = edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).unwrap().bytes;
+    let dicts = annot_dicts(&saved_ink);
+    assert!(dicts[0].contains("/AP"), "the appearance stream is kept: {}", dicts[0]);
+    let moved = Doc::load(&lib, saved_ink).unwrap();
+    let relisted = annots::list(&moved, 0, 1).unwrap().remove(0).annots;
+    assert_eq!(centre(&relisted[0]), (ax + 100.0, ay + 50.0), "InkList moved");
+    assert_eq!(centre(&relisted[1]), (bx - 50.0, by + 30.0), "InkList moved");
+    let png = edit::render(&lib, &moved, 0, 600, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let rgb = image::load_from_memory(&png).unwrap().to_rgb8();
+    let at = |x: f32, y: f32| rgb.get_pixel(x.round() as u32, y.round() as u32).0;
+    let (a_new, a_old) = (at(ax + 100.0, ay + 50.0), at(ax, ay));
+    assert!(a_new[2] > 150 && a_new[0] < 200 && a_old[0] > 200, "drawn by its AP at the new place: {a_new:?} {a_old:?}");
+    let (b_new, b_old) = (at(bx - 50.0, by + 30.0), at(bx, by));
+    // A 1 pt red line: anti-aliased to pink at this scale.
+    assert!(b_new[0] > 200 && b_new[1] < 180 && b_old[1] > 200, "drawn from the InkList at the new place: {b_new:?} {b_old:?}");
+    // A drawing with too many points to list does not move either.
+    let out = OutputPage { doc_id: 11, page_index: 0, rotation: 0, edits: Some(shift(2, (huge.rect.x + 5.0, huge.rect.y))) };
+    let err = edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).map(|_| ()).unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+
+    // ---- 18. Outline: flat, in document order, with depth, page and display-space y.
     let odoc = Doc::load(&lib, outline_pdf()).unwrap();
     let o = outline::list(&odoc);
     let rows: Vec<(&str, u32, Option<i32>, bool)> =
@@ -583,7 +671,46 @@ fn full_pipeline() {
     let plain = Doc::load(&lib, comment_pdf()).unwrap();
     assert_eq!(outline::list(&plain), Default::default());
 
-    // ---- 18. Compression: a save of a page with a large picture drawn 2 inches wide is
+    // ---- 19. Untagged watermarks: large text turned off the axes or see-through is a
+    // candidate, keyed by its text; vertical labels, small rotated headers, body text
+    // and invisible OCR text are not. Removing the candidates keeps everything else.
+    let wdoc = Doc::load(&lib, untagged_watermark_pdf()).unwrap();
+    let scan = extract::find_watermarks(&wdoc, None, 0, 50).unwrap();
+    assert_eq!((scan.marked_objects, scan.annotations, scan.matching_text), (0, 0, 0));
+    let found: Vec<Vec<(u32, &str, bool)>> = scan
+        .pages
+        .iter()
+        .map(|p| p.candidates.iter().map(|c| (c.object, c.key.as_str(), c.lone)).collect())
+        .collect();
+    assert_eq!(
+        found,
+        [
+            vec![(0, "sample copy", true), (4, "draft draft", true)],
+            vec![(0, "sample copy", true)],
+            vec![(1, "one off", false), (2, "draft draft", true)],
+        ],
+        "{scan:?}"
+    );
+    // Chunks find the same per page.
+    assert_eq!(extract::find_watermarks(&wdoc, None, 2, 1).unwrap().pages[0].candidates, scan.pages[2].candidates);
+    // A search still lists its matches apart from the candidates.
+    let searched = extract::find_watermarks(&wdoc, Some("draft draft"), 0, 50).unwrap();
+    assert_eq!((searched.matching_text, searched.pages[0].text.as_slice()), (2, &[4][..]));
+    // Upright opaque body text that reads exactly the phrase is not a match.
+    let body = extract::find_watermarks(&wdoc, Some("Body text stays"), 0, 50).unwrap();
+    assert_eq!(body.matching_text, 0, "{body:?}");
+    let mut wdocs = HashMap::new();
+    wdocs.insert(12, Doc::load(&lib, untagged_watermark_pdf()).unwrap());
+    let edits = PageEdits { removed_objects: vec![0, 4], ..Default::default() };
+    let out = OutputPage { doc_id: 12, page_index: 0, rotation: 0, edits: Some(edits) };
+    let cleaned = Doc::load(&lib, edit::save(&lib, &wdocs, &[out], None, false, &mut fonts).unwrap().bytes).unwrap();
+    assert!(extract::find_watermarks(&cleaned, None, 0, 50).unwrap().pages.is_empty());
+    let left = extract::extract_page(&cleaned, 0, &mut fonts).unwrap();
+    let mut texts: Vec<&str> = left.paragraphs.iter().map(|p| p.text.as_str()).chain(left.loose.iter().map(|l| l.text.as_str())).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, ["Body text stays", "Column label running up the page", "Q1 total"]);
+
+    // ---- 20. Compression: a save of a page with a large picture drawn 2 inches wide is
     // much smaller, opens in PDFium and draws the picture in the same place.
     let mut docs = HashMap::new();
     docs.insert(7, Doc::load(&lib, image_pdf()).unwrap());
@@ -606,11 +733,11 @@ not really".to_vec();
     let (kept, warning) = compress::compress_checked(&lib, saved.clone(), CompressLevel::Lossless, 2);
     assert_eq!((kept == saved, warning.as_deref()), (true, Some(compress::COMPRESS_FAILED)));
 
-    // ---- 19. Watermarks tagged as the PDF spec and Acrobat do, with the name
+    // ---- 21. Watermarks tagged as the PDF spec and Acrobat do, with the name
     // /Subtype /Watermark (PDFium cannot read name values), inline or through the
     // /Properties the page inherits. A /Header artifact is not a watermark.
     let spec = Doc::load(&lib, spec_watermark_pdf()).unwrap();
-    let scan = extract::find_watermarks(&spec, None).unwrap();
+    let scan = extract::find_watermarks(&spec, None, 0, 50).unwrap();
     assert_eq!(scan.marked_objects, 2, "{scan:?}");
     assert_eq!(scan.pages[0].objects, [1, 2]);
     let text = extract::extract_page(&spec, 0, &mut fonts).unwrap();
@@ -619,7 +746,7 @@ not really".to_vec();
     let paragraphs: Vec<&str> = text.paragraphs.iter().map(|p| p.text.as_str()).collect();
     assert_eq!(paragraphs, ["Running header", "Body text"]);
 
-    // ---- 20. Font subsetting: text that needs an installed TrueType font embeds only
+    // ---- 22. Font subsetting: text that needs an installed TrueType font embeds only
     // the glyphs used. The page draws exactly as with the whole font, its text reads
     // back the same, and a save through `edit::save` is subset too.
     let text = "Xin chào Việt Nam — tiếng Việt có dấu";
@@ -672,6 +799,60 @@ not really".to_vec();
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(found.iter().all(|(name, mapped)| *mapped && name.as_bytes()[6] == b'+'), "{found:?}");
     assert!(saved.len() * 4 < full.len(), "{} -> {}", full.len(), saved.len());
+}
+
+
+/// Three Letter pages of untagged text. Page 1: a light-grey 80 pt "SAMPLE COPY" at
+/// 45°, body text, a 40 pt label turned 90°, a 10 pt header at 45°, and a 30%
+/// see-through 72 pt "DRAFT DRAFT". Page 2: the diagonal again in other case and
+/// spacing, body text, and invisible (OCR) diagonal text. Page 3: body text, a
+/// diagonal "ONE OFF" too short to count alone, and the see-through text again.
+fn untagged_watermark_pdf() -> Vec<u8> {
+    let diag = |size: u32, text: &str| format!("q 0.9 g BT /F1 {size} Tf 0.7071 0.7071 -0.7071 0.7071 120 150 Tm ({text}) Tj ET Q");
+    let body = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (Body text stays) Tj ET";
+    let draft = "q /GS1 gs BT /F1 72 Tf 1 0 0 1 40 400 Tm (DRAFT DRAFT) Tj ET Q";
+    let pages = [
+        [
+            diag(80, "SAMPLE COPY"),
+            body.into(),
+            "BT /F1 40 Tf 0 1 -1 0 300 100 Tm (Column label running up the page) Tj ET".into(),
+            "BT /F1 10 Tf 0.7071 0.7071 -0.7071 0.7071 400 400 Tm (Q1 total) Tj ET".into(),
+            draft.into(),
+        ]
+        .join("\n"),
+        [diag(80, "Sample  copy"), body.into(), "BT 3 Tr /F1 80 Tf 0.7071 0.7071 -0.7071 0.7071 120 150 Tm (HIDDEN OCR LAYER) Tj ET".into()]
+            .join("\n"),
+        [body.into(), diag(80, "ONE OFF"), draft.into()].join("\n"),
+    ];
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R] /Count 3 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /ExtGState /ca 0.3 /CA 0.3 >>".to_string(),
+    ];
+    for i in 0..3 {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 3 0 R >> /ExtGState << /GS1 4 0 R >> >> /Contents {} 0 R >>",
+            8 + i
+        ));
+    }
+    for content in &pages {
+        objects.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len() + 1));
+    }
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).into_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for off in offsets {
+        pdf.extend(format!("{off:010} 00000 n \n").into_bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).into_bytes());
+    pdf
 }
 
 /// A page with body text, two watermarks tagged with the name /Subtype /Watermark (one
@@ -861,6 +1042,38 @@ fn comment_pdf() -> Vec<u8> {
          /QuadPoints [150 625 230 625 150 595 230 595] /C [1 1 0] /Contents (hl) >>"
             .to_string(),
         "<< /Type /Annot /Subtype /Text /F 2 /Rect [300 300 320 320] /Contents (hidden) >>".to_string(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).into_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for off in offsets {
+        pdf.extend(format!("{off:010} 00000 n \n").into_bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).into_bytes());
+    pdf
+}
+
+/// A one-page PDF turned 90° in the file (/Rotate 90), with three drawings: a blue
+/// one with an appearance stream drawn in its own form space at half opacity, a red
+/// one without an appearance stream or /Border, and one with 50 001 points.
+fn ink_pdf() -> Vec<u8> {
+    let ap = "0 0 1 RG 4 w 5 10 m 95 10 l S";
+    let huge = "15 15 ".repeat(50_001);
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Rotate 90 /Annots [4 0 R 5 0 R 7 0 R] >>".to_string(),
+        "<< /Type /Annot /Subtype /Ink /Rect [50 50 150 70] /InkList [[55 60 145 60]] /Border [0 0 4] \
+         /C [0 0 1] /CA 0.5 /F 4 /AP << /N 6 0 R >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Ink /Rect [200 300 300 320] /InkList [[205 310 295 310]] /C [1 0 0] /F 4 >>".to_string(),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Length {} >>\nstream\n{ap}\nendstream", ap.len()),
+        format!("<< /Type /Annot /Subtype /Ink /Rect [10 10 20 20] /InkList [[{huge}]] /C [0 0 0] /F 4 >>"),
     ];
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();

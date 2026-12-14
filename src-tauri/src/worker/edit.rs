@@ -604,10 +604,8 @@ fn fallback_warnings(pages: &HashSet<usize>) -> Vec<String> {
     let mut list: Vec<usize> = pages.iter().map(|p| p + 1).collect();
     list.sort_unstable();
     let list: Vec<String> = list.iter().map(|n| n.to_string()).collect();
-    vec![format!(
-        "Page {} could not be edited in place, so its content was rewritten. Check its layout and spacing.",
-        list.join(", ")
-    )]
+    let what = if list.len() == 1 { "page" } else { "pages" };
+    vec![format!("NovaQuire rebuilt {what} {}. Check the layout.", list.join(", "))]
 }
 
 /// Builds the output with PDFium. Objects to remove stay in place (except on

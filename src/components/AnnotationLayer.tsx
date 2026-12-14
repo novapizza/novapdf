@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   NOTE_SIZE,
@@ -6,10 +6,12 @@ import {
   annotBounds,
   formatAnnotDate,
   hasComment,
+  isMovable,
   isNote,
   kindLabel,
   loadPageAnnots,
   repliesTo,
+  shiftStrokes,
   visibleAnnots,
 } from "../lib/annotations";
 import { errorMessage } from "../lib/api";
@@ -25,16 +27,26 @@ import {
 } from "../lib/textSelect";
 import type { AnnotInfo, NewAnnot, PageEdits, Point, RGB, Rect, Rotation } from "../lib/types";
 import type { PageItem } from "../state/workspace";
-import { Icon, type IconName } from "./Icon";
+import { Icon } from "./nova/Icon";
+import { CALLOUT_GAP, CalloutArrow } from "./nova/CalloutArrow";
+import { ACCENT_BUTTON, BARE_ROW_DANGER_BUTTON, BUTTON, TEXT_AREA, TOOL_BUTTON } from "./nova/button-classes";
+import { MENU_BOX, PANEL_BOX } from "./nova/menu-classes";
+import { withKey } from "../lib/keys";
+import { highlightCursor } from "../lib/cursors";
 
-export type ReadTool = "hand" | "select" | "highlight" | "note" | "ink";
+/** The comment layer's tools. The Pointer opens and moves comments, selects text
+ *  by dragging, and hands a plain click on text to the page (which edits the
+ *  paragraph there). */
+export type ReadTool = "pointer" | "highlight" | "note" | "ink";
 
 export interface AnnotStyle {
   highlight: RGB;
   note: RGB;
   ink: RGB;
-  /** Ink draws as a wide, see-through marker instead of a pen. */
-  marker: boolean;
+  /** Draw's opacity, 0.3 / 0.6 / 1 (Jasper, 2026-12-11: instead of the marker). */
+  inkOpacity: number;
+  /** Draw's pen width in points, 1 / 2 / 4. */
+  inkWidth: number;
 }
 
 /** A comment on a page: one already in the file (by index) or one made in the app. */
@@ -68,21 +80,15 @@ export interface AnnotActions {
    *  what was typed as it closes. True when something was open. */
   dismiss(): boolean;
   remove(pageId: string, ref: AnnotRef): void;
-  /** Moves a note so its top-left corner is at `at` (display space). */
+  /** Moves a note or drawing so its top-left corner is at `at` (display space). */
   move(pageId: string, ref: AnnotRef, at: Point): void;
   highlightSelection(): void;
   copySelection(): void;
-  error(message: string): void;
+  /** A failure: "Couldn't …", and the raw reason. */
+  error(message: string, reason?: string): void;
 }
 
-export const READ_TOOLS: { key: ReadTool; label: string; icon: IconName; title: string }[] = [
-  { key: "hand", label: "Hand", icon: "hand", title: "Scroll, read and open comments (Esc)" },
-  { key: "select", label: "Select", icon: "pointer", title: "Select text to copy or highlight" },
-  { key: "highlight", label: "Highlight", icon: "highlighter", title: "Drag over text to highlight it" },
-  { key: "note", label: "Note", icon: "note", title: "Click to add a sticky note" },
-  { key: "ink", label: "Draw", icon: "ink", title: "Draw freehand with a pen or a marker" },
-];
-
+/** The Read view's comment tools. `tip`: the one-word tooltip, with its key. */
 export const SWATCHES: { name: string; rgb: RGB }[] = [
   { name: "Yellow", rgb: [255, 235, 59] },
   { name: "Green", rgb: [165, 214, 167] },
@@ -96,23 +102,26 @@ export const DEFAULT_ANNOT_STYLE: AnnotStyle = {
   highlight: [255, 235, 59],
   note: [255, 235, 59],
   ink: [229, 57, 53],
-  marker: false,
+  inkOpacity: 1,
+  inkWidth: 2,
 };
 
-/** Which colour of the style a tool uses (the marker draws in the highlight colour). */
-export function styleSlot(tool: ReadTool, marker: boolean): "highlight" | "note" | "ink" {
+/** Which colour of the style a tool uses. */
+export function styleSlot(tool: ReadTool): "highlight" | "note" | "ink" {
   if (tool === "note") return "note";
-  if (tool === "ink" && !marker) return "ink";
+  if (tool === "ink") return "ink";
   return "highlight";
 }
 
-export const MARKER_WIDTH = 12;
-export const MARKER_OPACITY = 0.4;
 export const PEN_WIDTH = 2;
 const DELAY_MS = 90;
 const CARD_W = 260;
 /** Most points kept per ink stroke (validation allows more over all strokes). */
 const MAX_STROKE_POINTS = 5000;
+/** Narrowest a drawing's click target gets, in screen pixels, so thin lines can be grabbed. */
+const INK_HIT_PX = 8;
+/** A drawing's click target is this much wider than its line. */
+const INK_HIT_GROW = 1.1;
 
 interface Props {
   page: PageItem;
@@ -122,9 +131,14 @@ interface Props {
   scale: number;
   rotation: Rotation;
   edits: PageEdits;
-  /** Read view: tools, click targets and the card. Edit mode only shows new comments, dimmed. */
+  /** Tools, click targets and the card. Off (Add text) it only shows new comments, dimmed. */
   interactive: boolean;
   tool: ReadTool;
+  /** Pointer: whether a point is on the page's text (a paragraph), for the I-beam. */
+  isText?: (pt: Point) => boolean;
+  /** Pointer: a click without a drag on the page. True if the page took it
+   *  (it opened a paragraph); otherwise the click only closes what is open. */
+  onTextClick?: (pt: Point) => boolean;
   style: AnnotStyle;
   author: string;
   selected: AnnotRef | null;
@@ -133,6 +147,9 @@ interface Props {
   textSel: TextSel | null;
   find?: FindMarks | null;
   rank: number;
+  /** A text box on this page is being typed into: the comment targets drop under the
+   *  edit layer, so presses inside the editor reach it. */
+  under?: boolean;
   actions: AnnotActions;
 }
 
@@ -145,9 +162,14 @@ export interface FindMarks {
 
 const rgb = (c: RGB) => `rgb(${c[0]},${c[1]},${c[2]})`;
 
-type Gesture = { kind: "ink"; points: Point[] } | { kind: "text"; a: number; b: number; moved: boolean };
+type Gesture =
+  | { kind: "ink"; points: Point[] }
+  | { kind: "text"; a: number; b: number; moved: boolean; pt: Point }
+  /** Pointer: a press where there is no character; a click if it doesn't move. */
+  | { kind: "click"; pt: Point };
 
-/** A note being dragged: where it started, where the pointer went down, where it is now. */
+/** A note or drawing being dragged: where its top-left corner started, where the
+ *  pointer went down, where the corner is now. */
 interface Drag {
   ref: AnnotRef;
   origin: Point;
@@ -156,7 +178,7 @@ interface Drag {
   moved: boolean;
 }
 
-/** Pointer travel, in points, before a press on a note becomes a drag. */
+/** Pointer travel, in points, before a press on a note or drawing becomes a drag. */
 const DRAG_START = 3;
 
 export function AnnotationLayer(p: Props) {
@@ -174,7 +196,7 @@ export function AnnotationLayer(p: Props) {
     const start = () =>
       loadPageAnnots(page.docId, page.pageIndex).then(
         (r) => alive && setFileList(r.annots),
-        (e) => alive && actions.error(`Comments on page ${page.pageIndex + 1}: ${errorMessage(e)}`),
+        (e) => alive && actions.error(`Couldn't read comments on page ${page.pageIndex + 1}`, errorMessage(e)),
       );
     const t = rank.current === 0 ? (start(), undefined) : setTimeout(start, DELAY_MS);
     return () => {
@@ -185,7 +207,7 @@ export function AnnotationLayer(p: Props) {
   const fileAnnots = useMemo(() => visibleAnnots(fileList ?? [], edits), [fileList, edits]);
 
   // ---- characters, only while a text tool is in use ----
-  const wantsText = interactive && (tool === "select" || tool === "highlight");
+  const wantsText = interactive && (tool === "pointer" || tool === "highlight");
   const [chars, setChars] = useState<PageChars | null>(null);
   useEffect(() => {
     if (!wantsText) return;
@@ -193,7 +215,7 @@ export function AnnotationLayer(p: Props) {
     const start = () =>
       loadTextChars(page.docId, page.pageIndex).then(
         (c) => alive && setChars(c),
-        (e) => alive && actions.error(`Text on page ${page.pageIndex + 1}: ${errorMessage(e)}`),
+        (e) => alive && actions.error(`Couldn't read text on page ${page.pageIndex + 1}`, errorMessage(e)),
       );
     const t = rank.current === 0 ? (start(), undefined) : setTimeout(start, DELAY_MS);
     return () => {
@@ -221,8 +243,9 @@ export function AnnotationLayer(p: Props) {
     e.preventDefault();
     const pt = toPoint(e);
     if (tool === "note") {
-      // A click while a card is open only closes it: the next click adds a note.
-      if (actions.dismiss()) return;
+      // Like Add text: a click closes what is open and places a new note there. An
+      // empty note just placed goes; one with text keeps it (its card saves on close).
+      actions.dismiss();
       const x = Math.min(Math.max(0, pt.x - NOTE_SIZE / 2), width - NOTE_SIZE);
       const y = Math.min(Math.max(0, pt.y - NOTE_SIZE / 2), height - NOTE_SIZE);
       actions.placeNote(page.id, { x, y });
@@ -236,15 +259,30 @@ export function AnnotationLayer(p: Props) {
     }
     const at = chars ? charAt(chars, pt.x, pt.y) : null;
     if (at == null) {
-      actions.dismiss();
+      if (tool === "pointer") setGesture({ kind: "click", pt });
+      else actions.dismiss();
       return;
     }
-    setGesture({ kind: "text", a: at, b: at, moved: false });
+    setGesture({ kind: "text", a: at, b: at, moved: false, pt });
   };
 
   const onMove = (e: React.PointerEvent) => {
-    if (!gesture) return;
+    if (!gesture) {
+      // The I-beam where the tool works on text, the arrow elsewhere: for the
+      // Pointer only over text that can be edited (a paragraph, when the page
+      // says); for Highlight over any text.
+      if (tool === "pointer" || tool === "highlight") {
+        const pt = toPoint(e);
+        const over =
+          tool === "pointer" && p.isText ? p.isText(pt) : !!chars && charAt(chars, pt.x, pt.y, 2) != null;
+        // Highlight's I-beam sits on a band of the colour it will highlight with.
+        const beam = tool === "highlight" ? highlightCursor(p.style.highlight) : "text";
+        (e.currentTarget as HTMLElement).style.cursor = over ? beam : "default";
+      }
+      return;
+    }
     const pt = toPoint(e);
+    if (gesture.kind === "click") return;
     if (gesture.kind === "ink") {
       const last = gesture.points[gesture.points.length - 1];
       if (gesture.points.length >= MAX_STROKE_POINTS || Math.hypot(pt.x - last.x, pt.y - last.y) < 0.75) return;
@@ -261,16 +299,15 @@ export function AnnotationLayer(p: Props) {
     if (!g) return;
     if (g.kind === "ink") {
       const points = g.points.length === 1 ? [g.points[0], { ...g.points[0], x: g.points[0].x + 0.5 }] : g.points;
-      const marker = p.style.marker;
       actions.add(
         page.id,
         {
           id: "",
           kind: "ink",
           strokes: [points],
-          width: marker ? MARKER_WIDTH : PEN_WIDTH,
-          opacity: marker ? MARKER_OPACITY : 1,
-          color: marker ? p.style.highlight : p.style.ink,
+          width: p.style.inkWidth,
+          opacity: p.style.inkOpacity,
+          color: p.style.ink,
           contents: "",
           author: p.author,
           date: "",
@@ -279,12 +316,13 @@ export function AnnotationLayer(p: Props) {
       );
       return;
     }
-    if (!chars) return;
-    // A click without a drag selects nothing: it closes what is open.
-    if (!g.moved) {
-      actions.dismiss();
+    // A click without a drag selects nothing. With the Pointer the page may
+    // take it (a paragraph opens); otherwise it closes what is open.
+    if (g.kind === "click" || !g.moved) {
+      if (!(tool === "pointer" && p.onTextClick?.(g.pt))) actions.dismiss();
       return;
     }
+    if (!chars) return;
     const rects = selectionRects(chars, g.a, g.b);
     if (tool === "highlight") {
       if (rects.length === 0) return;
@@ -304,14 +342,14 @@ export function AnnotationLayer(p: Props) {
   const fresh = edits.annotations ?? [];
   const liveRects = gesture?.kind === "text" && chars ? selectionRects(chars, gesture.a, gesture.b) : [];
   const liveInk = gesture?.kind === "ink" ? gesture.points : null;
-  const hand = interactive && tool === "hand";
-  // Click targets: every comment with the Hand; notes with the Note tool too, so a
+  const hand = interactive && tool === "pointer";
+  // Click targets: every comment with the Pointer; notes with the Note tool too, so a
   // note can be opened, edited and moved without switching tools.
   const picks = (note: boolean) => hand || (interactive && tool === "note" && note);
 
-  // ---- dragging notes ----
+  // ---- dragging notes and drawings ----
   const [drag, setDrag] = useState<Drag | null>(null);
-  const pressNote = (ref: AnnotRef, origin: Point) => (e: React.PointerEvent) => {
+  const pressAnnot = (ref: AnnotRef, origin: Point) => (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
@@ -319,7 +357,7 @@ export function AnnotationLayer(p: Props) {
     const start = toPoint(e);
     setDrag({ ref, origin, start, at: origin, moved: false });
   };
-  const dragNote = (e: React.PointerEvent) => {
+  const dragAnnot = (e: React.PointerEvent) => {
     if (!drag) return;
     const pt = toPoint(e);
     const dx = pt.x - drag.start.x;
@@ -327,7 +365,7 @@ export function AnnotationLayer(p: Props) {
     if (!drag.moved && Math.hypot(dx, dy) < DRAG_START) return;
     setDrag({ ...drag, moved: true, at: { x: drag.origin.x + dx, y: drag.origin.y + dy } });
   };
-  const dropNote = (e: React.PointerEvent) => {
+  const dropAnnot = (e: React.PointerEvent) => {
     const d = drag;
     setDrag(null);
     if (!d) return;
@@ -335,14 +373,24 @@ export function AnnotationLayer(p: Props) {
     if (d.moved) actions.move(page.id, d.ref, d.at);
     else actions.select(page.id, d.ref);
   };
-  const noteHandlers = (ref: AnnotRef, origin: Point) => ({
-    onPointerDown: pressNote(ref, origin),
-    onPointerMove: dragNote,
-    onPointerUp: dropNote,
+  const moveHandlers = (ref: AnnotRef, origin: Point) => ({
+    onPointerDown: pressAnnot(ref, origin),
+    onPointerMove: dragAnnot,
+    onPointerUp: dropAnnot,
     onPointerCancel: () => setDrag(null),
     onClick: (e: React.MouseEvent) => e.stopPropagation(),
   });
   const dragAt = (ref: AnnotRef) => (drag?.moved && sameRef(drag.ref, ref) ? drag.at : null);
+  /** A comment made in the app as drawn: at the pointer while it is dragged. */
+  const placed = (a: NewAnnot): NewAnnot => {
+    const at = dragAt({ kind: "new", id: a.id });
+    if (!at || a.kind === "highlight") return a;
+    if (a.kind === "note") return { ...a, ...at };
+    const b = annotBounds(a);
+    return { ...a, strokes: shiftStrokes(a.strokes, at.x - b.x, at.y - b.y) };
+  };
+  /** A drawing's click target: 10% wider than the line, at least INK_HIT_PX on screen. */
+  const hitWidth = (w: number) => Math.round(Math.max(w, INK_HIT_PX / scale) * INK_HIT_GROW * 100) / 100;
 
   /** Click and keyboard handlers for a comment that is not dragged. */
   const pickHandlers = (ref: AnnotRef) => ({
@@ -362,10 +410,16 @@ export function AnnotationLayer(p: Props) {
       actions.select(page.id, ref);
     },
   });
-  // Markup that blends with the page (highlights and marker strokes) goes in a
+  // Markup that blends with the page (highlights and see-through strokes) goes in a
   // multiply layer; everything else is drawn normally on top.
   const blends = (a: NewAnnot) => a.kind === "highlight" || (a.kind === "ink" && a.opacity < 1);
   const movedFile = new Set((edits.changedAnnots ?? []).filter((c) => c.at).map((c) => c.index));
+  // Drawings in the file that were moved or are being dragged: the page render leaves
+  // them out (`viewEdits`), so they are drawn here, where they are now.
+  const fileInks = fileAnnots.flatMap((a) => {
+    const at = dragAt({ kind: "file", index: a.index }) ?? (movedFile.has(a.index) ? a.rect : null);
+    return a.ink && at ? [fileInkShape(a, at)] : [];
+  });
   // Highlights that carry a comment get a small badge at their top-right corner as
   // seen on screen.
   const topRight = (box: Rect): Point => {
@@ -385,12 +439,19 @@ export function AnnotationLayer(p: Props) {
   // Page size as shown (turned), for placing the card inside it.
   const shown = rotation % 180 ? { width: height, height: width } : { width, height };
   const outline = p.draft ? annotBounds(p.draft) : selectedNew ? annotBounds(selectedNew) : selectedFile?.rect;
+  const clipBase = `find-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   return (
     <>
-      {interactive && tool !== "hand" && (
+      {interactive && (
         <div
-          className={`annot-capture tool-${tool}`}
+          // One element per tool: the Pointer and Highlight set the cursor inline
+          // as the pointer moves, which would otherwise outlive a switch to Note
+          // or Draw and hide their cursors.
+          key={tool}
+          // Note: the arrow with an add badge; Draw: the pen (document.css); the Pointer and
+          // Highlight: the I-beam over text, set in onMove.
+          className={`annot-capture tool-${tool} absolute inset-0 z-[2] touch-none ${tool === "note" ? "cursor-add" : tool === "ink" ? "cursor-pen" : ""}`}
           data-testid="annot-capture"
           onPointerDown={onDown}
           onPointerMove={onMove}
@@ -401,8 +462,8 @@ export function AnnotationLayer(p: Props) {
       )}
       <div className={`annot-layer blend${interactive ? "" : " dim"}`} style={box} aria-hidden>
         <svg viewBox={vb} width={W} height={H}>
-          {fresh.filter(blends).map((a) => (
-            <Shape key={a.id} a={a} />
+          {[...fresh, ...fileInks].filter(blends).map((a) => (
+            <Shape key={a.id} a={placed(a)} />
           ))}
           {liveRects.map((r, i) => (
             <rect
@@ -411,37 +472,49 @@ export function AnnotationLayer(p: Props) {
               y={r.y}
               width={r.width}
               height={r.height}
-              fill={tool === "highlight" ? rgb(p.style.highlight) : "rgb(160,200,255)"}
+              className={tool === "highlight" ? undefined : "text-sel"}
+              fill={tool === "highlight" ? rgb(p.style.highlight) : undefined}
             />
           ))}
           {p.textSel?.rects.map((r, i) => (
             <rect key={`s${i}`} className="text-sel" x={r.x} y={r.y} width={r.width} height={r.height} />
           ))}
           {p.find?.rects.map((match, m) =>
-            match.map((r, i) => (
-              <rect
-                key={`f${m}-${i}`}
-                className={`find-hit${m === p.find!.active ? " active" : ""}`}
-                x={r.x}
-                y={r.y}
-                width={r.width}
-                height={r.height}
-              />
-            )),
+            match.map((r, i) => {
+              const active = m === p.find!.active;
+              // The current hit's 2px edge is clipped to it, so only its inner 1px shows.
+              const clip = `${clipBase}-${i}`;
+              return (
+                <g key={`f${m}-${i}`}>
+                  {active && (
+                    <clipPath id={clip}>
+                      <rect x={r.x} y={r.y} width={r.width} height={r.height} />
+                    </clipPath>
+                  )}
+                  <rect
+                    className={`find-hit${active ? " active" : ""}`}
+                    x={r.x}
+                    y={r.y}
+                    width={r.width}
+                    height={r.height}
+                    clipPath={active ? `url(#${clip})` : undefined}
+                  />
+                </g>
+              );
+            }),
           )}
-          {liveInk && p.style.marker && (
-            <Stroke points={liveInk} color={p.style.highlight} width={MARKER_WIDTH} opacity={MARKER_OPACITY} />
+          {liveInk && p.style.inkOpacity < 1 && (
+            <Stroke points={liveInk} color={p.style.ink} width={p.style.inkWidth} opacity={p.style.inkOpacity} />
           )}
         </svg>
       </div>
-      <div className={`annot-layer${interactive ? "" : " dim"}`} style={box}>
+      <div className={`annot-layer${interactive ? "" : " dim"}${p.under ? " under" : ""}`} style={box}>
         <svg viewBox={vb} width={W} height={H}>
-          {fresh
+          {[...fresh, ...fileInks]
             .filter((a) => !blends(a))
-            .map((a) => {
-              const at = dragAt({ kind: "new", id: a.id });
-              return <Shape key={a.id} a={at && a.kind === "note" ? { ...a, ...at } : a} rotation={rotation} />;
-            })}
+            .map((a) => (
+              <Shape key={a.id} a={placed(a)} rotation={rotation} />
+            ))}
           {/* Notes in the file that were moved: the page render leaves them out
               (`viewEdits`), so they are drawn here, where they are now. */}
           {fileAnnots.filter(isNote).map((a) => {
@@ -450,33 +523,51 @@ export function AnnotationLayer(p: Props) {
             return at ? <Shape key={`f${a.index}`} a={fileNoteShape(a, at)} rotation={rotation} /> : null;
           })}
           {p.draft && <Shape a={p.draft} rotation={rotation} />}
-          {liveInk && !p.style.marker && <Stroke points={liveInk} color={p.style.ink} width={PEN_WIDTH} opacity={1} />}
+          {liveInk && p.style.inkOpacity >= 1 && <Stroke points={liveInk} color={p.style.ink} width={p.style.inkWidth} opacity={1} />}
           {badges.map((b) => (
             <Badge key={b.key} at={b.at} rotation={rotation} />
           ))}
           {fresh.map((a) => {
             const ref: AnnotRef = { kind: "new", id: a.id };
-            const note = a.kind === "note";
-            if (!picks(note)) return null;
-            const b = annotBounds(note ? { ...a, ...(dragAt(ref) ?? {}) } : a);
-            return (
-              <rect
-                key={`hit-${a.id}`}
-                className={`annot-hit${note ? " movable" : ""}`}
-                data-testid={`annot-${a.id}`}
-                aria-label={`${kindLabel(a.kind)}${a.contents ? `: ${a.contents.slice(0, 80)}` : ""}`}
-                x={b.x}
-                y={b.y}
-                width={b.width}
-                height={b.height}
-                {...keyHandlers(ref)}
-                {...(note ? noteHandlers(ref, { x: a.x, y: a.y }) : pickHandlers(ref))}
-              >
-                <title>{a.contents || kindLabel(a.kind)}</title>
-              </rect>
-            );
+            if (!picks(a.kind === "note")) return null;
+            const movable = isMovable(a);
+            const start = annotBounds(a);
+            const hit = {
+              className: `annot-hit${a.kind === "ink" ? " ink" : a.kind === "note" ? " note" : ""}${movable ? " movable" : ""}${dragAt(ref) ? " dragging" : ""}`,
+              "data-testid": `annot-${a.id}`,
+              "aria-label": `${kindLabel(a.kind)}${a.contents ? `: ${a.contents.slice(0, 80)}` : ""}`,
+              "data-tip": tipText(a.contents, kindLabel(a.kind)),
+              ...keyHandlers(ref),
+              ...(movable ? moveHandlers(ref, { x: start.x, y: start.y }) : pickHandlers(ref)),
+            };
+            const shown = placed(a);
+            if (shown.kind === "ink") return <InkHit key={`hit-${a.id}`} {...hit} strokes={shown.strokes} width={hitWidth(shown.width)} />;
+            const b = annotBounds(shown);
+            return <rect key={`hit-${a.id}`} {...hit} x={b.x} y={b.y} width={b.width} height={b.height} />;
           })}
-          {outline && interactive && (
+          {/* Drawings in the file whose strokes are listed: the strokes are the target. */}
+          {fileAnnots
+            .filter((a) => a.inReplyTo == null && a.ink && picks(false))
+            .map((a) => {
+              const ref: AnnotRef = { kind: "file", index: a.index };
+              const at = dragAt(ref);
+              const ink = a.ink!;
+              return (
+                <InkHit
+                  key={`f${a.index}`}
+                  className={`annot-hit ink movable${at ? " dragging" : ""}`}
+                  data-testid={`file-annot-${a.index}`}
+                  aria-label={`${kindLabel(a.subtype)}${a.contents ? `: ${a.contents.slice(0, 80)}` : ""}`}
+                  data-tip={tipText(a.contents, kindLabel(a.subtype))}
+                  strokes={at ? shiftStrokes(ink.strokes, at.x - a.rect.x, at.y - a.rect.y) : ink.strokes}
+                  width={hitWidth(ink.width)}
+                  {...keyHandlers(ref)}
+                  {...moveHandlers(ref, { x: a.rect.x, y: a.rect.y })}
+                />
+              );
+            })}
+          {/* Not while a comment is dragged: it would stay behind at the old place. */}
+          {outline && interactive && !drag?.moved && (
             <rect
               className="annot-outline"
               x={outline.x - 2}
@@ -487,7 +578,7 @@ export function AnnotationLayer(p: Props) {
           )}
         </svg>
         {fileAnnots
-          .filter((a) => a.inReplyTo == null && picks(isNote(a)))
+          .filter((a) => a.inReplyTo == null && !a.ink && picks(isNote(a)))
           .map((a) => {
             const ref: AnnotRef = { kind: "file", index: a.index };
             const note = isNote(a);
@@ -495,13 +586,13 @@ export function AnnotationLayer(p: Props) {
             return (
               <div
                 key={`f${a.index}`}
-                className={`annot-hit file${note ? " movable" : ""}`}
+                className={`annot-hit file absolute${note ? " note movable" : ""}${dragAt(ref) ? " dragging" : ""}`}
                 data-testid={`file-annot-${a.index}`}
                 aria-label={`${kindLabel(a.subtype)}${a.contents ? `: ${a.contents.slice(0, 80)}` : ""}`}
                 style={{ left: r.x * scale, top: r.y * scale, width: r.width * scale, height: r.height * scale }}
-                title={a.contents || kindLabel(a.subtype)}
+                data-tip={tipText(a.contents, kindLabel(a.subtype))}
                 {...keyHandlers(ref)}
-                {...(note ? noteHandlers(ref, { x: a.rect.x, y: a.rect.y }) : pickHandlers(ref))}
+                {...(note ? moveHandlers(ref, { x: a.rect.x, y: a.rect.y }) : pickHandlers(ref))}
               />
             );
           })}
@@ -563,10 +654,9 @@ export function AnnotationLayer(p: Props) {
       )}
       {interactive && p.textSel && p.textSel.rects.length > 0 && (
         <SelectionBar
-          anchor={boxToRotated(p.textSel.rects[p.textSel.rects.length - 1], rotation, width, height)}
+          anchor={boxToRotated(unionRect(p.textSel.rects), rotation, width, height)}
           scale={scale}
-          pageW={(rotation % 180 ? height : width) * scale}
-          pageH={(rotation % 180 ? width : height) * scale}
+          shown={shown}
           onCopy={actions.copySelection}
           onHighlight={actions.highlightSelection}
         />
@@ -575,10 +665,16 @@ export function AnnotationLayer(p: Props) {
   );
 }
 
+/** A polyline's points; a lone point is drawn as a dot. */
+function polyPoints(points: Point[]): string {
+  const pts = points.length === 1 ? [points[0], { x: points[0].x + 0.01, y: points[0].y }] : points;
+  return pts.map((q) => `${q.x},${q.y}`).join(" ");
+}
+
 function Stroke(props: { points: Point[]; color: RGB; width: number; opacity: number }) {
   return (
     <polyline
-      points={props.points.map((q) => `${q.x},${q.y}`).join(" ")}
+      points={polyPoints(props.points)}
       fill="none"
       stroke={rgb(props.color)}
       strokeWidth={props.width}
@@ -621,6 +717,35 @@ function Shape(props: { a: NewAnnot; rotation?: Rotation }) {
   );
 }
 
+/** A drawing's click target: its strokes as an unpainted pen `width` wide, so the
+ *  space between the strokes stays free for what is under it. */
+function InkHit({ strokes, width, ...rest }: { strokes: Point[][]; width: number } & React.SVGProps<SVGGElement>) {
+  return (
+    <g {...rest}>
+      {strokes.map((s, i) => (
+        <polyline key={i} points={polyPoints(s)} strokeWidth={width} />
+      ))}
+    </g>
+  );
+}
+
+/** A drawing in the file, drawn by the overlay with its top-left corner at `at`
+ *  (while dragged, or once moved). */
+function fileInkShape(a: AnnotInfo, at: Point): NewAnnot {
+  const ink = a.ink!;
+  return {
+    id: `file-${a.index}`,
+    kind: "ink",
+    strokes: shiftStrokes(ink.strokes, at.x - a.rect.x, at.y - a.rect.y),
+    width: ink.width,
+    opacity: ink.opacity,
+    color: a.color ?? [0, 0, 0],
+    contents: "",
+    author: "",
+    date: "",
+  };
+}
+
 /** A note in the file, drawn by the overlay at `at` (while dragged, or once moved). */
 function fileNoteShape(a: AnnotInfo, at: Point): NewAnnot {
   return {
@@ -654,17 +779,62 @@ function Badge(props: { at: Point; rotation: Rotation }) {
   );
 }
 
-/** Room kept below a card's top edge, so it is not cut off at the bottom of the page. */
-const CARD_ROOM = 200;
-
-/** Places a floating box next to `anchor` (points on the page as shown), inside the page
- *  (the page clips what is outside it). */
-export function placeBeside(anchor: Rect, scale: number, page: { width: number; height: number }, w: number) {
-  const right = (anchor.x + anchor.width) * scale + 8;
-  const left = right + w > page.width * scale ? Math.max(4, anchor.x * scale - w - 8) : right;
-  const top = Math.max(4, Math.min(anchor.y * scale, page.height * scale - CARD_ROOM));
-  return { left, top };
+/** A comment target's tooltip: its first words on one line, at most 40 characters. */
+export function tipText(contents: string, fallback: string): string {
+  const line = contents.replace(/\s+/g, " ").trim();
+  if (!line) return fallback;
+  return line.length <= 40 ? line : `${line.slice(0, 39).trimEnd()}…`;
 }
+
+/** The box around a selection's line rectangles. */
+function unionRect(rects: Rect[]): Rect {
+  const x = Math.min(...rects.map((r) => r.x));
+  const y = Math.min(...rects.map((r) => r.y));
+  const right = Math.max(...rects.map((r) => r.x + r.width));
+  const bottom = Math.max(...rects.map((r) => r.y + r.height));
+  return { x, y, width: right - x, height: bottom - y };
+}
+
+/** Room kept between a callout and the page's edge (Nova › Callouts and menus). */
+const EDGE = 8;
+
+/**
+ * Places a callout of `w` × `h` CSS pixels at a comment or a selection (`anchor`, in
+ * points on the page as shown), the way Nova places a callout at its control:
+ * CALLOUT_GAP from it, centred on it, kept 8px inside the page (the page clips what is
+ * outside it), on the `prefer` side and flipped to the other when there's no room.
+ * `side` is the box's edge the triangle sits on; `tip` its x from the box's left.
+ */
+export function placeCallout(
+  anchor: Rect,
+  scale: number,
+  page: { width: number; height: number },
+  w: number,
+  h: number,
+  prefer: "below" | "above" = "below",
+) {
+  const ax = anchor.x * scale;
+  const ay = anchor.y * scale;
+  const aw = anchor.width * scale;
+  const ah = anchor.height * scale;
+  const pw = page.width * scale;
+  const ph = page.height * scale;
+  const centre = ax + aw / 2;
+  const left = Math.max(EDGE, Math.min(centre - w / 2, pw - w - EDGE));
+  const below = ay + ah + CALLOUT_GAP;
+  const above = ay - CALLOUT_GAP - h;
+  const fitsBelow = below + h <= ph - EDGE;
+  const fitsAbove = above >= EDGE;
+  const goBelow = prefer === "below" ? fitsBelow || !fitsAbove : fitsBelow && !fitsAbove;
+  // Neither side has room (a small page): kept inside the page all the same.
+  const top = Math.max(EDGE, Math.min(goBelow ? below : above, ph - h - EDGE));
+  // The triangle stays inside the box near its ends (its 16px base plus the 8px corner).
+  const tip = Math.max(16, Math.min(centre - left, w - 16));
+  return { left, top, side: (goBelow ? "top" : "bottom") as "top" | "bottom", tip };
+}
+
+/** Height a card is placed with until it has been measured. */
+const CARD_H = 180;
 
 function AnnotCard(props: {
   anchor: Rect;
@@ -685,6 +855,8 @@ function AnnotCard(props: {
 }) {
   const [text, setText] = useState(props.text);
   const ref = useRef<HTMLTextAreaElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState(CARD_H);
   // Esc closes without saving; the blur that follows must not save either.
   const cancelled = useRef(false);
   // Text as last saved, and as typed: a card that closes without a blur (switching
@@ -699,17 +871,26 @@ function AnnotCard(props: {
     saved.current = typed.current;
     onCommit.current(typed.current);
   };
+  // Both blur the text first: macOS only takes down its autocomplete pop-up on a
+  // blur, and a field removed while focused left it on screen.
   const save = () => {
+    ref.current?.blur(); // saves (onBlur)
     commit();
     props.onClose();
   };
   const cancel = () => {
     cancelled.current = true;
+    ref.current?.blur();
     props.onClose();
   };
   useEffect(() => {
     if (props.draft) ref.current?.focus({ preventScroll: true });
   }, [props.draft]);
+  // Placed by its real height once drawn.
+  useLayoutEffect(() => {
+    const h = box.current?.offsetHeight;
+    if (h && h !== height) setHeight(h);
+  });
   // Save on close a moment later, and only if the card is really gone: React's
   // StrictMode unmounts and remounts every effect once in development, and saving then
   // would drop a new note before anything was typed into it.
@@ -724,37 +905,44 @@ function AnnotCard(props: {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const pos = placeBeside(props.anchor, props.scale, props.shown, CARD_W);
+  const pos = placeCallout(props.anchor, props.scale, props.shown, CARD_W, height);
+  const meta = [props.author, props.date].filter(Boolean).join(", ");
+  // Mouse-down keeps focus in the text box, so its blur does not save first.
+  const keepFocus = (e: React.MouseEvent) => e.preventDefault();
   return (
     <div
-      className="annot-card"
+      ref={box}
+      className={`annot-card absolute z-[6] flex flex-col gap-2.5 ${PANEL_BOX}`}
       role="dialog"
       aria-label={props.title}
-      style={{ ...pos, width: CARD_W }}
+      style={{ left: pos.left, top: pos.top, width: CARD_W }}
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <div className="annot-card-head">
-        <strong>{props.title}</strong>
-        <span className="annot-meta">{[props.author, props.date].filter(Boolean).join(" · ")}</span>
+      <CalloutArrow side={pos.side} centre={pos.tip} />
+      <div className="flex items-start gap-2">
+        <div className="flex-1 min-w-0">
+          <p className="text-xs font-semibold text-fg truncate">{props.title}</p>
+          {meta && <p className="mt-0.5 text-[10px] font-medium text-fg-secondary truncate tabular-nums">{meta}</p>}
+        </div>
         <button
-          className="ghost icon-btn"
-          title="Delete comment"
+          className={BARE_ROW_DANGER_BUTTON}
+          data-tip="Delete"
           aria-label="Delete comment"
           // Keep focus in the text box, so its blur does not save before deleting.
-          onMouseDown={(e) => e.preventDefault()}
+          onMouseDown={keepFocus}
           onClick={() => {
             cancelled.current = true;
             props.onDelete();
           }}
         >
-          <Icon name="trash" size={14} />
+          <Icon name="trash" className="text-[14px]" />
         </button>
       </div>
       {props.editable ? (
         <textarea
           ref={ref}
-          className="annot-text"
+          className={`${TEXT_AREA} w-full h-[88px]`}
           value={text}
           placeholder="Add a comment…"
           aria-label="Comment text"
@@ -773,29 +961,29 @@ function AnnotCard(props: {
           }}
         />
       ) : (
-        <div className="annot-text readonly">
+        <div className="max-h-[180px] overflow-auto whitespace-pre-wrap break-words text-xs text-fg-secondary">
           {props.text}
-          <em> (too long to edit here)</em>
+          <span className="text-fg-tertiary"> (too long to edit here)</span>
         </div>
       )}
       {props.editable && (
-        <div className="annot-card-actions">
-          <span className="hint">Ctrl+Enter</span>
-          {/* Mouse-down keeps focus in the text box, so its blur does not save first. */}
-          <button className="ghost" onMouseDown={(e) => e.preventDefault()} onClick={cancel}>
+        <div className="flex justify-end gap-3">
+          <button className={BUTTON} onMouseDown={keepFocus} onClick={cancel}>
             Cancel
           </button>
-          <button className="primary" onMouseDown={(e) => e.preventDefault()} onClick={save}>
+          <button className={ACCENT_BUTTON} onMouseDown={keepFocus} onClick={save} data-tip={withKey("Save", "Mod+Enter")}>
             Save
           </button>
         </div>
       )}
       {props.replies.length > 0 && (
-        <ul className="annot-replies" aria-label="Replies">
+        <ul className="pt-2.5 border-t border-line-subtle max-h-[140px] overflow-auto flex flex-col gap-2" aria-label="Replies">
           {props.replies.map((r) => (
-            <li key={r.index}>
-              <span className="annot-meta">{[r.author, formatAnnotDate(r.date)].filter(Boolean).join(" · ")}</span>
-              <span>{r.contents}</span>
+            <li key={r.index} className="flex flex-col gap-0.5">
+              <span className="text-[10px] font-medium text-fg-secondary truncate tabular-nums">
+                {[r.author, formatAnnotDate(r.date)].filter(Boolean).join(", ")}
+              </span>
+              <span className="text-xs text-fg-secondary whitespace-pre-wrap break-words">{r.contents}</span>
             </li>
           ))}
         </ul>
@@ -804,39 +992,35 @@ function AnnotCard(props: {
   );
 }
 
-/** Rough size of the selection bar in CSS pixels, to keep it inside the page. */
-const SEL_BAR_W = 190;
+/** The selection bar's size: MENU_BOX's 4px around two 28px buttons 4px apart. */
+const SEL_BAR_W = 68;
 const SEL_BAR_H = 36;
 
 function SelectionBar(props: {
   anchor: Rect;
   scale: number;
-  /** Page size on screen, in CSS pixels. */
-  pageW: number;
-  pageH: number;
+  /** Page size as shown, in points. */
+  shown: { width: number; height: number };
   onCopy: () => void;
   onHighlight: () => void;
 }) {
-  const a = props.anchor;
-  const s = props.scale;
-  // Below the end of the selection; above it when that would leave the page.
-  const below = (a.y + a.height) * s + 6;
-  const top = below + SEL_BAR_H > props.pageH ? Math.max(0, a.y * s - SEL_BAR_H - 6) : below;
-  const left = Math.max(0, Math.min((a.x + a.width) * s - 4, props.pageW - SEL_BAR_W));
+  // Above the selection; below it when there's no room.
+  const pos = placeCallout(props.anchor, props.scale, props.shown, SEL_BAR_W, SEL_BAR_H, "above");
   return (
     <div
-      className="text-sel-bar"
+      className={`text-sel-bar absolute z-[6] flex items-center gap-1 ${MENU_BOX}`}
       role="toolbar"
       aria-label="Selected text"
-      style={{ left, top }}
+      style={{ left: pos.left, top: pos.top }}
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <button className="ghost" onClick={props.onCopy}>
-        <Icon name="copy" size={14} /> Copy
+      <CalloutArrow side={pos.side} centre={pos.tip} />
+      <button className={TOOL_BUTTON} onClick={props.onCopy} data-tip={withKey("Copy", "Mod+C")} aria-label="Copy">
+        <Icon name="copy" className="text-[14px]" />
       </button>
-      <button className="ghost" onClick={props.onHighlight}>
-        <Icon name="highlighter" size={14} /> Highlight
+      <button className={TOOL_BUTTON} onClick={props.onHighlight} data-tip="Highlight" aria-label="Highlight">
+        <Icon name="highlight" className="text-[14px]" />
       </button>
     </div>
   );

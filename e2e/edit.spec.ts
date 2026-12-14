@@ -2,9 +2,9 @@
 // instance and check what PDFium reads back.
 import type { Page } from "@playwright/test";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { FIXTURES, WORK_DIR } from "./paths";
-import { type App, expect, launchApp, statusBar, test, toast, showView } from "./app";
+import { type App, docBar, docTab, expect, launchApp, pageCards, pageField, pickTool, showView, test, toast, unsavedDot } from "./app";
 // @ts-expect-error plain .mjs helper without types
 import { SAMPLE } from "./fixtures/make-pdfs.mjs";
 
@@ -17,13 +17,31 @@ function outPath(name: string) {
 
 async function openInEditor(app: App, file: string, pages: number) {
   await app.drop([file]);
-  await expect(statusBar(app.page)).toContainText(`of ${pages}`);
+  await expect(pageField(app.page)).toHaveAttribute("data-tip", new RegExp(` of ${pages}\\b`));
   await showView(app.page, "Edit");
-  await expect(app.page.getByRole("radiogroup", { name: "Edit tool" })).toBeVisible();
+  await pickTool(app.page, "Pointer");
+  await expect(docBar(app.page).getByRole("button", { name: "Pointer", exact: true })).toHaveAttribute("aria-pressed", "true");
 }
 
 const surface = (page: Page, n: number) => page.locator(`.page-surface[data-page="${n}"]`);
 const inlineEditor = (page: Page) => page.locator("textarea.inline-editor");
+/** The picked or typed text's panel, a callout above the text. */
+const textCallout = (page: Page) => page.locator(".text-callout");
+
+/** Esc closes the typing box, a second Esc lets go of the paragraph, so its
+ *  callout doesn't cover the next one. */
+async function closeParagraph(page: Page) {
+  await inlineEditor(page).press("Escape");
+  await page.keyboard.press("Escape");
+  await expect(textCallout(page)).toHaveCount(0);
+}
+
+/** The callout and the typing box don't overlap: the callout is wholly above or below it. */
+async function expectClearOfTypingBox(page: Page) {
+  const c = (await textCallout(page).boundingBox())!;
+  const t = (await page.locator(".editor-box").boundingBox())!;
+  expect(c.y + c.height <= t.y || c.y >= t.y + t.height).toBe(true);
+}
 
 /** Texts of every editable paragraph on a page, as the app's extractor sees them. */
 async function paragraphTexts(page: Page, n: number): Promise<string[]> {
@@ -31,9 +49,11 @@ async function paragraphTexts(page: Page, n: number): Promise<string[]> {
   await expect(overlays.first()).toBeVisible();
   const texts: string[] = [];
   for (let i = 0; i < (await overlays.count()); i++) {
-    await overlays.nth(i).click();
+    // The outline doesn't take presses: the click lands on the page's text, as
+    // a real one does, and the Pointer opens the paragraph under it.
+    await overlays.nth(i).click({ force: true });
     texts.push(await inlineEditor(page).inputValue());
-    await inlineEditor(page).press("Escape");
+    await closeParagraph(page);
   }
   return texts;
 }
@@ -43,17 +63,19 @@ async function editParagraph(page: Page, n: number, start: string) {
   const overlays = surface(page, n).locator(".ov-para");
   await expect(overlays.first()).toBeVisible();
   for (let i = 0; i < (await overlays.count()); i++) {
-    await overlays.nth(i).click();
+    // The outline doesn't take presses: the click lands on the page's text, as
+    // a real one does, and the Pointer opens the paragraph under it.
+    await overlays.nth(i).click({ force: true });
     if ((await inlineEditor(page).inputValue()).startsWith(start)) return;
-    await inlineEditor(page).press("Escape");
+    await closeParagraph(page);
   }
   throw new Error(`No paragraph starting with "${start}" on page ${n}`);
 }
 
 async function saveAs(app: App, expectedPath: string) {
   await app.page.getByRole("button", { name: /Save as/ }).click();
-  await expect(toast(app.page, `Saved ${expectedPath}`)).toBeVisible();
-  await expect(statusBar(app.page)).not.toContainText("Unsaved changes");
+  await expect(toast(app.page, `Saved to ${basename(dirname(expectedPath))}`)).toBeVisible();
+  await expect(unsavedDot(app.page)).toHaveCount(0);
 }
 
 async function reopen(file: string, fn: (app: App) => Promise<void>) {
@@ -78,14 +100,17 @@ test.describe("text editing", () => {
 
     await editParagraph(page, 1, "The survey team");
     await expect(inlineEditor(page)).toHaveValue(PARA1);
+    // The paragraph's panel is a callout at the text, clear of the typing box.
+    await expect(textCallout(page).getByRole("heading", { name: "Paragraph" })).toBeVisible();
+    await expectClearOfTypingBox(page);
     await inlineEditor(page).fill("Edited by the end-to-end test.");
     const img = surface(page, 1).locator("img.page-image");
     const oldSrc = await img.getAttribute("src");
     await inlineEditor(page).press("Control+Enter");
-    await expect(page.getByRole("heading", { name: "Text box" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Paragraph" })).toBeVisible();
     // The page is re-rendered by PDFium with the edit applied.
     await expect(img).not.toHaveAttribute("src", oldSrc!);
-    await expect(statusBar(page)).toContainText("Unsaved changes");
+    await expect(unsavedDot(page)).toHaveCount(1);
 
     await saveAs(app, saved);
 
@@ -95,6 +120,38 @@ test.describe("text editing", () => {
       expect(after).toContain("Edited by the end-to-end test.");
       expect(after).toContain(SAMPLE.heading);
       expect(after.join("\n")).not.toContain("survey team");
+    });
+  });
+});
+
+test.describe("editing a turned page", () => {
+  const saved = outPath("turned-page");
+  test.use({ appOptions: { grants: [FIXTURES.sample], saveTo: saved } });
+
+  test("a page turned in Organize is edited turned, and saves turned with the new text", async ({ app }) => {
+    const { page } = app;
+    await app.drop([FIXTURES.sample]);
+    await expect(pageField(page)).toHaveAttribute("data-tip", / of 3\b/);
+    await showView(page, "Organize");
+    await page.getByLabel("Page 1", { exact: true }).click();
+    await page.keyboard.press("r");
+    await showView(page, "Edit");
+    await pickTool(page, "Pointer");
+    // Shown turned: the edit layer turned with the page, no "shown unrotated" badge.
+    await expect(surface(page, 1).locator(".edit-layer")).toHaveAttribute("style", /rotate\(90deg\)/);
+    await expect(page.getByText(/Shown unrotated/)).toHaveCount(0);
+
+    await editParagraph(page, 1, "The survey team");
+    await expectClearOfTypingBox(page);
+    await inlineEditor(page).fill("Edited on a turned page.");
+    await inlineEditor(page).press("Control+Enter");
+    await expect(unsavedDot(page)).toHaveCount(1);
+    await saveAs(app, saved);
+
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 3);
+      await expect(pageField(fresh.page)).toHaveAttribute("data-tip", /, Letter Landscape$/);
+      expect(await paragraphTexts(fresh.page, 1)).toContain("Edited on a turned page.");
     });
   });
 });
@@ -114,11 +171,21 @@ test.describe("text boxes", () => {
     // page is fitted to width, so its lower part is below the fold.
     await page.mouse.click(box.x + box.width * 0.15, box.y + box.height * 0.5);
     await inlineEditor(page).fill("Added note");
+    // The callout shows while typing; its buttons keep the typing box going.
+    await expect(textCallout(page).getByRole("heading", { name: "Text box" })).toBeVisible();
+    await expectClearOfTypingBox(page);
+    await textCallout(page).getByRole("button", { name: "Italic" }).click();
+    await expect(inlineEditor(page)).toBeFocused();
+    await expect(inlineEditor(page)).toHaveCSS("font-style", "italic");
     await inlineEditor(page).press("Control+Enter");
     await expect(page.getByRole("heading", { name: "Text box" })).toBeVisible();
+    // Picked, the callout sits above the box, its triangle pointing down at it.
+    const picked = (await surface(page, 1).locator(".ov-block.selected").boundingBox())!;
+    const panel = (await textCallout(page).boundingBox())!;
+    expect(panel.y + panel.height).toBeLessThanOrEqual(picked.y);
 
-    // Make it bold from the inspector.
-    await page.getByRole("button", { name: "Bold" }).click();
+    // Make it bold from the callout.
+    await textCallout(page).getByRole("button", { name: "Bold" }).click();
     await expect(page.getByRole("button", { name: "Bold" })).toHaveAttribute("aria-pressed", "true");
 
     await saveAs(app, saved);
@@ -136,11 +203,11 @@ test.describe("rotation and page order", () => {
   test("merged, reordered and rotated pages are saved as shown", async ({ app }) => {
     const { page } = app;
     await app.drop([FIXTURES.sample]);
-    await expect(toast(page, "Opened sample.pdf")).toBeVisible();
+    await expect(docTab(page, "sample.pdf")).toBeVisible();
     app.pick([FIXTURES.second]);
     await page.keyboard.press("Control+Shift+O"); // Merge into this document
     await expect(toast(page, "Merged second.pdf (2 pages)")).toBeVisible();
-    await expect(statusBar(page)).toContainText("of 5");
+    await expect(pageField(page)).toHaveAttribute("data-tip", / of 5\b/);
     await showView(page, "Organize");
     // Delete sample pages 2-3, rotate the first second.pdf page.
     await page.getByLabel("Page 2", { exact: true }).click();
@@ -148,12 +215,12 @@ test.describe("rotation and page order", () => {
     await page.keyboard.press("Delete");
     await page.getByLabel("Page 2", { exact: true }).click();
     await page.keyboard.press("r");
-    await expect(statusBar(page)).toContainText("3 pages");
+    await expect(pageCards(page)).toHaveCount(3);
 
     await saveAs(app, saved);
     await reopen(saved, async (fresh) => {
       await fresh.drop([saved]);
-      await expect(statusBar(fresh.page)).toContainText("of 3");
+      await expect(pageField(fresh.page)).toHaveAttribute("data-tip", / of 3\b/);
       await showView(fresh.page, "Organize");
       await expect(fresh.page.getByLabel("Page 1", { exact: true }).getByText("Letter Portrait")).toBeVisible();
       // Rotation is baked into the saved page: A4 shown landscape with no app rotation.
@@ -172,17 +239,18 @@ test.describe("paragraph across a page break", () => {
     await openInEditor(app, FIXTURES.sample, 3);
     await editParagraph(page, 1, "Results will be shared");
     await inlineEditor(page).press("Escape");
-    await page.getByRole("button", { name: "Continues on next page…" }).click();
-    await expect(page.getByText(/Click the paragraph on page 2 where this text continues/)).toBeVisible();
+    // Linking is in the callout's More section.
+    await textCallout(page).getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "Link to next page…" }).click();
+    await expect(page.getByText(/Click where this text continues on page 2/)).toBeVisible();
     await surface(page, 2).locator(".ov-para").first().click();
 
-    await expect(page.getByRole("heading", { name: "Paragraph across pages 1–2" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Linked paragraph (pages 1–2)" })).toBeVisible();
     const text = page.locator("textarea.link-text");
     await expect(text).toHaveValue(/before the end of the next quarter\. This is page 2 of the sample\./);
     // Real line measurement from the worker.
     await expect(page.getByText(/Page 1: \d+ \/ 2 lines/)).toBeVisible();
     await page.getByRole("button", { name: "Link and apply" }).click();
-    await expect(statusBar(page)).toContainText("1 linked paragraph");
-    await expect(page.getByRole("heading", { name: "Linked paragraph · pages 1–2" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Linked paragraph (pages 1–2)" })).toBeVisible();
   });
 });

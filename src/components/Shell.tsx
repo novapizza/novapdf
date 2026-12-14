@@ -1,221 +1,47 @@
 import type { ReactNode } from "react";
-import type { DocInfo } from "../state/workspace";
-import type { RecentView } from "../lib/types";
-import { whenOpened } from "../lib/recent";
-import { Icon, type IconName } from "./Icon";
+import { Icon, type IconName } from "./nova/Icon";
+import { ACCENT_BUTTON } from "./nova/button-classes";
 
-/** What the window shows: the Library (home), or one of three views of the document in front. */
-export type Section = "library" | "read" | "grid" | "edit";
-export type DocMode = Exclude<Section, "library">;
+/** Which view of the document in front shows: the document, or Organize (the page grid). */
+export type Section = "doc" | "grid";
+export type DocMode = Section;
 
-const MODES: { key: DocMode; label: string; title: string }[] = [
-  { key: "read", label: "Read", title: "Read and comment" },
-  { key: "grid", label: "Organize", title: "Reorder, rotate and delete pages" },
-  { key: "edit", label: "Edit", title: "Change text and add text boxes" },
-];
-
-/** Read | Organize | Edit: the three views of the open document. None is checked in the Library. */
-export function ModeSwitch(props: { section: Section; onNavigate: (s: Section) => void }) {
-  return (
-    <div className="segmented mode-switch" role="radiogroup" aria-label="View">
-      {MODES.map((m) => (
-        <button
-          key={m.key}
-          role="radio"
-          aria-checked={props.section === m.key}
-          className={props.section === m.key ? "active" : undefined}
-          title={m.title}
-          onClick={() => props.onNavigate(m.key)}
-        >
-          {m.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/** Empty state used inside a pane (no data yet / not built). */
+/** Nova's empty state (Nova › Cards, lists and empty states): a bare 24px icon in
+ *  fg-tertiary, 8px above the message at the Caption rank, an optional line under it. */
 export function EmptyNote(props: { icon: IconName; title: string; children?: ReactNode }) {
   return (
-    <div className="empty-note">
-      <Icon name={props.icon} size={20} />
-      <b>{props.title}</b>
-      {props.children && <span>{props.children}</span>}
+    <div className="py-6 flex flex-col items-center gap-2 text-center">
+      <Icon name={props.icon} className="text-[24px] text-fg-tertiary" />
+      <p className="text-xs font-medium text-fg-secondary">{props.title}</p>
+      {props.children && <p className="text-[10px] font-medium text-fg-secondary">{props.children}</p>}
     </div>
   );
 }
 
-interface QuickAction {
-  icon: IconName;
-  title: string;
-  sub: string;
-  run?: () => void;
+/** A view with no document behind it (every page deleted): Nova's empty state. */
+export function Placeholder(props: { onOpen: () => void }) {
+  return (
+    <div className="placeholder h-full flex flex-col items-center justify-center gap-2 bg-content">
+      <Icon name="file_text" className="text-[24px] text-fg-tertiary" />
+      <h1 className="text-xs font-medium text-fg-secondary">No pages to show</h1>
+      <button type="button" className={`${ACCENT_BUTTON} mt-2`} onClick={props.onOpen}>
+        Open PDF
+      </button>
+    </div>
+  );
 }
 
-export function Library(props: {
-  docs: DocInfo[];
-  /** The recent files list; `null` until it has loaded. */
-  recent: RecentView | null;
-  onOpenRecent: (id: number) => void;
-  onRemoveRecent: (id: number) => void;
-  onClearRecent: () => void;
-  pageCount: number;
-  dirty: boolean;
-  onOpen: () => void;
-  onAdd: () => void;
-  /** Converts a Word file to PDF; absent in builds without Word import. */
-  onImportWord?: () => void;
-  onShow: (s: Section) => void;
-  onWatermark: () => void;
-  onClean: () => void;
-  onCompress: () => void;
-}) {
-  const hasDoc = props.docs.length > 0;
-  const actions: QuickAction[] = [
-    { icon: "merge", title: "Merge PDFs", sub: "Combine files into one document", run: props.onAdd },
-    { icon: "stamp", title: "Add watermark", sub: "Put text on every page", run: hasDoc ? props.onWatermark : undefined },
-    { icon: "eraser", title: "Remove watermarks", sub: "Find and remove existing ones", run: hasDoc ? props.onClean : undefined },
-    { icon: "compress", title: "Compress PDF", sub: "Save a smaller copy", run: hasDoc ? props.onCompress : undefined },
-  ];
-
+/** Shown while files are dragged over the window: the scrim, and Nova's empty state
+ *  in an elevated box. */
+export function DropOverlay({ word = false }: { word?: boolean }) {
   return (
-    <div className="library">
-      <div className="library-inner">
-        <header className="hero">
-          <div>
-            <h1>Library</h1>
-            <p>{hasDoc ? `${props.docs.length} open` : "Nothing open"}</p>
-          </div>
-          <div className="hero-actions">
-            <button className="primary big" onClick={props.onOpen}>
-              <Icon name="folderOpen" /> Open PDF…
-            </button>
-            {props.onImportWord && (
-              <button className="secondary big" onClick={props.onImportWord}>
-                <Icon name="fileText" /> Import Word file…
-              </button>
-            )}
-            <span className="hint">
-              <kbd>Ctrl</kbd> <kbd>O</kbd> open · <kbd>Ctrl</kbd> <kbd>K</kbd> commands
-            </span>
-          </div>
-        </header>
-
-        <section>
-          <div className="section-title">
-            <h2>Open documents</h2>
-            {hasDoc && (
-              <span className="muted">
-                {props.pageCount} page{props.pageCount === 1 ? "" : "s"} from {props.docs.length} file
-                {props.docs.length === 1 ? "" : "s"}
-              </span>
-            )}
-          </div>
-          {hasDoc ? (
-            <div className="doc-cards">
-              {props.docs.map((d) => (
-                <article key={d.docId} className="doc-card">
-                  <div className="doc-card-top">
-                    <span className="tile-icon">
-                      <Icon name="fileText" size={18} />
-                    </span>
-                    {props.dirty && <span className="badge gold">Unsaved</span>}
-                  </div>
-                  <h3 title={d.fileName}>{d.fileName}</h3>
-                  <div className="chips">
-                    <span className="chip">
-                      {d.pages.length} page{d.pages.length === 1 ? "" : "s"}
-                    </span>
-                    {d.pages[0] && <span className="chip">{paperName(d.pages[0].width, d.pages[0].height)}</span>}
-                  </div>
-                  <div className="doc-card-foot">
-                    <button className="tertiary" onClick={() => props.onShow("grid")}>
-                      Organize
-                    </button>
-                    <button className="secondary" onClick={() => props.onShow("read")}>
-                      Open
-                    </button>
-                  </div>
-                </article>
-              ))}
-              <button className="doc-card add" onClick={props.onAdd}>
-                <span className="tile-icon">
-                  <Icon name="plus" size={18} />
-                </span>
-                <b>Append PDFs</b>
-                <span>Add pages from more files</span>
-              </button>
-            </div>
-          ) : (
-            <button className="dropzone" onClick={props.onOpen}>
-              <span className="tile-icon big">
-                <Icon name="upload" size={24} />
-              </span>
-              <b>Open a PDF to start</b>
-              <span>Click to choose files, or drop PDFs anywhere in this window.</span>
-            </button>
-          )}
-        </section>
-
-        {props.recent?.enabled && (
-          <section aria-labelledby="recent-heading">
-            <div className="section-title">
-              <h2 id="recent-heading">Recent</h2>
-              <div className="spacer" />
-              {props.recent.items.length > 0 && (
-                <button className="link" onClick={props.onClearRecent}>
-                  Clear list
-                </button>
-              )}
-            </div>
-            {props.recent.items.length > 0 ? (
-              <ul className="recent-list">
-                {props.recent.items.map((r) => (
-                  <li key={r.id} className="recent-row">
-                    <button className="recent-open" onClick={() => props.onOpenRecent(r.id)} title={`Open ${r.fileName}`}>
-                      <Icon name="fileText" size={18} />
-                      <span className="recent-name">{r.fileName}</span>
-                      <span className="recent-folder" title={r.folder}>
-                        {r.folder}
-                      </span>
-                      <span className="recent-when">{whenOpened(r.openedAt)}</span>
-                    </button>
-                    <button
-                      className="ghost icon-btn recent-remove"
-                      onClick={() => props.onRemoveRecent(r.id)}
-                      aria-label={`Remove ${r.fileName} from the list`}
-                      title="Remove from the list"
-                    >
-                      <Icon name="x" size={14} />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <EmptyNote icon="clock" title="No recent files">
-                Files you open will be listed here.
-              </EmptyNote>
-            )}
-          </section>
-        )}
-
-        <section>
-          <div className="section-label">
-            <span>Quick actions</span>
-          </div>
-          <div className="quick-grid">
-            {actions.map((a) => (
-              <button key={a.title} className="quick-card" onClick={a.run} disabled={!a.run}>
-                <span className="tile-icon">
-                  <Icon name={a.icon} size={18} />
-                </span>
-                {a.run && <Icon name="arrowRight" size={14} className="quick-arrow" />}
-                <b>{a.title}</b>
-                <span>{a.sub}</span>
-              </button>
-            ))}
-          </div>
-        </section>
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-scrim pointer-events-none" role="status" aria-live="polite">
+      <div className="px-10 py-8 rounded-lg bg-elevated border border-line flex flex-col items-center gap-2 text-center">
+        <Icon name="upload" className="text-[24px] text-fg-tertiary" />
+        <p className="text-xs font-semibold text-fg">Drop to open</p>
+        <p className="text-xs font-medium text-fg-secondary">
+          {word ? "Each file opens in its own tab. Word files are converted to PDF first." : "Each file opens in its own tab."}
+        </p>
       </div>
     </div>
   );

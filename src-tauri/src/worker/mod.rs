@@ -79,7 +79,7 @@ fn serve(lib: &Lib) -> i32 {
                     Ok(Ok((value, bytes))) => (Response::Ok { result: value }, bytes),
                     Ok(Err(message)) => (Response::Err { message }, Vec::new()),
                     Err(_) => (
-                        Response::Err { message: "Internal error while processing the PDF".into() },
+                        Response::Err { message: "Something broke while reading this file".into() },
                         Vec::new(),
                     ),
                 }
@@ -175,9 +175,9 @@ fn handle<'l>(
             let doc = docs.get(&doc_id).ok_or("Document is not open")?;
             json(extract::extract_page(doc, page_index, fonts)?)
         }
-        Request::FindWatermarks { doc_id, text } => {
+        Request::FindWatermarks { doc_id, text, first, count } => {
             let doc = docs.get(&doc_id).ok_or("Document is not open")?;
-            json(extract::find_watermarks(doc, text.as_deref())?)
+            json(extract::find_watermarks(doc, text.as_deref(), first, count)?)
         }
         Request::Annotations { doc_id, first, count } => {
             let doc = docs.get(&doc_id).ok_or("Document is not open")?;

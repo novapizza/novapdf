@@ -52,6 +52,9 @@ describe("FindBar", () => {
     fireEvent.keyDown(box(), { key: "Enter", shiftKey: true });
     expect(p.onPrev).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(box(), { key: "a" });
+    // The field's × empties it.
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(p.onQuery).toHaveBeenLastCalledWith("");
     fireEvent.keyDown(box(), { key: "Escape" });
     expect(p.onClose).toHaveBeenCalledTimes(1);
   });

@@ -1,7 +1,7 @@
 // Main window behaviour at startup: it opens maximized, only one app may run, and a
 // file the OS launches the app with (a double-clicked PDF) opens.
 import { spawn } from "node:child_process";
-import { expect, statusBar, test, toast } from "./app";
+import { docTab, expect, pageField, test } from "./app";
 import { APP_EXE, FIXTURES } from "./paths";
 
 test.use({ appOptions: { singleInstance: true } });
@@ -39,16 +39,16 @@ test("a second launch with a file opens it in the running app", async ({ app }) 
   // What Windows runs when the user double-clicks a PDF NovaQuire is the default app for.
   const second = spawn(APP_EXE, [FIXTURES.second], { env, stdio: "ignore" });
   await new Promise((resolve) => second.on("exit", resolve));
-  await expect(toast(app.page, "Opened second.pdf (2 pages)")).toBeVisible();
-  await expect(statusBar(app.page)).toContainText("Page 1 of 2");
+  await expect(docTab(app.page, "second.pdf")).toBeVisible();
+  await expect(pageField(app.page)).toHaveAttribute("data-tip", /^Page 1 of 2\b/);
 });
 
 test.describe("launched with a file", () => {
   test.use({ appOptions: { singleInstance: true, args: [FIXTURES.sample] } });
 
   test("opens it at startup", async ({ app }) => {
-    await expect(toast(app.page, "Opened sample.pdf (3 pages)")).toBeVisible();
-    await expect(statusBar(app.page)).toContainText("Page 1 of 3");
+    await expect(docTab(app.page, "sample.pdf")).toBeVisible();
+    await expect(pageField(app.page)).toHaveAttribute("data-tip", /^Page 1 of 3\b/);
     await expect(app.page.getByAltText("Page 1")).toBeVisible();
   });
 });

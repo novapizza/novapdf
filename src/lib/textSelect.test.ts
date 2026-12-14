@@ -5,6 +5,7 @@ import {
   charAt,
   clearCharCache,
   decodeChars,
+  deltaToUnrotated,
   loadTextChars,
   rotationTransform,
   selectionRects,
@@ -146,5 +147,22 @@ describe("rotated pages", () => {
     expect(rotationTransform(90, W, H)).toBe("translate(100px, 0px) rotate(90deg)");
     expect(rotationTransform(180, W, H)).toBe("translate(200px, 100px) rotate(180deg)");
     expect(rotationTransform(270, W, H)).toBe("translate(0px, 200px) rotate(270deg)");
+  });
+});
+
+describe("deltaToUnrotated", () => {
+  it("turns a screen movement back onto the unrotated page", () => {
+    expect(deltaToUnrotated(3, 5, 0)).toEqual({ dx: 3, dy: 5 });
+    expect(deltaToUnrotated(3, 5, 90)).toEqual({ dx: 5, dy: -3 });
+    expect(deltaToUnrotated(3, 5, 180)).toEqual({ dx: -3, dy: -5 });
+    expect(deltaToUnrotated(3, 5, 270)).toEqual({ dx: -5, dy: 3 });
+  });
+
+  it("agrees with toUnrotated: a point moved on screen moves its image by the mapped delta", () => {
+    for (const r of [0, 90, 180, 270] as Rotation[]) {
+      const a = toUnrotated(10, 20, r, 100, 200);
+      const b = toUnrotated(13, 25, r, 100, 200);
+      expect(deltaToUnrotated(3, 5, r)).toEqual({ dx: b.x - a.x, dy: b.y - a.y });
+    }
   });
 });

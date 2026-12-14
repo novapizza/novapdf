@@ -55,6 +55,7 @@ function grid(count: number) {
       onSelect={vi.fn()}
       onMove={vi.fn()}
       onOpenEditor={vi.fn()}
+      onSetSelection={vi.fn()}
     />,
   );
   const boxes = [...container.querySelectorAll(".thumb-img")];

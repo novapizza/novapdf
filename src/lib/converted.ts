@@ -1,8 +1,16 @@
-/** What the user is told after a Word file was converted to PDF to open it. */
-export function convertedNotice(fileName: string, missingFonts: string[]): string {
-  const base = `${fileName} was converted from Word. The layout may differ a little from Word's.`;
-  if (missingFonts.length === 0) return base;
-  return `${base} These fonts are not installed and were replaced: ${missingFonts.join(", ")}.`;
+/** The toast after a Word file was converted to open it (Nova › Words: the outcome,
+ *  then the detail on its second line). Fonts that had to be replaced make it a warning. */
+export function convertedNotice(
+  fileName: string,
+  missingFonts: string[],
+): { message: string; detail: string; kind: "info" | "warning" } {
+  const layout = "The layout may differ a little from Word's";
+  if (missingFonts.length === 0) return { message: `Converted ${fileName} from Word`, detail: layout, kind: "info" };
+  return {
+    message: `Converted ${fileName} from Word`,
+    detail: `${layout}. Fonts not installed here were replaced: ${missingFonts.join(", ")}`,
+    kind: "warning",
+  };
 }
 
 /** A Word file, by its name: used only to choose how a file is sent to Rust, which

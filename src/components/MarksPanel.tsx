@@ -3,16 +3,16 @@ import { useEffect, useMemo, useState } from "react";
 import {
   annotBounds,
   cachedPageAnnots,
-  formatAnnotDate,
   kindLabel,
   scanDocument,
   visibleAnnots,
 } from "../lib/annotations";
 import { errorMessage } from "../lib/api";
-import type { Rect } from "../lib/types";
+import type { RGB, Rect } from "../lib/types";
 import type { DocInfo, PageItem } from "../state/workspace";
 import type { AnnotRef } from "./AnnotationLayer";
-import { Icon, type IconName } from "./Icon";
+import { Icon, type IconName } from "./nova/Icon";
+import { SearchField } from "./FindBar";
 import { EmptyNote } from "./Shell";
 
 interface Item {
@@ -22,15 +22,16 @@ interface Item {
   ref: AnnotRef;
   rect: Rect;
   kind: string;
+  /** The comment's own colour (content), when it has one. */
+  color: RGB | null;
   author: string;
-  date: string;
   text: string;
   replies: number;
   /** Made in this session, not saved yet. */
   unsaved: boolean;
 }
 
-const ICONS: Record<string, IconName> = { Text: "note", note: "note", Highlight: "highlighter", highlight: "highlighter", Ink: "ink", ink: "ink" };
+const ICONS: Record<string, IconName> = { Text: "note", note: "note", Highlight: "highlight", highlight: "highlight", Ink: "draw", ink: "draw" };
 
 /**
  * The Marks tab: every comment in the open document (the file's and the ones made in
@@ -40,9 +41,9 @@ const ICONS: Record<string, IconName> = { Text: "note", note: "note", Highlight:
 export function MarksPanel(props: {
   pages: PageItem[];
   docs: Map<number, DocInfo>;
-  author: string;
-  onAuthor: (name: string) => void;
   onOpen: (pageId: string, ref: AnnotRef, rect: Rect) => void;
+  /** The scan has read every page (the tab's comment count is known). */
+  onScanned?: () => void;
 }) {
   const { pages, docs } = props;
   const [filter, setFilter] = useState("");
@@ -64,6 +65,7 @@ export function MarksPanel(props: {
         await scanDocument(ids[i], counts[i], (n) => setProgress({ done: base + n, total }), ctrl.signal);
         before += counts[i];
       }
+      if (!ctrl.signal.aborted) props.onScanned?.();
     })().catch((e) => !ctrl.signal.aborted && setError(errorMessage(e)));
     return () => ctrl.abort();
     // The page count of a document never changes, so the ids are enough.
@@ -86,8 +88,8 @@ export function MarksPanel(props: {
           ref: { kind: "file", index: a.index },
           rect: a.rect,
           kind: a.subtype,
+          color: a.color,
           author: a.author,
-          date: a.date,
           text: a.contents,
           replies: file.filter((r) => r.inReplyTo === a.index).length,
           unsaved: false,
@@ -101,8 +103,8 @@ export function MarksPanel(props: {
           ref: { kind: "new", id: a.id },
           rect: annotBounds(a),
           kind: a.kind,
+          color: a.color,
           author: a.author,
-          date: a.date,
           text: a.contents,
           replies: 0,
           unsaved: true,
@@ -121,60 +123,78 @@ export function MarksPanel(props: {
   const scanning = progress.done < progress.total && !error;
 
   return (
-    <div className="marks">
-      <label className="marks-author">
-        <span>Your name on new comments</span>
-        <input
-          value={props.author}
-          maxLength={256}
-          placeholder="Not set"
-          onChange={(e) => props.onAuthor(e.target.value)}
-        />
-      </label>
-      <input
-        className="marks-filter"
-        type="search"
-        placeholder="Filter by text or author"
-        aria-label="Filter comments"
-        value={filter}
-        onChange={(e) => setFilter(e.target.value)}
-      />
+    <div className="marks flex flex-col gap-2">
+      <SearchField role="searchbox" value={filter} onChange={setFilter} placeholder="Filter by text or author" label="Filter comments" />
       {scanning && (
-        <div className="marks-status" role="status">
-          <span className="spinner" /> Looking for comments… {progress.done} / {progress.total} pages
+        <div className="py-2 flex items-center justify-center gap-2 text-xs font-medium text-fg-secondary" role="status">
+          <Icon name="spinner" className="text-[16px] text-fg-tertiary animate-spin" />
+          Looking for comments ({progress.done} of {progress.total} pages)…
         </div>
       )}
-      {error && <div className="notice error">Comments could not be read: {error}</div>}
-      {items.hidden > 0 && (
-        <div className="marks-status">
-          {items.hidden} more comment{items.hidden === 1 ? "" : "s"} not shown (too many on one page)
+      {error && (
+        <div className="px-2.5" role="alert">
+          <p className="text-xs font-medium text-danger-text">Couldn't read comments</p>
+          <p className="mt-0.5 text-[11px] font-medium text-fg-secondary break-words">{error}</p>
         </div>
+      )}
+      {items.hidden > 0 && (
+        <p className="px-2.5 text-xs font-medium text-fg-secondary">
+          {items.hidden} more comment{items.hidden === 1 ? "" : "s"} hidden (too many on one page)
+        </p>
       )}
       {shown.length === 0 && !scanning ? (
-        <EmptyNote icon="note" title={q ? "No matching comments" : "No comments yet"}>
-          {q ? "Try other words." : "Use Highlight, Note or Ink in the toolbar to add one."}
-        </EmptyNote>
+        // After a failed read the error says it all: "No comments yet" would
+        // claim the file has none.
+        error ? null : <EmptyNote icon="comment" title={q ? "No matching comments" : "No comments yet"} />
       ) : (
         <ul className="marks-list" aria-label="Comments">
           {shown.map((it, i) => (
             <li key={it.key}>
               {(i === 0 || shown[i - 1].pageNumber !== it.pageNumber) && (
-                <div className="marks-page">Page {it.pageNumber}</div>
+                <div className="px-2.5 pt-2 pb-1 text-xs font-medium text-fg-secondary">Page {it.pageNumber}</div>
               )}
-              <button className="mark-item" onClick={() => props.onOpen(it.pageId, it.ref, it.rect)}>
-                <Icon name={ICONS[it.kind] ?? "note"} size={14} />
-                <span className="mark-body">
-                  <span className="mark-head">
-                    <b>{kindLabel(it.kind)}</b>
-                    {it.author && <span>{it.author}</span>}
-                    {it.unsaved && <span className="mark-unsaved">unsaved</span>}
-                  </span>
-                  {it.text && <span className="mark-text">{it.text}</span>}
-                  <span className="mark-meta">
-                    {formatAnnotDate(it.date)}
-                    {it.replies > 0 && ` · ${it.replies} repl${it.replies === 1 ? "y" : "ies"}`}
-                  </span>
+              <button
+                className="w-full px-2.5 py-1.5 flex items-start gap-2 rounded-md text-left hover:bg-toolbar-hover"
+                onClick={() => props.onOpen(it.pageId, it.ref, it.rect)}
+                aria-label={[
+                  kindLabel(it.kind),
+                  it.text,
+                  it.author,
+                  it.replies > 0 && `${it.replies} repl${it.replies === 1 ? "y" : "ies"}`,
+                  it.unsaved && "Unsaved",
+                ]
+                  .filter(Boolean)
+                  .join(", ")}
+              >
+                {/* The kind's icon in the comment's own colour (content). */}
+                <span className="h-4 flex items-center" style={it.color ? { color: rgb(it.color) } : undefined}>
+                  <Icon
+                    name={ICONS[it.kind] ?? "note"}
+                    className={`text-[14px] ${it.color ? "" : "text-fg-secondary"}`}
+                  />
                 </span>
+                <span className="flex-1 min-w-0 flex flex-col gap-0.5">
+                  <span
+                    className={`text-[11px] font-medium leading-4 line-clamp-2 whitespace-pre-wrap break-words ${
+                      it.text ? "text-fg" : "text-fg-secondary"
+                    }`}
+                  >
+                    {it.text || kindLabel(it.kind)}
+                  </span>
+                  {(it.author || it.replies > 0) && (
+                    <span className="text-[10px] font-medium text-fg-secondary truncate">
+                      {[it.author, it.replies > 0 && `${it.replies} repl${it.replies === 1 ? "y" : "ies"}`]
+                        .filter(Boolean)
+                        .join(", ")}
+                    </span>
+                  )}
+                </span>
+                {it.unsaved && (
+                  <span className="h-4 flex items-center" data-tip="Unsaved">
+                    <span className="w-1.5 h-1.5 rounded-full bg-fg-secondary" />
+                    <span className="sr-only">Unsaved</span>
+                  </span>
+                )}
               </button>
             </li>
           ))}
@@ -183,3 +203,5 @@ export function MarksPanel(props: {
     </div>
   );
 }
+
+const rgb = (c: RGB) => `rgb(${c[0]},${c[1]},${c[2]})`;

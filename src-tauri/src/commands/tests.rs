@@ -138,11 +138,21 @@ fn read_document_rejects_non_pdfs() {
 }
 
 #[test]
+fn read_capped_refuses_more_than_the_limit() {
+    use std::io::Read;
+    // A file that keeps growing while it is read never gets past the limit.
+    assert_eq!(read_capped(std::io::repeat(b'x'), 10, 4).unwrap(), None);
+    assert_eq!(read_capped(std::io::repeat(b'x').take(11), 10, 11).unwrap(), None);
+    assert_eq!(read_capped(std::io::repeat(b'x').take(10), 10, 10).unwrap(), Some(vec![b'x'; 10]));
+    assert_eq!(read_capped(&b"%PDF-1.7"[..], 10, 0).unwrap(), Some(b"%PDF-1.7".to_vec()));
+}
+
+#[test]
 fn read_document_rejects_directories_and_missing_files() {
     let dir = TempDir::new();
     let sub = dir.path("folder.pdf");
     std::fs::create_dir(&sub).unwrap();
-    assert_eq!(read_document(&sub).unwrap_err(), "Not a regular file.");
+    assert_eq!(read_document(&sub).unwrap_err(), "This isn't a file.");
     let err = read_document(&dir.path("missing.pdf")).unwrap_err();
     assert!(err.starts_with("Could not read the file:"), "{err}");
 }
@@ -155,7 +165,7 @@ fn read_document_rejects_files_over_the_size_limit_before_reading() {
     // Extending the length does not write data, so this is fast.
     f.set_len(MAX_FILE_BYTES + 1).unwrap();
     drop(f);
-    assert_eq!(read_document(&p).unwrap_err(), "Files larger than 512 MB are not supported.");
+    assert_eq!(read_document(&p).unwrap_err(), "Files over 512 MB can't be opened.");
 }
 
 // ---------- sniff / Word files ----------
@@ -173,8 +183,8 @@ fn sniff_goes_by_content_not_name() {
         assert_eq!(sniff(ZIP), Ok(Kind::Docx));
         assert_eq!(sniff(OLE).unwrap_err(), PROTECTED_OR_DOC);
     } else {
-        assert_eq!(sniff(ZIP).unwrap_err(), "This file is not a PDF.");
-        assert_eq!(sniff(OLE).unwrap_err(), "This file is not a PDF.");
+        assert_eq!(sniff(ZIP).unwrap_err(), "This file isn't a PDF.");
+        assert_eq!(sniff(OLE).unwrap_err(), "This file isn't a PDF.");
     }
 }
 
@@ -183,7 +193,7 @@ fn word_files_have_their_own_size_limit() {
     assert!(check_size(Kind::Docx, MAX_DOCX_BYTES).is_ok());
     assert_eq!(
         check_size(Kind::Docx, MAX_DOCX_BYTES + 1).unwrap_err(),
-        "Word files larger than 25 MB are not supported."
+        "Word files over 25 MB can't be opened."
     );
     assert!(check_size(Kind::Pdf, MAX_DOCX_BYTES + 1).is_ok());
     assert!(check_size(Kind::Pdf, MAX_FILE_BYTES + 1).is_err());
@@ -203,7 +213,7 @@ fn read_document_reads_a_zip_as_a_word_file_within_10_mb() {
     std::io::Write::write_all(&mut f, ZIP).unwrap();
     f.set_len(MAX_DOCX_BYTES + 1).unwrap();
     drop(f);
-    assert_eq!(read_document(&big).unwrap_err(), "Word files larger than 25 MB are not supported.");
+    assert_eq!(read_document(&big).unwrap_err(), "Word files over 25 MB can't be opened.");
 
     let old = dir.path("old.doc");
     std::fs::write(&old, OLE).unwrap();
@@ -232,7 +242,7 @@ fn open_takes_pdfs_and_import_takes_word_files() {
     assert_eq!(accepts(Accept::Any, Ok(Kind::Pdf)), Ok(Kind::Pdf));
     assert_eq!(accepts(Accept::Any, Ok(Kind::Docx)), Ok(Kind::Docx));
     // Other errors pass through unchanged.
-    assert_eq!(accepts(Accept::Pdf, Err("Not a regular file.".into())).unwrap_err(), "Not a regular file.");
+    assert_eq!(accepts(Accept::Pdf, Err("This isn't a file.".into())).unwrap_err(), "This isn't a file.");
     assert_eq!(accepts(Accept::Any, Err(NOT_SUPPORTED.into())).unwrap_err(), NOT_SUPPORTED);
 }
 
@@ -257,12 +267,12 @@ fn write_atomically_cleans_up_on_failure() {
     std::fs::create_dir(&target).unwrap();
     std::fs::write(target.join("keep"), b"x").unwrap();
     let err = write_atomically(&target, b"%PDF-data").unwrap_err();
-    assert!(err.starts_with("Could not save "), "{err}");
+    assert!(err.starts_with("Couldn't write the file: "), "{err}");
     assert_eq!(dir.entries(), ["taken.pdf"], "temporary file left behind");
 
     // The folder does not exist: creating the temporary file fails.
     let err = write_atomically(&dir.path("missing").join("x.pdf"), b"%PDF-").unwrap_err();
-    assert!(err.starts_with("Could not save "), "{err}");
+    assert!(err.starts_with("Couldn't write the file: "), "{err}");
 }
 
 #[test]
@@ -274,7 +284,7 @@ fn write_atomically_rejects_a_path_without_parent() {
 
 #[test]
 fn grants_are_one_time() {
-    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let state = AppState::new(Pool::new(None).unwrap(), None, None);
     let a = PathBuf::from("C:\\drop\\a.pdf");
     let b = PathBuf::from("C:\\drop\\b.pdf");
     assert!(!state.take_grant(&a), "nothing granted yet");
@@ -294,21 +304,21 @@ fn grants_are_one_time() {
 fn opened_files_go_on_the_recent_list_and_are_stored() {
     let dir = TempDir::new();
     let store = dir.path("recent.json");
-    let state = AppState::new(Pool::new(None).unwrap(), Some(store.clone()));
+    let state = AppState::new(Pool::new(None).unwrap(), Some(store.clone()), None);
     assert!(state.recent_view().enabled);
     state.record_open(dir.path("a.pdf"));
     state.record_open(dir.path("b.pdf"));
     let names: Vec<_> = state.recent_view().items.into_iter().map(|i| i.file_name).collect();
     assert_eq!(names, ["b.pdf", "a.pdf"]);
     // Stored at once, so the next launch has it.
-    let again = AppState::new(Pool::new(None).unwrap(), Some(store));
+    let again = AppState::new(Pool::new(None).unwrap(), Some(store), None);
     assert_eq!(again.recent_view().items.len(), 2);
 }
 
 #[test]
 fn a_recent_entry_opens_by_id_only_while_the_file_is_there() {
     let dir = TempDir::new();
-    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let state = AppState::new(Pool::new(None).unwrap(), None, None);
     let file = dir.path("here.pdf");
     std::fs::write(&file, b"%PDF-1.7").unwrap();
     state.record_open(file.clone());
@@ -327,7 +337,8 @@ fn a_recent_entry_opens_by_id_only_while_the_file_is_there() {
     // An id the list does not have opens nothing.
     let out = state.recent_target(9999).unwrap_err();
     assert!(out.document.is_none());
-    assert!(out.error.unwrap().contains("no longer in the recent list"));
+    assert_eq!(out.file_name, "", "no name to give; the UI names it");
+    assert!(out.error.unwrap().contains("no longer in recent files"));
 }
 
 #[test]
@@ -336,14 +347,41 @@ fn a_recent_list_that_cannot_be_stored_still_works_for_the_session() {
     // A folder where the file should go: every save fails.
     let store = dir.path("recent.json");
     std::fs::create_dir_all(store.join("blocker")).unwrap();
-    let state = AppState::new(Pool::new(None).unwrap(), Some(store));
+    let state = AppState::new(Pool::new(None).unwrap(), Some(store), None);
     state.record_open(dir.path("a.pdf"));
     assert_eq!(state.recent_view().items.len(), 1);
 }
 
 #[test]
+fn each_change_to_the_recent_list_tells_the_listener() {
+    use std::sync::Arc;
+    let dir = TempDir::new();
+    let state = AppState::new(Pool::new(None).unwrap(), None, None);
+    // No listener yet: changes still work.
+    state.record_open(dir.path("a.pdf"));
+    let heard = Arc::new(AtomicU32::new(0));
+    let count = heard.clone();
+    state.on_recent_change(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let heard = || heard.load(Ordering::Relaxed);
+    state.record_open(dir.path("b.pdf"));
+    assert_eq!(heard(), 1);
+    // Nothing changed (an unknown id): nothing to tell.
+    state.change_recent(|r| r.remove(9999));
+    assert_eq!(heard(), 1);
+    let id = state.recent_view().items[0].id;
+    state.change_recent(|r| r.remove(id));
+    assert_eq!(heard(), 2);
+    // A file gone from disk comes off the list when opened from it.
+    let gone = state.recent_view().items[0].id;
+    let _ = state.recent_target(gone);
+    assert_eq!(heard(), 3);
+}
+
+#[test]
 fn recent_view_serializes_as_the_ui_reads_it() {
-    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let state = AppState::new(Pool::new(None).unwrap(), None, None);
     state.record_open(std::env::temp_dir().join("a.pdf"));
     let v = serde_json::to_value(state.recent_view()).unwrap();
     assert_eq!(v["enabled"], json!(true));
@@ -405,7 +443,7 @@ fn a_save_is_encrypted_with_the_first_protected_files_password() {
     // Different passwords: the first wins, and the user is told.
     let (enc, warn) = save_encryption(&[out_page(3), out_page(2)], pw, key).unwrap();
     assert_eq!(enc.unwrap().password, "three");
-    assert!(warn.unwrap().contains("different passwords"));
+    assert!(warn.unwrap().contains("different ones"));
 
     // No random key, no save.
     let err = save_encryption(&[out_page(2)], pw, || Err("no randomness".into())).unwrap_err();
@@ -463,7 +501,7 @@ fn launch_paths_are_capped() {
 
 #[test]
 fn launch_files_are_granted_and_taken_once() {
-    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let state = AppState::new(Pool::new(None).unwrap(), None, None);
     assert!(!state.queue_launch(Vec::new()), "nothing to queue");
     assert!(state.take_launch().is_empty());
 
@@ -584,12 +622,12 @@ fn outcomes_serialize_as_the_ui_expects() {
         serde_json::to_value(&err).unwrap(),
         json!({"fileName": "b.pdf", "document": null, "error": "nope"})
     );
-    let saved = SaveOutcome { path: "C:\\x.pdf".into(), warnings: vec!["w".into()], protected: true, size: 10, original_size: None };
+    let saved = SaveOutcome { path: "C:\\x.pdf".into(), warnings: vec!["w".into()], protected: true, mixed_passwords: true, size: 10, original_size: None };
     assert_eq!(
         serde_json::to_value(&saved).unwrap(),
-        json!({"path": "C:\\x.pdf", "warnings": ["w"], "protected": true, "size": 10})
+        json!({"path": "C:\\x.pdf", "warnings": ["w"], "protected": true, "mixedPasswords": true, "size": 10})
     );
-    let compressed = SaveOutcome { path: "y.pdf".into(), warnings: vec![], protected: false, size: 10, original_size: Some(40) };
+    let compressed = SaveOutcome { path: "y.pdf".into(), warnings: vec![], protected: false, mixed_passwords: false, size: 10, original_size: Some(40) };
     assert_eq!(serde_json::to_value(&compressed).unwrap()["originalSize"], 40);
 }
 
@@ -640,12 +678,26 @@ fn identify_uses_the_canonical_path_and_tracks_changes() {
 }
 
 #[test]
-fn annotation_range_is_bounded() {
-    assert!(annotation_range(0, 1).is_ok());
-    assert!(annotation_range(10, crate::protocol::MAX_ANNOT_PAGES).is_ok());
-    assert!(annotation_range(-1, 1).is_err());
-    assert!(annotation_range(0, 0).is_err());
-    assert!(annotation_range(0, crate::protocol::MAX_ANNOT_PAGES + 1).is_err());
+fn page_range_is_bounded() {
+    assert!(page_range(0, 1).is_ok());
+    assert!(page_range(10, crate::protocol::MAX_ANNOT_PAGES).is_ok());
+    assert!(page_range(-1, 1).is_err());
+    assert!(page_range(0, 0).is_err());
+    assert!(page_range(0, crate::protocol::MAX_ANNOT_PAGES + 1).is_err());
+}
+
+#[test]
+fn watermark_scans_from_the_worker_are_checked() {
+    let one = json!({"pages": [{"pageIndex": 0, "objects": [1], "text": [], "annots": []}],
+                     "markedObjects": 1, "annotations": 0, "matchingText": 0});
+    assert_eq!(check_watermarks(one.clone(), 1).unwrap().marked_objects, 1);
+    assert!(check_watermarks(one, 0).is_err());
+    assert!(check_watermarks(json!({"pages": 3}), 5).is_err());
+    let candidate = json!({"object": 0, "key": "draft", "lone": false});
+    let page = |n: usize| json!({"pageIndex": 0, "objects": [], "text": [], "annots": [], "candidates": vec![candidate.clone(); n]});
+    let scan = |n: usize| json!({"pages": [page(n)], "markedObjects": 0, "annotations": 0, "matchingText": 0});
+    assert_eq!(check_watermarks(scan(2), 1).unwrap().pages[0].candidates.len(), 2);
+    assert!(check_watermarks(scan(crate::protocol::MAX_WM_CANDIDATES + 1), 1).is_err());
 }
 
 #[test]
@@ -658,12 +710,245 @@ fn text_chars_from_the_worker_are_checked() {
 }
 
 #[test]
+fn comments_from_the_worker_are_checked() {
+    let page = |ink: serde_json::Value| {
+        json!([{ "pageIndex": 0, "more": 0, "annots": [{
+            "index": 0, "subtype": "Ink", "rect": { "x": 0, "y": 0, "width": 1, "height": 1 },
+            "contents": "", "truncated": false, "author": "", "date": "", "color": null,
+            "popup": null, "inReplyTo": null, "ink": ink,
+        }] }])
+    };
+    let ok = check_annotations(page(json!({ "strokes": [[{ "x": 1, "y": 2 }]], "width": 1, "opacity": 1 }))).unwrap();
+    assert_eq!(ok[0].annots[0].ink.as_ref().unwrap().strokes[0][0].y, 2.0);
+    assert!(check_annotations(page(json!(null))).is_ok());
+    assert!(check_annotations(page(json!({ "strokes": [], "width": 1, "opacity": 1 }))).is_err());
+    assert!(check_annotations(page(json!({ "strokes": [[{ "x": 1e9, "y": 2 }]], "width": 1, "opacity": 1 }))).is_err());
+    assert!(check_annotations(json!({ "pages": "nope" })).is_err());
+    let many = json!(vec![json!({ "pageIndex": 0, "annots": [], "more": 0 }); crate::protocol::MAX_ANNOT_PAGES as usize + 1]);
+    assert!(check_annotations(many).is_err());
+}
+
+#[test]
 fn outlines_from_the_worker_are_checked() {
     let ok = serde_json::json!({ "items": [{ "title": "A", "depth": 0, "pageIndex": 2, "y": null, "open": false }], "truncated": false });
     assert_eq!(check_outline(ok).unwrap().items[0].page_index, Some(2));
     let deep = serde_json::json!({ "items": [{ "title": "A", "depth": 99, "pageIndex": null, "y": null, "open": false }], "truncated": false });
     assert!(check_outline(deep).is_err());
     assert!(check_outline(serde_json::json!({ "items": "nope" })).is_err());
+}
+
+// ---------- Home ----------
+
+use crate::home::{HomeSource, HomeState};
+
+fn args(page_index: i32, width: i32) -> CoverArgs {
+    CoverArgs { id: 1, page_index, width, hold: false }
+}
+
+/// State whose recent list and Home setting are stored in `dir`, with `a.pdf` recorded.
+fn state_with(dir: &TempDir) -> AppState {
+    let state = AppState::new(
+        Pool::new(None).unwrap(),
+        Some(dir.path("recent.json")),
+        Some(dir.path("home.json")),
+    );
+    state.record_open(dir.path("a.pdf"));
+    state
+}
+
+#[test]
+fn cover_args_are_bounded() {
+    assert!(check_cover_args(&args(0, 170)).is_ok());
+    assert!(check_cover_args(&args(3, 16)).is_ok() && check_cover_args(&args(3, 1200)).is_ok());
+    assert!(check_cover_args(&args(-1, 170)).is_err());
+    assert!(check_cover_args(&args(0, 15)).is_err() && check_cover_args(&args(0, 1201)).is_err());
+}
+
+#[test]
+fn cover_args_parse_as_the_ui_sends_them() {
+    let a: CoverArgs = serde_json::from_value(json!({ "id": 4, "pageIndex": 2, "width": 180, "hold": true })).unwrap();
+    assert_eq!((a.id, a.page_index, a.width, a.hold), (4, 2, 180, true));
+}
+
+#[test]
+fn cover_reply_prefixes_the_page_count_and_checks_the_image() {
+    assert_eq!(cover_reply(7, vec![0xFF, 0xD8, 0xFF, 1]).unwrap(), [7, 0, 0, 0, 0xFF, 0xD8, 0xFF, 1]);
+    assert_eq!(cover_reply(258, vec![0xFF, 0xD8, 0xFF]).unwrap()[..4], [2, 1, 0, 0]);
+    assert_eq!(
+        cover_reply(1, b"\x89PNG\r\n\x1a\n".to_vec()).unwrap_err(),
+        "The PDF engine returned an invalid image."
+    );
+    assert!(cover_reply(1, Vec::new()).is_err());
+}
+
+#[tokio::test]
+async fn home_lists_recent_files_then_a_folder_then_says_it_is_missing() {
+    let dir = TempDir::new();
+    let state = state_with(&dir);
+    let v = state.home_view().await;
+    assert_eq!((v.source, v.state, v.items.len()), (HomeSource::Recent, HomeState::Ok, 1));
+    assert_eq!(v.items[0].file_name, "a.pdf");
+
+    let folder = dir.path("Invoices");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("b.pdf"), b"%PDF-1.7").unwrap();
+    state.home.lock().unwrap().set_folder(Some(folder.clone())).unwrap();
+    let v = state.home_view().await;
+    assert_eq!((v.source, v.state, v.folder_name.as_deref()), (HomeSource::Folder, HomeState::Ok, Some("Invoices")));
+    assert_eq!(v.items[0].file_name, "b.pdf");
+    assert!(!v.items[0].stamp.is_empty());
+
+    std::fs::remove_dir_all(&folder).unwrap();
+    let v = state.home_view().await;
+    assert_eq!((v.state, v.items.len()), (HomeState::Missing, 0));
+}
+
+#[tokio::test]
+async fn home_marks_the_files_open_in_tabs_until_closed() {
+    let dir = TempDir::new();
+    let state = state_with(&dir);
+    state.record_open(dir.path("b.pdf"));
+    state.open_files.lock().unwrap().remember(dir.path("a.pdf"), (1, None), 3, letter(), Kind::Pdf);
+    let v = state.home_view().await;
+    let open: Vec<(&str, bool)> = v.items.iter().map(|i| (i.file_name.as_str(), i.open)).collect();
+    assert_eq!(open, [("b.pdf", false), ("a.pdf", true)]);
+    assert!(serde_json::to_string(&v).unwrap().contains("\"open\":true"));
+
+    state.open_files.lock().unwrap().forget(3); // what close_document does
+    assert!(state.home_view().await.items.iter().all(|i| !i.open));
+}
+
+#[tokio::test]
+async fn home_with_recent_files_off_is_off() {
+    let dir = TempDir::new();
+    let state = state_with(&dir);
+    state.change_recent(|r| {
+        r.set_enabled(false);
+        true
+    });
+    let v = state.home_view().await;
+    assert_eq!((v.source, v.state, v.items.len()), (HomeSource::Recent, HomeState::Off, 0));
+}
+
+#[tokio::test]
+async fn opening_a_moved_recent_file_from_home_takes_it_off_the_list() {
+    let dir = TempDir::new();
+    let state = state_with(&dir);
+    std::fs::write(dir.path("a.pdf"), b"%PDF-1.7").unwrap();
+    let id = state.home_view().await.items[0].id;
+    std::fs::remove_file(dir.path("a.pdf")).unwrap();
+
+    let out = open_home_entry(&state, id).await;
+    assert_eq!(out.file_name, "a.pdf");
+    assert_eq!(out.error.as_deref(), Some("It was moved or deleted"));
+    assert!(state.recent_view().items.is_empty());
+    assert!(state.home_view().await.items.is_empty());
+}
+
+#[tokio::test]
+async fn opening_from_home_needs_a_known_id_and_a_pdf() {
+    let dir = TempDir::new();
+    let state = state_with(&dir);
+    let out = open_home_entry(&state, 9999).await;
+    assert_eq!((out.file_name.as_str(), out.error.as_deref()), ("", Some("It's no longer on Home.")));
+
+    // Still there but not a PDF: it opens like any file, and says why it can't.
+    std::fs::write(dir.path("a.pdf"), b"not a pdf").unwrap();
+    let id = state.home_view().await.items[0].id;
+    let out = open_home_entry(&state, id).await;
+    assert_eq!(out.error.as_deref(), Some(NOT_SUPPORTED));
+    assert_eq!(state.recent_view().items.len(), 1);
+}
+
+#[tokio::test]
+async fn a_cover_is_checked_before_any_worker_sees_it() {
+    let dir = TempDir::new();
+    let state = state_with(&dir);
+    std::fs::write(dir.path("a.pdf"), b"not a pdf").unwrap();
+    let id = state.home_view().await.items[0].id;
+    let cover = |page_index, width, hold| CoverArgs { id, page_index, width, hold };
+
+    assert!(render_cover_entry(&state, cover(-1, 170, false)).await.is_err());
+    assert!(render_cover_entry(&state, cover(0, 2000, true)).await.is_err());
+    let unknown = CoverArgs { id: 9999, page_index: 0, width: 170, hold: false };
+    assert_eq!(render_cover_entry(&state, unknown).await.unwrap_err(), "It's no longer on Home.");
+    // Every read goes through `read_document`, held or not.
+    for hold in [false, true] {
+        assert_eq!(render_cover_entry(&state, cover(0, 170, hold)).await.unwrap_err(), NOT_SUPPORTED);
+    }
+    assert!(!state.pool.holds(id).await);
+    // The read permits come back after a failed read.
+    assert_eq!(state.cover_reads.available_permits(), COVER_READS);
+}
+
+#[cfg(feature = "docx")]
+#[tokio::test]
+async fn a_word_file_on_home_has_no_cover_and_opens_only_from_recent_files() {
+    let dir = TempDir::new();
+    let state = state_with(&dir);
+    state.record_open(dir.path("plan.docx"));
+    std::fs::write(dir.path("plan.docx"), b"PK\x03\x04rest").unwrap();
+    let id = state.home_view().await.items[0].id;
+    for hold in [false, true] {
+        let args = CoverArgs { id, page_index: 0, width: 170, hold };
+        assert_eq!(render_cover_entry(&state, args).await.unwrap_err(), WORD_COVER);
+    }
+    assert!(!state.pool.holds(id).await);
+    assert_eq!(state.cover_reads.available_permits(), COVER_READS);
+
+    // A folder lists PDFs, and takes only those, as Open does: a zip named .pdf is
+    // pointed to Import Word file.
+    let folder = dir.path("Inbox");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("odd.pdf"), b"PK\x03\x04rest").unwrap();
+    state.home.lock().unwrap().set_folder(Some(folder)).unwrap();
+    let id = state.home_view().await.items[0].id;
+    assert_eq!(open_home_entry(&state, id).await.error.as_deref(), Some(USE_IMPORT));
+}
+
+#[tokio::test]
+async fn choosing_a_home_folder_stores_it_and_lists_it() {
+    let dir = TempDir::new();
+    let state = state_with(&dir);
+    assert!(choose_home_folder_entry(&state, None).await.unwrap().is_none(), "cancelled");
+    assert_eq!(state.home.lock().unwrap().folder(), None);
+
+    let folder = dir.path("Scans");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("c.pdf"), b"%PDF-1.7").unwrap();
+    let v = choose_home_folder_entry(&state, Some(folder.join("."))).await.unwrap().unwrap();
+    assert_eq!((v.source, v.folder_name.as_deref(), v.items.len()), (HomeSource::Folder, Some("Scans"), 1));
+    // Stored canonical, so the next launch finds it.
+    let canonical = std::fs::canonicalize(&folder).unwrap();
+    assert_eq!(state.home.lock().unwrap().folder(), Some(canonical.clone()));
+    assert_eq!(crate::home::Home::load(Some(dir.path("home.json"))).folder(), Some(canonical));
+
+    assert!(choose_home_folder_entry(&state, Some(folder.join("c.pdf"))).await.is_err(), "a file");
+    assert!(choose_home_folder_entry(&state, Some(dir.path("nowhere"))).await.is_err());
+
+    let v = state.use_recent_on_home().await;
+    assert_eq!((v.source, v.items[0].file_name.as_str()), (HomeSource::Recent, "a.pdf"));
+    assert_eq!(crate::home::Home::load(Some(dir.path("home.json"))).folder(), None);
+}
+
+#[tokio::test]
+async fn a_home_setting_that_cannot_be_stored_still_applies_for_the_session() {
+    let dir = TempDir::new();
+    let state = state_with(&dir);
+    let scans = dir.path("Scans");
+    std::fs::create_dir_all(&scans).unwrap();
+    choose_home_folder_entry(&state, Some(scans.clone())).await.unwrap();
+    // A folder where the file should go: every save from here on fails.
+    std::fs::remove_file(dir.path("home.json")).unwrap();
+    std::fs::create_dir_all(dir.path("home.json").join("blocker")).unwrap();
+
+    let v = state.use_recent_on_home().await;
+    assert_eq!((v.source, v.items[0].file_name.as_str()), (HomeSource::Recent, "a.pdf"));
+    assert_eq!(state.home.lock().unwrap().folder(), None);
+
+    // Choosing a folder works for the session too, instead of failing.
+    let v = choose_home_folder_entry(&state, Some(scans)).await.unwrap().unwrap();
+    assert_eq!((v.source, v.folder_name.as_deref()), (HomeSource::Folder, Some("Scans")));
 }
 
 // ---------- Open and Import Word file stay apart ----------
@@ -679,6 +964,14 @@ fn word_import_is_available_only_with_the_feature() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn the_dev_folder_pick_is_the_first_line_and_empty_means_cancel() {
+    assert_eq!(dev_folder_pick("\n  /tmp/Scans  \n/other\n"), Some(PathBuf::from("/tmp/Scans")));
+    assert_eq!(dev_folder_pick(""), None);
+    assert_eq!(dev_folder_pick(" \n\n"), None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn dev_pick_lists_one_path_per_line() {
     let dir = TempDir::new();
     let list = dir.path("pick.txt");
@@ -689,7 +982,7 @@ fn dev_pick_lists_one_path_per_line() {
 
 #[test]
 fn picked_files_are_granted_once_and_capped() {
-    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let state = AppState::new(Pool::new(None).unwrap(), None, None);
     let picked: Vec<PathBuf> = (0..MAX_OPEN_BATCH + 5).map(|i| PathBuf::from(format!("C:\\w\\{i}.docx"))).collect();
     let paths = state.grant_picked(picked.clone());
     assert_eq!(paths.len(), MAX_OPEN_BATCH);
@@ -701,7 +994,7 @@ fn picked_files_are_granted_once_and_capped() {
 #[test]
 fn import_needs_a_grant_and_a_word_file() {
     let dir = TempDir::new();
-    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let state = AppState::new(Pool::new(None).unwrap(), None, None);
     let err = |o: OpenOutcome| o.error.unwrap();
 
     let not_granted = dir.path("a.docx");
@@ -726,7 +1019,7 @@ fn import_needs_a_grant_and_a_word_file() {
 #[test]
 fn open_turns_away_word_files() {
     let dir = TempDir::new();
-    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let state = AppState::new(Pool::new(None).unwrap(), None, None);
     let zip = dir.path("letter.pdf");
     std::fs::write(&zip, b"PK\x03\x04rest").unwrap();
     let outcome = run(open_path(&state, zip, Accept::Pdf));
@@ -738,7 +1031,7 @@ fn open_turns_away_word_files() {
 fn an_open_word_file_is_still_turned_away_by_open() {
     // The file is already open (imported): a cache hit must apply the same check.
     let dir = TempDir::new();
-    let state = AppState::new(Pool::new(None).unwrap(), None);
+    let state = AppState::new(Pool::new(None).unwrap(), None, None);
     let docx = dir.path("plan.docx");
     std::fs::write(&docx, b"PK\x03\x04rest").unwrap();
     let (key, stamp) = identify(&docx).unwrap();

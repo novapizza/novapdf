@@ -48,13 +48,6 @@ roxmltree = { version = "0.21", optional = true }
 # Mock runtime, to test event handling (e.g. files to open) against a real AppHandle.
 tauri = { version = "2", features = ["test"] }
 
-
-# Dependencies are optimized in dev builds too: unoptimized image decoding made a Word
-# conversion take 60 s in `tauri dev` (1 s in release), past its 30 s timeout. The app's
-# own crate stays unoptimized, so rebuilds while working on it stay fast.
-[profile.dev.package."*"]
-opt-level = 2
-
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
 codegen-units = 1
@@ -62,11 +55,25 @@ lto = true
 opt-level = 3
 strip = true
 
+# Dev builds: our own crate at opt-level 1 and every dependency at 3. Page
+# renders encode PNGs in our crate, which ran about 30x slower unoptimised (a
+# 2400px page took 528 ms instead of 22 ms), so opening a file felt slow in
+# `tauri dev`. Unoptimised image decoding also made a Word conversion take 60 s
+# in `tauri dev` (1 s in release), past its 30 s timeout. Costs one full rebuild
+# and slightly slower incremental builds.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_Diagnostics_Debug"] }
 
 [target."cfg(target_os = \"macos\")".dependencies]
 libc = "0.2"
+# Moves the traffic lights when the interface size changes (interface_size.rs).
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
 
 [features]
 default = ["docx"]

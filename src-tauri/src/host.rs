@@ -12,6 +12,11 @@
 //! (`trim_idle`). Both are cheap: a replacement maps the shared bytes again and
 //! PDFium parses lazily.
 //!
+//! Home covers: `cover` opens a file on a thumbnail worker, renders one page and
+//! closes it again, so nothing stays loaded. A file whose pages are being flipped
+//! through is held instead (`hold`), one at a time, on one pinned thumbnail worker,
+//! and released when another file is held or after `HOLD_IDLE`.
+//!
 //! Passwords: a document opened with a password keeps it here, in memory only and
 //! only while the document is open, because any worker may have to load the file again.
 //! It is never written to disk, and is overwritten when the document closes.
@@ -26,7 +31,7 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::protocol::{Converted, DocId, PageInfo, Request, Response, async_io};
+use crate::protocol::{Converted, DocId, ImageFormat, PageInfo, Request, Response, async_io};
 use crate::shared::DocBytes;
 use crate::worker::WORKER_FLAG;
 
@@ -45,14 +50,31 @@ pub const RECYCLE_AFTER_RENDERS: u32 = 300;
 /// Idle time after which a worker holding documents is stopped.
 pub const INTERACTIVE_IDLE: Duration = Duration::from_secs(180);
 pub const BACKGROUND_IDLE: Duration = Duration::from_secs(30);
+/// Idle time after which the held Home file is released.
+pub const HOLD_IDLE: Duration = Duration::from_secs(15);
+/// `render_held` for a file that is not the held one. The caller can fall back to `cover`.
+pub const NOT_HELD: &str = "Not held";
 
 #[derive(Clone, Copy)]
 pub enum Lane {
     Interactive,
+    /// Whichever thumbnail worker is free first.
     Background,
+    /// Always the same thumbnail worker: `workers[1 + i % (len - 1)]`.
+    Thumb(usize),
     /// Whichever worker is free, the interactive one included. For printing: it is
     /// modal, so nothing interactive is waiting, and every worker can help.
     Any,
+}
+
+/// The Home file whose pages are being flipped through.
+struct Held {
+    source: u32,
+    doc: DocId,
+    pages: usize,
+    /// Index into the thumbnail workers, for `Lane::Thumb`.
+    worker: usize,
+    last_used: Instant,
 }
 
 struct Proc {
@@ -102,6 +124,7 @@ pub struct Pool {
     passwords: RwLock<HashMap<DocId, Password>>,
     next_doc: AtomicU32,
     next_bg: AtomicUsize,
+    held: Mutex<Option<Held>>,
     #[cfg(target_os = "macos")]
     watched: std::sync::Mutex<Vec<std::sync::Weak<Watched>>>,
 }
@@ -119,6 +142,7 @@ impl Pool {
             passwords: RwLock::new(HashMap::new()),
             next_doc: AtomicU32::new(1),
             next_bg: AtomicUsize::new(0),
+            held: Mutex::new(None),
             #[cfg(target_os = "macos")]
             watched: std::sync::Mutex::new(Vec::new()),
         })
@@ -200,9 +224,9 @@ impl Pool {
                 let timed_out = other.is_err();
                 slot.retire();
                 return Err(if timed_out {
-                    "The PDF engine took too long and was restarted. The file may be very complex or malformed.".into()
+                    "The file took too long to read. It may be very complex or damaged.".into()
                 } else {
-                    "The PDF engine stopped while processing this file and was restarted. The file may be damaged or malicious.".into()
+                    "The PDF engine stopped on this file. It may be damaged or unsafe.".into()
                 });
             }
         };
@@ -212,7 +236,7 @@ impl Pool {
             Ok(Response::Err { message }) => Err(message),
             Err(_) => {
                 slot.retire();
-                Err("The PDF engine sent an invalid reply and was restarted.".into())
+                Err("The PDF engine sent a bad reply. Try again.".into())
             }
         }
     }
@@ -278,6 +302,10 @@ impl Pool {
             Lane::Interactive => self.workers[0].lock().await,
             Lane::Background => self.first_free(&self.workers[1..]).await,
             Lane::Any => self.first_free(&self.workers).await,
+            Lane::Thumb(i) => {
+                let bg = &self.workers[1..];
+                bg[i % bg.len()].lock().await
+            }
         }
     }
 
@@ -323,12 +351,153 @@ impl Pool {
         slot.last_used = Some(Instant::now());
         // Large print renders count too: they grow PDFium's caches the most.
         if is_render && !matches!(lane, Lane::Interactive) {
-            slot.renders += 1;
-            if slot.renders >= RECYCLE_AFTER_RENDERS {
-                slot.retire();
-            }
+            Self::count_render(&mut slot);
         }
         result
+    }
+
+    /// Counts a thumbnail worker's render and recycles it after `RECYCLE_AFTER_RENDERS`.
+    fn count_render(slot: &mut Slot) {
+        slot.renders += 1;
+        if slot.renders >= RECYCLE_AFTER_RENDERS {
+            slot.retire();
+        }
+    }
+
+    /// Renders one page of a file for a Home cover on a thumbnail worker, then closes
+    /// it there: nothing stays loaded and the bytes are dropped on return. The id is
+    /// never registered, so no other request can reach the file. Returns the page
+    /// count and a JPEG.
+    pub async fn cover(&self, bytes: Vec<u8>, page_index: i32, width: i32) -> Result<(usize, Vec<u8>), String> {
+        let id = self.next_doc.fetch_add(1, Ordering::Relaxed);
+        let mut slot = self.lock(Lane::Background).await;
+        let opened = self
+            .exchange(&mut slot, &Request::Open { doc_id: id, password: None }, &bytes, OPEN_TIMEOUT)
+            .await;
+        drop(bytes);
+        let (info, _) = opened?;
+        let render = Request::Render {
+            doc_id: id,
+            page_index,
+            width,
+            format: ImageFormat::Jpeg,
+            rotation: 0,
+            edits: None,
+            watermark: None,
+        };
+        let image = self.exchange(&mut slot, &render, &[], RENDER_TIMEOUT).await;
+        // A transport failure already stopped the worker, and the file with it.
+        if slot.proc.is_some()
+            && self.exchange(&mut slot, &Request::Close { doc_id: id }, &[], OPEN_TIMEOUT).await.is_err()
+        {
+            // The worker may still have the file: stop it rather than leave it loaded.
+            slot.retire();
+        }
+        slot.last_used = Some(Instant::now());
+        Self::count_render(&mut slot);
+        drop(slot);
+        let (_, image) = image?;
+        Ok((page_count(info)?, image))
+    }
+
+    /// Whether `source` is the held Home file.
+    pub async fn holds(&self, source: u32) -> bool {
+        self.held.lock().await.as_ref().is_some_and(|h| h.source == source)
+    }
+
+    /// Holds a Home file for page flipping: releases any other held file, keeps the
+    /// bytes like an open document (no password, so a protected file fails with
+    /// `NEEDS_PASSWORD` and leaves nothing behind) and loads it on one thumbnail
+    /// worker. Returns the page count.
+    /// Holding the file already held keeps it as it is.
+    pub async fn hold(&self, source: u32, bytes: Vec<u8>) -> Result<usize, String> {
+        let mut held = self.held.lock().await;
+        if let Some(h) = held.as_mut().filter(|h| h.source == source) {
+            h.last_used = Instant::now();
+            return Ok(h.pages);
+        }
+        if let Some(old) = held.take() {
+            self.close_held(old.doc, old.worker).await;
+        }
+        let id = self.next_doc.fetch_add(1, Ordering::Relaxed);
+        let bytes = tokio::task::spawn_blocking(move || Arc::new(DocBytes::new(bytes)))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.docs.write().unwrap().insert(id, bytes.clone());
+
+        let worker = self.next_bg.fetch_add(1, Ordering::Relaxed) % (self.workers.len() - 1);
+        let loaded = {
+            let mut slot = self.lock(Lane::Thumb(worker)).await;
+            let result = self.load(&mut slot, id, &bytes).await;
+            if result.is_ok() {
+                slot.loaded.insert(id);
+                slot.last_used = Some(Instant::now());
+            }
+            result
+        };
+        drop(bytes);
+        match loaded.and_then(|(info, _)| page_count(info)) {
+            Ok(pages) => {
+                *held = Some(Held { source, doc: id, pages, worker, last_used: Instant::now() });
+                Ok(pages)
+            }
+            Err(e) => {
+                self.close_held(id, worker).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Closes a held file. It is only ever loaded on its pinned thumbnail worker, so
+    /// only that one is locked: a hold switch never waits on worker 0 (a long save).
+    async fn close_held(&self, doc: DocId, worker: usize) {
+        self.docs.write().unwrap().remove(&doc);
+        self.passwords.write().unwrap().remove(&doc);
+        let mut slot = self.lock(Lane::Thumb(worker)).await;
+        if slot.loaded.remove(&doc) && slot.proc.is_some() {
+            let _ = self.exchange(&mut slot, &Request::Close { doc_id: doc }, &[], OPEN_TIMEOUT).await;
+        }
+    }
+
+    /// Renders a page of the held file on its worker, which loads it again if it was
+    /// recycled or crashed. Fails with `NOT_HELD` when `source` is not the held file.
+    pub async fn render_held(&self, source: u32, page_index: i32, width: i32) -> Result<(usize, Vec<u8>), String> {
+        // Kept locked for the render, so the file cannot be released halfway through.
+        let mut held = self.held.lock().await;
+        let Some(h) = held.as_mut().filter(|h| h.source == source) else {
+            return Err(NOT_HELD.into());
+        };
+        let render = Request::Render {
+            doc_id: h.doc,
+            page_index,
+            width,
+            format: ImageFormat::Jpeg,
+            rotation: 0,
+            edits: None,
+            watermark: None,
+        };
+        let result = self.call(Lane::Thumb(h.worker), render, RENDER_TIMEOUT).await;
+        h.last_used = Instant::now();
+        Ok((h.pages, result?.1))
+    }
+
+    /// Releases the held Home file, if any.
+    pub async fn release_hold(&self) {
+        let mut held = self.held.lock().await;
+        if let Some(h) = held.take() {
+            self.close_held(h.doc, h.worker).await;
+        }
+    }
+
+    /// Releases the held Home file once it has gone unused for `idle`. A hold or
+    /// render in progress counts as use.
+    pub async fn release_stale_hold(&self, idle: Duration) {
+        let Ok(mut held) = self.held.try_lock() else { return };
+        if held.as_ref().is_some_and(|h| h.last_used.elapsed() >= idle)
+            && let Some(h) = held.take()
+        {
+            self.close_held(h.doc, h.worker).await;
+        }
     }
 
     /// Converts a Word file to PDF in a thumbnail worker, so a slow conversion never
@@ -456,6 +625,11 @@ impl Pool {
             }
         }
     }
+}
+
+/// The page count from an `Open` reply.
+fn page_count(info: serde_json::Value) -> Result<usize, String> {
+    serde_json::from_value::<Vec<PageInfo>>(info).map(|p| p.len()).map_err(|e| e.to_string())
 }
 
 /// A document's password, overwritten in memory when it is dropped.

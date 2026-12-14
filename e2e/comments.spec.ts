@@ -1,10 +1,10 @@
-// Comments in read view: add a note and a highlight, save a real PDF, then open it in
+// Comments: add a note, a highlight and a drawing, save a real PDF, then open it in
 // a fresh app instance and check the comments are read back from the file.
 import type { Page } from "@playwright/test";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { FIXTURES, WORK_DIR } from "./paths";
-import { type App, expect, launchApp, statusBar, test, toast } from "./app";
+import { type App, docBar, expect, launchApp, pageField, sidebar, test, toast, unsavedDot } from "./app";
 
 function outPath(name: string) {
   mkdirSync(join(WORK_DIR, "saved"), { recursive: true });
@@ -13,12 +13,12 @@ function outPath(name: string) {
 
 const surface = (page: Page, n: number) => page.locator(`.page-surface[data-page="${n}"]`);
 const tool = (page: Page, name: string) =>
-  page.getByRole("navigation", { name: "Reader tools" }).getByRole("button", { name: new RegExp(`^${name}$`) });
+  docBar(page).getByRole("button", { name: new RegExp(`^${name}$`) });
 
 async function openInReader(app: App, file: string, pages: number) {
   await app.drop([file]);
-  await expect(statusBar(app.page)).toContainText(`of ${pages}`);
-  await expect(tool(app.page, "Hand")).toHaveAttribute("aria-pressed", "true");
+  await expect(pageField(app.page)).toHaveAttribute("data-tip", new RegExp(` of ${pages}\\b`));
+  await expect(tool(app.page, "Pointer")).toHaveAttribute("aria-pressed", "true");
 }
 
 /** Viewport position of a point on page `n`, given in PDF points from its top-left. */
@@ -40,7 +40,8 @@ async function show(page: Page, n: number, y: number) {
 }
 
 async function marks(page: Page) {
-  await page.getByRole("tab", { name: "Comments", exact: true }).click();
+  // The left panel's segmented control: Pages | Outline | Comments.
+  await (await sidebar(page)).getByRole("button", { name: "Comments", exact: true }).click();
   return page.getByRole("list", { name: "Comments" });
 }
 
@@ -60,12 +61,16 @@ test.describe("comments", () => {
     const text = page.getByRole("textbox", { name: "Comment text" });
     await expect(text).toBeFocused();
     await text.fill("Checked by the end-to-end test");
-    // Clicking elsewhere with the Note tool still on closes the card and keeps the
-    // note; it does not open a second note.
+    // Clicking elsewhere with the Note tool still on keeps the note and places a new
+    // one there, like Add text; Esc drops the new one while it is empty.
     const elsewhere = await at(page, 1, 400, 300);
     await page.mouse.click(elsewhere.x, elsewhere.y);
+    await expect(page.getByRole("dialog", { name: "New note" })).toBeVisible();
+    await expect(text).toBeFocused();
+    await text.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
-    await expect(statusBar(page)).toContainText("Unsaved changes");
+    await expect(page.getByTestId(/^annot-nova-note-/)).toHaveCount(1);
+    await expect(unsavedDot(page)).toHaveCount(1);
 
     // With the Note tool still on, clicking the note reopens it for editing.
     await page.getByTestId(/^annot-nova-note-/).click();
@@ -102,10 +107,10 @@ test.describe("comments", () => {
 
     const list = await marks(page);
     await expect(list.getByRole("button")).toHaveCount(2);
-    await expect(list.getByRole("button", { name: /edited/ })).toContainText("unsaved");
+    await expect(list.getByRole("button", { name: /edited/ })).toContainText("Unsaved");
 
     await page.getByRole("button", { name: /Save as/ }).click();
-    await expect(toast(page, `Saved ${saved}`)).toBeVisible();
+    await expect(toast(page, `Saved to ${basename(dirname(saved))}`)).toBeVisible();
 
     const fresh = await launchApp({ grants: [saved] });
     try {
@@ -113,7 +118,7 @@ test.describe("comments", () => {
       const again = await marks(fresh.page);
       const note = again.getByRole("button", { name: /Checked by the end-to-end test, edited/ });
       await expect(note).toBeVisible();
-      await expect(note).not.toContainText("unsaved");
+      await expect(note).not.toContainText("Unsaved");
       await expect(again.getByRole("button", { name: /Highlight/ })).toBeVisible();
       // The highlight's comment is in the file, so it has its badge here too.
       await expect(fresh.page.locator("[data-kind=badge]")).toHaveCount(1);
@@ -121,7 +126,7 @@ test.describe("comments", () => {
       // The note is where it was dragged to.
       // Polled: the fresh window may still be settling to its maximized size, which
       // re-centres the page under the note between two measurements.
-      const hit = fresh.page.locator('[data-testid^="file-annot-"][title^="Checked by"]');
+      const hit = fresh.page.locator('[data-testid^="file-annot-"][data-tip^="Checked by"]');
       await expect
         .poll(async () => {
           const box = (await hit.boundingBox())!;
@@ -135,7 +140,89 @@ test.describe("comments", () => {
       await expect(fresh.page.getByRole("textbox", { name: "Comment text" })).toHaveValue("Checked by the end-to-end test, edited");
       await fresh.page.getByRole("button", { name: "Delete comment" }).click();
       await expect(again.getByRole("button")).toHaveCount(1);
-      await expect(statusBar(fresh.page)).toContainText("Unsaved changes");
+      await expect(unsavedDot(fresh.page)).toHaveCount(1);
+    } finally {
+      await fresh.close();
+    }
+  });
+});
+
+test.describe("drawings", () => {
+  const saved = outPath("drawings");
+  test.use({ appOptions: { grants: [FIXTURES.sample], saveTo: saved } });
+
+  test("a drawing over the watermark can be picked and dragged, and the saved PDF has it moved", async ({ app }) => {
+    const { page } = app;
+    await openInReader(app, FIXTURES.sample, 3);
+
+    // A V drawn across page 1's "SAMPLE" watermark (a text object, on the edit layer).
+    await tool(page, "Draw").click();
+    await show(page, 1, 440);
+    const stroke = [
+      [230, 400],
+      [280, 480],
+      [330, 400],
+    ];
+    const first = await at(page, 1, stroke[0][0], stroke[0][1]);
+    await page.mouse.move(first.x, first.y);
+    await page.mouse.down();
+    for (const [x, y] of stroke.slice(1)) {
+      const p = await at(page, 1, x, y);
+      await page.mouse.move(p.x, p.y, { steps: 10 });
+    }
+    await page.mouse.up();
+    const drawing = page.getByTestId(/^annot-nova-ink-/);
+    await expect(drawing).toHaveCount(1);
+
+    // With the Pointer, the drawing's strokes sit above the watermark's box; between
+    // the strokes the watermark is still what is under the pointer.
+    await tool(page, "Pointer").click();
+    const topAt = async (x: number, y: number) => {
+      const p = await at(page, 1, x, y);
+      return page.evaluate(({ x, y }) => {
+        const el = document.elementFromPoint(x, y);
+        return el?.closest(".annot-hit") ? "comment" : el?.closest(".ov-loose") ? "watermark" : "other";
+      }, p);
+    };
+    // Polled: the watermark's box shows once the page's text has loaded.
+    await expect.poll(() => topAt(280, 410)).toBe("watermark");
+    expect(await topAt(255, 440)).toBe("comment");
+    const onStroke = await at(page, 1, 255, 440);
+    await page.mouse.click(onStroke.x, onStroke.y);
+    const card = page.getByRole("dialog", { name: "Drawing" });
+    await expect(card).toBeVisible();
+    await card.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+
+    // Drag it 100 pt right and 150 pt down by its stroke.
+    const grab = await at(page, 1, 255, 440);
+    const drop = await at(page, 1, 355, 590);
+    await page.mouse.move(grab.x, grab.y);
+    await page.mouse.down();
+    await page.mouse.move(drop.x, drop.y, { steps: 8 });
+    await page.mouse.up();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(unsavedDot(page)).toHaveCount(1);
+
+    await page.getByRole("button", { name: /Save as/ }).click();
+    await expect(toast(page, `Saved to ${basename(dirname(saved))}`)).toBeVisible();
+
+    const fresh = await launchApp({ grants: [saved] });
+    try {
+      await openInReader(fresh, saved, 3);
+      await show(fresh.page, 1, 590);
+      // Read back from the file (display space, in points), the drawing starts where it
+      // was dragged to: the V's left end at (330, 550).
+      const hit = fresh.page.locator('g[data-testid^="file-annot-"]');
+      await expect(hit).toHaveCount(1);
+      const points = (await hit.locator("polyline").first().getAttribute("points"))!;
+      const [x, y] = points.split(" ")[0].split(",").map(Number);
+      expect(Math.abs(x - 330)).toBeLessThan(2);
+      expect(Math.abs(y - 550)).toBeLessThan(2);
+      // It is picked by its stroke there too.
+      const p = await at(fresh.page, 1, 355, 590);
+      await fresh.page.mouse.click(p.x, p.y);
+      await expect(fresh.page.getByRole("dialog", { name: "Drawing" })).toBeVisible();
     } finally {
       await fresh.close();
     }

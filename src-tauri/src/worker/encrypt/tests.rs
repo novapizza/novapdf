@@ -72,12 +72,12 @@ fn passwords_outside_ascii_work() {
 fn refuses_a_bad_key_and_input_that_is_not_a_pdf() {
     assert_eq!(encrypt(&pdf_with("x"), "p", &[1; 16]).unwrap_err(), "The encryption key is invalid.");
     let err = encrypt(b"not a pdf", "p", &KEY).unwrap_err();
-    assert!(err.starts_with("The file could not be password-protected"), "{err}");
+    assert!(err.starts_with("Couldn't add the password"), "{err}");
 }
 
 #[test]
 fn a_file_that_is_already_encrypted_is_refused() {
     let once = encrypt(&pdf_with("x"), "p", &KEY).unwrap();
     let err = encrypt(&once, "p", &KEY).unwrap_err();
-    assert!(err.starts_with("The file could not be password-protected"), "{err}");
+    assert!(err.starts_with("Couldn't add the password"), "{err}");
 }

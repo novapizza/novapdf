@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
 import {
   annotBounds,
   cachedPageAnnots,
@@ -6,9 +7,10 @@ import {
   deletionSet,
   formatAnnotDate,
   hasComment,
+  isMovable,
   isNote,
   kindLabel,
-  moveNote,
+  moveAnnot,
   loadAuthor,
   loadPageAnnots,
   newAnnotId,
@@ -18,7 +20,9 @@ import {
   rectsOverlap,
   repliesTo,
   saveAuthor,
+  useAuthor,
   scanDocument,
+  shiftStrokes,
   visibleAnnots,
 } from "./annotations";
 import { EMPTY_EDITS, type PageAnnots, type PageEdits, viewEdits } from "./types";
@@ -144,32 +148,66 @@ describe("edits over the file's comments", () => {
   });
 });
 
-describe("moving notes", () => {
+describe("moving notes and drawings", () => {
   const page = { width: 600, height: 800 };
   const DATE = "D:2026";
 
-  it("moves a note made in the app, kept on the page; other kinds do not move", () => {
+  it("moves a note made in the app, kept on the page; highlights do not move", () => {
     const edits: PageEdits = { ...EMPTY_EDITS, annotations: [newNote("n1"), newHighlight("h1")] };
     const ref = { kind: "new", id: "n1" } as const;
-    expect(moveNote(edits, ref, { x: 200.123, y: 300 }, page, [], DATE)!.annotations![0]).toMatchObject({ x: 200.12, y: 300 });
-    expect(moveNote(edits, ref, { x: 900, y: -5 }, page, [], DATE)!.annotations![0]).toMatchObject({ x: 580, y: 0 });
-    expect(moveNote(edits, ref, { x: 50, y: 60 }, page, [], DATE)).toBeNull(); // where it already is
-    expect(moveNote(edits, { kind: "new", id: "h1" }, { x: 1, y: 1 }, page, [], DATE)).toBeNull();
-    expect(moveNote(edits, { kind: "new", id: "gone" }, { x: 1, y: 1 }, page, [], DATE)).toBeNull();
+    expect(moveAnnot(edits, ref, { x: 200.123, y: 300 }, page, [], DATE)!.annotations![0]).toMatchObject({ x: 200.12, y: 300 });
+    expect(moveAnnot(edits, ref, { x: 900, y: -5 }, page, [], DATE)!.annotations![0]).toMatchObject({ x: 580, y: 0 });
+    expect(moveAnnot(edits, ref, { x: 50, y: 60 }, page, [], DATE)).toBeNull(); // where it already is
+    expect(moveAnnot(edits, { kind: "new", id: "h1" }, { x: 1, y: 1 }, page, [], DATE)).toBeNull();
+    expect(moveAnnot(edits, { kind: "new", id: "gone" }, { x: 1, y: 1 }, page, [], DATE)).toBeNull();
   });
 
-  it("moves a note in the file in place, keeping changed text, and only notes", () => {
+  it("moves a note in the file in place, keeping changed text; markup does not move", () => {
     const list = [annotInfo(0), annotInfo(1, { subtype: "Highlight" })];
     const ref = { kind: "file", index: 0 } as const;
     const typed: PageEdits = { ...EMPTY_EDITS, changedAnnots: [{ index: 0, contents: "typed", date: "D:2025" }] };
-    const moved = moveNote(typed, ref, { x: 10, y: 790 }, page, list, DATE)!;
+    const moved = moveAnnot(typed, ref, { x: 10, y: 790 }, page, list, DATE)!;
     expect(moved.changedAnnots).toEqual([{ index: 0, contents: "typed", at: { x: 10, y: 780 }, date: DATE }]);
     const shown = visibleAnnots(list, moved)[0];
     expect(shown.rect).toEqual({ x: 10, y: 780, width: 20, height: 20 });
     expect(shown.contents).toBe("typed");
-    expect(moveNote(EMPTY_EDITS, ref, { x: 100, y: 100 }, page, list, DATE)).toBeNull();
-    expect(moveNote(EMPTY_EDITS, { kind: "file", index: 1 }, { x: 1, y: 1 }, page, list, DATE)).toBeNull();
-    expect(moveNote(EMPTY_EDITS, { kind: "file", index: 9 }, { x: 1, y: 1 }, page, list, DATE)).toBeNull();
+    expect(moveAnnot(EMPTY_EDITS, ref, { x: 100, y: 100 }, page, list, DATE)).toBeNull();
+    expect(moveAnnot(EMPTY_EDITS, { kind: "file", index: 1 }, { x: 1, y: 1 }, page, list, DATE)).toBeNull();
+    expect(moveAnnot(EMPTY_EDITS, { kind: "file", index: 9 }, { x: 1, y: 1 }, page, list, DATE)).toBeNull();
+  });
+
+  it("moves a drawing made in the app: every point shifts, the drawing stays on the page", () => {
+    // Points 10..30 × 10..20, width 2: its bounds start at (9, 9).
+    const edits: PageEdits = { ...EMPTY_EDITS, annotations: [newNote("n1"), newInk("i1")] };
+    const ref = { kind: "new", id: "i1" } as const;
+    const moved = moveAnnot(edits, ref, { x: 109.123, y: 59 }, page, [], DATE)!;
+    expect(moved.annotations![1]).toMatchObject({ strokes: [[{ x: 110.12, y: 60 }, { x: 130.12, y: 70 }]], width: 2 });
+    expect(moved.annotations![0]).toBe(edits.annotations![0]);
+    // Clamped so every point stays on the page; the pen may reach past the edge.
+    const far = moveAnnot(edits, ref, { x: 900, y: -50 }, page, [], DATE)!;
+    expect(far.annotations![1]).toMatchObject({ strokes: [[{ x: 580, y: 0 }, { x: 600, y: 10 }]] });
+    expect(moveAnnot(edits, ref, { x: 9, y: 9 }, page, [], DATE)).toBeNull(); // where it already is
+    const corner = { ...EMPTY_EDITS, annotations: [newInk("c", { strokes: [[{ x: 0, y: 0 }]] })] };
+    expect(moveAnnot(corner, { kind: "new", id: "c" }, { x: -20, y: -20 }, page, [], DATE)).toBeNull();
+  });
+
+  it("moves a drawing in the file by its rect, its listed strokes with it", () => {
+    const ink = { strokes: [[{ x: 105, y: 105 }, { x: 115, y: 110 }]], width: 3, opacity: 0.5 };
+    const list = [annotInfo(0, { subtype: "Ink", ink }), annotInfo(1, { subtype: "Ink" })];
+    const ref = { kind: "file", index: 0 } as const;
+    const moved = moveAnnot(EMPTY_EDITS, ref, { x: 200, y: 900 }, page, list, DATE)!;
+    expect(moved.changedAnnots).toEqual([{ index: 0, at: { x: 200, y: 780 }, date: DATE }]);
+    const shown = visibleAnnots(list, moved)[0];
+    expect(shown.rect).toEqual({ x: 200, y: 780, width: 20, height: 20 });
+    expect(shown.ink).toEqual({ ...ink, strokes: [[{ x: 205, y: 785 }, { x: 215, y: 790 }]] });
+    // Without listed strokes a drawing does not move; one moved by its text alone keeps them.
+    expect(moveAnnot(EMPTY_EDITS, { kind: "file", index: 1 }, { x: 1, y: 1 }, page, list, DATE)).toBeNull();
+    const typed: PageEdits = { ...EMPTY_EDITS, changedAnnots: [{ index: 0, contents: "x", date: DATE }] };
+    expect(visibleAnnots(list, typed)[0].ink).toBe(ink);
+  });
+
+  it("shifts strokes, rounded to 0.01 pt", () => {
+    expect(shiftStrokes([[{ x: 1, y: 2 }], [{ x: 0.1, y: 0.2 }]], 0.2, -0.004)).toEqual([[{ x: 1.2, y: 2 }], [{ x: 0.3, y: 0.2 }]]);
   });
 
   it("a moved note in the file is left out of page-view renders (the overlay draws it)", () => {
@@ -183,6 +221,20 @@ describe("moving notes", () => {
     const textOnly: PageEdits = { ...EMPTY_EDITS, changedAnnots: [{ index: 2, contents: "x", date: DATE }] };
     expect(viewEdits(textOnly)).toEqual(EMPTY_EDITS);
     expect(viewEdits(EMPTY_EDITS)).toBe(EMPTY_EDITS);
+  });
+
+  it("knows which comments move: notes, and drawings whose strokes are known", () => {
+    expect(
+      [
+        newNote("n"),
+        newInk("i"),
+        newHighlight("h"),
+        annotInfo(0),
+        annotInfo(1, { subtype: "Ink", ink: { strokes: [[{ x: 1, y: 1 }]], width: 1, opacity: 1 } }),
+        annotInfo(2, { subtype: "Ink" }),
+        annotInfo(3, { subtype: "Highlight" }),
+      ].map(isMovable),
+    ).toEqual([true, true, false, true, true, false, false]);
   });
 
   it("knows notes, and which comments carry text", () => {
@@ -237,7 +289,9 @@ describe("dates and ids", () => {
     expect(parsePdfDate("2024")?.toISOString()).toBe("2024-01-01T00:00:00.000Z");
     expect(parsePdfDate("yesterday")).toBeNull();
     expect(formatAnnotDate("")).toBe("");
-    expect(formatAnnotDate("D:20240101120000Z")).not.toBe("");
+    // Local time, 24-hour, YYYY-MM-DD HH:MM (Nova › Type).
+    expect(formatAnnotDate(pdfDate(new Date(2024, 0, 5, 9, 7, 30)))).toBe("2024-01-05 09:07");
+    expect(formatAnnotDate(pdfDate(new Date(2025, 11, 31, 23, 59)))).toBe("2025-12-31 23:59");
   });
 
   it("makes unique ids", () => {
@@ -252,6 +306,15 @@ describe("author name", () => {
     expect(loadAuthor()).toBe("Linh");
     localStorage.removeItem("novapdf.author");
     expect(loadAuthor()).toBe("");
+  });
+
+  it("useAuthor follows the name as it is saved", () => {
+    const { result } = renderHook(() => useAuthor());
+    act(() => saveAuthor("Mai"));
+    expect(result.current).toBe("Mai");
+    act(() => saveAuthor(""));
+    expect(result.current).toBe("");
+    localStorage.removeItem("novapdf.author");
   });
 
   it("survives blocked storage", () => {

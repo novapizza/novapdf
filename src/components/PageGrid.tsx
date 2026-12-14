@@ -1,4 +1,6 @@
 import { memo, useEffect, useRef, useState } from "react";
+import { type MarqueeMode, applyMarquee, hitIds, marqueeRect } from "../lib/marquee";
+import type { Point, Rect } from "../lib/types";
 import {
   DndContext,
   type DragEndEvent,
@@ -24,6 +26,7 @@ import type { Watermark } from "../lib/types";
 import { editsAreEmpty } from "../lib/types";
 import { type DocInfo, type PageItem, displaySize } from "../state/workspace";
 import { paperName } from "./Shell";
+import { Icon } from "./nova/Icon";
 
 interface Props {
   pages: PageItem[];
@@ -34,11 +37,19 @@ interface Props {
   onSelect: (id: string, mode: "single" | "toggle" | "range") => void;
   onMove: (ids: string[], overId: string) => void;
   onOpenEditor: (id: string) => void;
+  /** The selection rectangle and a click on empty space set the whole selection. */
+  onSetSelection: (ids: Set<string>) => void;
 }
+
+/** Pointer travel before a press on empty space becomes a rectangle (dnd-kit's). */
+const MARQUEE_START = 6;
+/** Near the grid's top or bottom edge the grid scrolls while dragging. */
+const EDGE = 40;
+const EDGE_SPEED = 12;
 
 /** Device pixels, rounded up to 60 px steps so nearby sizes share cache entries
  *  without rendering (and decoding) far more pixels than the thumbnail shows. */
-function renderWidth(cssWidth: number): number {
+export function renderWidth(cssWidth: number): number {
   const px = cssWidth * (window.devicePixelRatio || 1);
   return Math.min(1200, Math.ceil(px / 60) * 60);
 }
@@ -125,68 +136,193 @@ interface ThumbProps {
   showFile: boolean;
   watermark: Watermark | null;
   selected: boolean;
+  /** Part of the drag under way: drawn in place with a line-strong edge. */
+  dragged: boolean;
   width: number;
   onSelect: Props["onSelect"];
   onOpenEditor: Props["onOpenEditor"];
 }
 
+/** The card's edge, laid over the page so the page never covers it (Nova ›
+ *  Lines and depth): line, line-strong under the pointer, the selection
+ *  ring when selected. Cards being dragged stay in place at line-strong. */
+/** A merged page's file name gets its tooltip only while it is cut short (as a
+ *  tab's name does). Set on pointerover, which React handles before the tooltip
+ *  layer's document listener looks for [data-tip]; measuring here keeps the
+ *  grid free of a ResizeObserver per card. */
+export function tipIfCut(e: React.PointerEvent<HTMLElement>) {
+  const el = e.currentTarget;
+  if (el.scrollWidth > el.clientWidth) el.dataset.tip = el.textContent ?? "";
+  else delete el.dataset.tip;
+}
+
+export function edgeClass(selected: boolean, dragged: boolean): string {
+  if (dragged) return "ring-1 ring-inset ring-line-strong";
+  if (selected) return "shadow-[inset_0_0_0_var(--selection-ring)_var(--color-accent)]";
+  return "ring-1 ring-inset ring-line group-hover/card:ring-line-strong";
+}
+
+/** The card's well and the line under it, shared by Organize's cards, their drag
+ *  copy and Home's cards. `extra` sits in the well (Home's lock icon). */
+export function CardBody(p: {
+  boxRef?: React.Ref<HTMLDivElement>;
+  height: number;
+  url: string | undefined;
+  error: boolean;
+  extra?: React.ReactNode;
+  title: string;
+  /** Organize's merged page: its file, cut short before the title is. */
+  middle?: string | null;
+  meta?: string | null;
+}) {
+  return (
+    <>
+      <div className="thumb-img relative bg-content" ref={p.boxRef} style={{ height: p.height }}>
+        {p.url ? (
+          <img src={p.url} alt="" draggable={false} decoding="async" className="block w-full h-full object-contain" />
+        ) : (
+          p.extra ??
+          (p.error && (
+            <span
+              className="absolute inset-0 flex items-center justify-center"
+              role="img"
+              aria-label="Couldn't render"
+              data-tip="Couldn't render"
+            >
+              <Icon name="file_x" className="text-[20px] text-fg-tertiary" />
+            </span>
+          ))
+        )}
+      </div>
+      {/* One line (Jasper, 2026-12-14): the title, a merged page's file (cut short
+          first), the meta at the right. */}
+      <div className="border-t border-line px-2.5 py-2 flex items-baseline gap-2 min-w-0">
+        <span
+          className={`text-[11px] font-semibold text-fg ${p.middle ? "whitespace-nowrap flex-shrink-0" : "min-w-0 truncate"}`}
+          onPointerOver={p.middle ? undefined : tipIfCut}
+        >
+          {p.title}
+        </span>
+        {p.middle && (
+          <span className="thumb-file min-w-0 text-[10px] font-medium text-fg-secondary truncate" onPointerOver={tipIfCut}>
+            {p.middle}
+          </span>
+        )}
+        {p.meta && (
+          <span className="ml-auto text-[10px] font-medium text-fg-secondary whitespace-nowrap flex-shrink-0">{p.meta}</span>
+        )}
+      </div>
+    </>
+  );
+}
+
+/** Every card's well has A4's portrait shape (Jasper, 2026-12-14), so the grid
+ *  lines up; a page of another shape sits centred in it (object-contain). */
+export const A4_RATIO = 297 / 210;
+
+function pageHeight(page: PageItem, doc: DocInfo | undefined, width: number) {
+  const info = doc?.pages[page.pageIndex] ?? { width: 612, height: 792 };
+  const size = displaySize(info, page.rotation);
+  return { size, height: Math.round(width * A4_RATIO) };
+}
+
 const Thumb = memo(function Thumb(p: ThumbProps) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id: p.page.id,
-  });
+  // No glide (Nova › Motion): cards jump to their new places.
+  const { attributes, listeners, setNodeRef, transform } = useSortable({ id: p.page.id, transition: null });
   const [boxRef, visible] = useVisible<HTMLDivElement>();
-  const info = p.doc?.pages[p.page.pageIndex] ?? { width: 612, height: 792 };
-  const size = displaySize(info, p.page.rotation);
-  const height = Math.round((p.width * size.height) / size.width);
+  const { size, height } = pageHeight(p.page, p.doc, p.width);
   const { url, error } = useThumbnail(thumbRequest(p.page, p.width, p.watermark), visible);
   const edited = !editsAreEmpty(p.page.edits);
 
   return (
     <div
       ref={setNodeRef}
-      className={`thumb${p.selected ? " selected" : ""}${isDragging ? " dragging" : ""}`}
-      style={{ transform: CSS.Transform.toString(transform), transition, width: p.width }}
+      className={`thumb${p.selected ? " selected" : ""} group/card relative flex-shrink-0 rounded-lg bg-toolbar overflow-hidden touch-none`}
+      style={{ transform: CSS.Transform.toString(transform), width: p.width }}
       {...attributes}
       {...listeners}
       onClick={(e) => p.onSelect(p.page.id, e.shiftKey ? "range" : e.ctrlKey || e.metaKey ? "toggle" : "single")}
       onDoubleClick={() => p.onOpenEditor(p.page.id)}
       aria-label={`Page ${p.number}`}
+      data-id={p.page.id}
     >
-      <div className="thumb-head">
-        <span className="thumb-num">{String(p.number).padStart(2, "0")}</span>
-        {edited && <span className="badge gold" title="This page has edits">Edited</span>}
-        {p.page.rotation !== 0 && <span className="badge">{p.page.rotation}° CW</span>}
-        <span
-          className={`thumb-check${p.selected ? " on" : ""}`}
-          role="checkbox"
-          aria-checked={p.selected}
-          aria-label={`Select page ${p.number}`}
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            p.onSelect(p.page.id, "toggle");
-          }}
-        />
-      </div>
-      <div className="thumb-img" ref={boxRef} style={{ height }}>
-        {url ? (
-          <img src={url} alt="" draggable={false} decoding="async" />
-        ) : (
-          <div className={`thumb-placeholder${error ? " error" : ""}`}>{error ? "Render failed" : ""}</div>
-        )}
-        {p.selected && <span className="thumb-selected">Selected</span>}
-      </div>
-      <div className="thumb-label">
-        <span>{paperName(size.width, size.height)}</span>
-        {p.showFile && p.doc && (
-          <span className="thumb-file" title={p.doc.fileName}>
-            {p.doc.fileName}
-          </span>
-        )}
-      </div>
+      <CardBody
+        boxRef={boxRef}
+        height={height}
+        url={url}
+        error={error}
+        title={`Page ${p.number}`}
+        middle={p.showFile && p.doc ? p.doc.fileName : null}
+        meta={paperName(size.width, size.height)}
+      />
+      <span
+        className={`absolute top-2 left-2 z-[2] w-5 h-5 rounded-full border flex items-center justify-center ${
+          // Unpicked, the check is one of the card's hover buttons (Nova ›
+          // Cards): shown under the pointer or with keyboard focus, so a grid
+          // of dark circles doesn't sit on every white page.
+          p.selected
+            ? "bg-accent border-accent text-on-accent"
+            : "bg-toolbar border-line-strong invisible group-hover/card:visible focus-visible:visible"
+        }`}
+        role="checkbox"
+        aria-checked={p.selected}
+        aria-label={`Select page ${p.number}`}
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          p.onSelect(p.page.id, "toggle");
+        }}
+      >
+        {p.selected && <Icon name="check" className="text-[14px]" />}
+      </span>
+      {(edited || p.page.rotation !== 0) && (
+        // Status tags on a small pill: bare icons would vanish on the white page.
+        <span className="absolute top-2 right-2 z-[2] h-5 px-1 rounded-full bg-toolbar border border-line-strong flex items-center gap-1">
+          {edited && (
+            <span role="img" aria-label="Edited" data-tip="Edited" className="inline-flex">
+              <Icon name="edit" className="text-[14px] text-accent-text" />
+            </span>
+          )}
+          {p.page.rotation !== 0 && (
+            <span role="img" aria-label={`Rotated ${p.page.rotation}°`} data-tip={`${p.page.rotation}°`} className="inline-flex">
+              <Icon name="rotate_right" className="text-[14px] text-fg-secondary" />
+            </span>
+          )}
+        </span>
+      )}
+      <span className={`absolute inset-0 z-[1] rounded-lg pointer-events-none ${edgeClass(p.selected, p.dragged)}`} />
     </div>
   );
 });
+
+/** What follows the pointer while dragging: the top card on `elevated` with
+ *  a line-strong edge, and a count badge when it carries several pages. */
+function DragCard(p: { page: PageItem; number: number; doc: DocInfo | undefined; showFile: boolean; watermark: Watermark | null; width: number; count: number }) {
+  const { size, height } = pageHeight(p.page, p.doc, p.width);
+  return (
+    <div className="relative cursor-grabbing" style={{ width: p.width }}>
+      <div className="relative rounded-lg bg-elevated overflow-hidden">
+        <CardBody
+          height={height}
+          url={cached(thumbRequest(p.page, p.width, p.watermark))}
+          error={false}
+          title={`Page ${p.number}`}
+          middle={p.showFile && p.doc ? p.doc.fileName : null}
+          meta={paperName(size.width, size.height)}
+        />
+        <span className="absolute inset-0 rounded-lg ring-1 ring-inset ring-line-strong pointer-events-none" />
+      </div>
+      {p.count > 1 && (
+        <span
+          className="count absolute -top-1 -right-1.5 min-w-3.5 h-3.5 px-0.75 pt-px rounded-full ring-2 ring-content bg-accent text-on-accent font-mono text-[8px] font-semibold flex items-center justify-center"
+          aria-label={`${p.count} pages`}
+        >
+          {p.count}
+        </span>
+      )}
+    </div>
+  );
+}
 
 export function PageGrid(props: Props) {
   const sensors = useSensors(
@@ -207,30 +343,147 @@ export function PageGrid(props: Props) {
     props.onMove(ids, String(e.over.id));
   };
 
-  const dragCount = dragId && props.selection.has(dragId) ? props.selection.size : 1;
+  // ---- selection rectangle ----
+  const gridRef = useRef<HTMLDivElement>(null);
+  const press = useRef<{ start: Point; base: Set<string>; mode: MarqueeMode; active: boolean; last: Point } | null>(null);
+  const [marquee, setMarquee] = useState<Rect | null>(null);
+  const scrollTimer = useRef<number | null>(null);
+  const propsRef = useRef(props);
+  propsRef.current = props;
+
+  /** A pointer position in the grid's scrolled content. */
+  const toContent = (x: number, y: number): Point => {
+    const g = gridRef.current!;
+    const r = g.getBoundingClientRect();
+    return { x: x - r.left + g.scrollLeft, y: y - r.top + g.scrollTop };
+  };
+  const update = () => {
+    const pr = press.current;
+    const g = gridRef.current;
+    if (!pr || !g) return;
+    const end = toContent(pr.last.x, pr.last.y);
+    const rect = marqueeRect(pr.start, end);
+    const gr = g.getBoundingClientRect();
+    const cards = [...g.querySelectorAll<HTMLElement>("[data-id]")].map((el) => {
+      const r = el.getBoundingClientRect();
+      return { id: el.dataset.id!, rect: { x: r.left - gr.left + g.scrollLeft, y: r.top - gr.top + g.scrollTop, width: r.width, height: r.height } };
+    });
+    setMarquee(rect);
+    propsRef.current.onSetSelection(applyMarquee(pr.base, hitIds(rect, cards), pr.mode));
+  };
+  const stopScroll = () => {
+    if (scrollTimer.current != null) cancelAnimationFrame(scrollTimer.current);
+    scrollTimer.current = null;
+  };
+  /** While the pointer sits near the top or bottom edge, scroll and keep selecting. */
+  const edgeScroll = () => {
+    const pr = press.current;
+    const g = gridRef.current;
+    if (!pr?.active || !g) return stopScroll();
+    const r = g.getBoundingClientRect();
+    const dy = pr.last.y < r.top + EDGE ? -EDGE_SPEED : pr.last.y > r.bottom - EDGE ? EDGE_SPEED : 0;
+    if (dy === 0) return stopScroll();
+    g.scrollTop += dy;
+    update();
+    scrollTimer.current = requestAnimationFrame(edgeScroll);
+  };
+  useEffect(() => stopScroll, []);
+
+  const onGridDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Only empty space: a press on a card is dnd-kit's (reorder) or a click.
+    if (e.target !== e.currentTarget || e.button !== 0) return;
+    // A press on the grid's own scrollbar is the scrollbar's.
+    const g = e.currentTarget;
+    const r = g.getBoundingClientRect();
+    if (g.clientWidth > 0 && (e.clientX - r.left >= g.clientWidth || e.clientY - r.top >= g.clientHeight)) return;
+    // No text selection across the cards while the rectangle is drawn.
+    e.preventDefault();
+    const mode: MarqueeMode = e.shiftKey ? "add" : e.metaKey || e.ctrlKey ? "flip" : "replace";
+    press.current = { start: toContent(e.clientX, e.clientY), base: new Set(props.selection), mode, active: false, last: { x: e.clientX, y: e.clientY } };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+  const onGridMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const pr = press.current;
+    if (!pr) return;
+    // The button was let go somewhere we didn't hear about: the drag is over.
+    if ((e.buttons & 1) === 0) return onGridUp();
+    pr.last = { x: e.clientX, y: e.clientY };
+    const start = gridRef.current!.getBoundingClientRect();
+    const sx = pr.start.x + start.left - gridRef.current!.scrollLeft;
+    const sy = pr.start.y + start.top - gridRef.current!.scrollTop;
+    if (!pr.active && Math.hypot(e.clientX - sx, e.clientY - sy) <= MARQUEE_START) return;
+    pr.active = true;
+    update();
+    if (scrollTimer.current == null) edgeScroll();
+  };
+  const onGridUp = () => {
+    const pr = press.current;
+    press.current = null;
+    stopScroll();
+    setMarquee(null);
+    // A click on empty space (no rectangle) clears the selection.
+    if (pr && !pr.active && pr.mode === "replace") props.onSetSelection(new Set());
+  };
+
+  const groupDrag = dragId != null && props.selection.has(dragId);
+  const dragCount = groupDrag ? props.selection.size : 1;
+  const dragIndex = dragId == null ? -1 : props.pages.findIndex((p) => p.id === dragId);
+  const dragPage = dragIndex >= 0 ? props.pages[dragIndex] : null;
 
   return (
     <DndContext sensors={sensors} collisionDetection={closestCenter} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setDragId(null)}>
       <SortableContext items={props.pages.map((p) => p.id)} strategy={rectSortingStrategy}>
-        <div className="grid" role="listbox" aria-multiselectable>
-          {props.pages.map((page, i) => (
-            <Thumb
-              key={page.id}
-              page={page}
-              number={i + 1}
-              doc={props.docs.get(page.docId)}
-              showFile={multiDoc}
-              watermark={props.watermark}
-              selected={props.selection.has(page.id)}
-              width={props.thumbWidth}
-              onSelect={props.onSelect}
-              onOpenEditor={props.onOpenEditor}
+        <div
+          ref={gridRef}
+          className="relative h-full overflow-y-auto bg-content p-5 pb-[92px] flex flex-wrap content-start items-start gap-3"
+          role="listbox"
+          aria-multiselectable
+          onPointerDown={onGridDown}
+          onPointerMove={onGridMove}
+          onPointerUp={onGridUp}
+          onPointerCancel={onGridUp}
+          onLostPointerCapture={onGridUp}
+        >
+          {props.pages.map((page, i) => {
+            const selected = props.selection.has(page.id);
+            return (
+              <Thumb
+                key={page.id}
+                page={page}
+                number={i + 1}
+                doc={props.docs.get(page.docId)}
+                showFile={multiDoc}
+                watermark={props.watermark}
+                selected={selected}
+                dragged={page.id === dragId || (groupDrag && selected)}
+                width={props.thumbWidth}
+                onSelect={props.onSelect}
+                onOpenEditor={props.onOpenEditor}
+              />
+            );
+          })}
+          {marquee && (
+            // See-through on purpose, so the cards show (Nova › Selection rectangle).
+            <div
+              className="marquee absolute z-[3] border border-accent bg-accent/15 pointer-events-none"
+              style={{ left: marquee.x, top: marquee.y, width: marquee.width, height: marquee.height }}
             />
-          ))}
+          )}
         </div>
       </SortableContext>
-      <DragOverlay>
-        {dragId && dragCount > 1 ? <div className="drag-count">{dragCount} pages</div> : null}
+      {/* No drop glide (Nova › Motion). */}
+      <DragOverlay dropAnimation={null}>
+        {dragPage ? (
+          <DragCard
+            page={dragPage}
+            number={dragIndex + 1}
+            doc={props.docs.get(dragPage.docId)}
+            showFile={multiDoc}
+            watermark={props.watermark}
+            width={props.thumbWidth}
+            count={dragCount}
+          />
+        ) : null}
       </DragOverlay>
     </DndContext>
   );

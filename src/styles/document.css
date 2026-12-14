@@ -1,0 +1,142 @@
+/* Read view and page surfaces: rules Tailwind classes cannot express. */
+
+/* A page: white paper on the content layer, its 1px line edge drawn inside it
+   and over the page image (an inset ring on the page itself would sit under
+   the image). The pick target gets the selection ring instead. */
+.page-surface {
+  contain: layout paint;
+}
+.page-surface::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  box-shadow: inset 0 0 0 1px var(--color-line);
+  pointer-events: none;
+}
+.page-surface.pick-target::after {
+  box-shadow: inset 0 0 0 var(--selection-ring) var(--color-accent);
+}
+
+/* Edges drawn on the paper (overlay boxes, comment targets): the page is
+   white in both themes, so they use the light theme's line-strong
+   (index.css › html.light); dark's would vanish on white. */
+.ov,
+.annot-hit {
+  --color-line-strong: rgba(29, 29, 29, 0.22);
+}
+
+/* The selection ring of a card or row (Nova › Colour › Selection ring). */
+.selection-ring {
+  box-shadow: inset 0 0 0 var(--selection-ring) var(--color-accent);
+}
+
+/* Comment layers over the page. Comments sit above everything on it, the edit
+   layer (z 4) included, so a comment under a text object can still be picked; the
+   cards and the selection bar (z 6) stay on top. While a text box is being typed
+   into, the comments drop under the edit layer so presses reach the editor. */
+.annot-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  z-index: 5;
+}
+.annot-layer.under {
+  z-index: 3;
+}
+.annot-layer svg {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+/* Highlights and marker strokes darken the page under them, like ink on paper
+   (PDFium draws them the same way in the saved file). */
+.annot-layer.blend {
+  mix-blend-mode: multiply;
+  z-index: 1;
+}
+/* Edit view shows new comments dimmed: a fixed dim over content. */
+.annot-layer.dim {
+  opacity: 0.55;
+}
+/* Selected text, and text being selected: see-through accent. */
+.annot-layer .text-sel {
+  fill: color-mix(in srgb, var(--color-accent) 25%, transparent);
+}
+/* Find: every hit accent at 20%, the current one at 40% with a 1px accent
+   edge (a 2px stroke clipped to the hit, so only its inner 1px shows). */
+.annot-layer .find-hit {
+  fill: color-mix(in srgb, var(--color-accent) 20%, transparent);
+}
+.annot-layer .find-hit.active {
+  fill: color-mix(in srgb, var(--color-accent) 40%, transparent);
+  stroke: var(--color-accent);
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
+}
+.annot-hit {
+  pointer-events: auto;
+  fill: transparent;
+  cursor: default;
+}
+/* A note's icon is its own target: no edge under the pointer or while dragged. */
+.annot-hit:not(.note):hover {
+  outline: 1px solid var(--color-line-strong);
+  outline-offset: -1px;
+}
+.annot-hit:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+.annot-hit.movable {
+  cursor: grab;
+}
+/* A drawing's target is its strokes: an unpainted pen, wide enough to grab. */
+.annot-hit.ink polyline {
+  fill: none;
+  stroke: transparent;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: stroke;
+}
+.annot-hit.movable.dragging {
+  cursor: grabbing;
+}
+/* The selected comment's outline: 1px accent. */
+.annot-outline {
+  fill: none;
+  stroke: var(--color-accent);
+  stroke-width: 1px;
+  vector-effect: non-scaling-stroke;
+}
+/* "This highlight has a comment" badge: drawn on the paper. */
+.annot-badge path {
+  fill: #fff;
+  stroke: rgba(0, 0, 0, 0.75);
+  stroke-width: 0.6;
+  stroke-linejoin: round;
+}
+.annot-badge path.lines {
+  fill: none;
+}
+
+/* Draw's cursor: a pencil in the macOS cursor style (solid black, a white
+   outline, a soft shadow, like the system arrow), tip at the bottom-left on the
+   hotspot (3, 21). macOS has no pen cursor to ask for, so it is an image: PNG at
+   1x and 2x, since WebKit doesn't draw SVG cursors. The crosshair if neither
+   loads. Note uses the system's add cursor (cursor-copy). */
+.cursor-pen {
+  cursor: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAGKADAAQAAAABAAAAGAAAAADiNXWtAAACkUlEQVRIDdVVPWhaURh95tlGa4MlKaUULLRNM5VQ5w6dWooOhZLWUbAOldKKWzIlZAuuUnFUOxQ3hw6CKCqonRzUihhKKHGRKGr91+T2fC8aXoiNL+rSD47Pd9+953zvu+e7j+P+9+BneIGF4Vo5roSTcVyjSeOeXTbG2+12pd/vv1OpVF4Wi8XnXq/3LhYsAtNynunJ3W73Srlc3uj3+8larVbp9Xr1VqvlSafTLzBLOYuI3OVy3a5Wqx9A+jOVSrG9vb2Tzc1NBgHWaDS+7uzsrEHgOiADrhQCOUpi6Xa7uUQiMcBqplAomFarZVtbWwzjf5LJ5AbGlwGhVFLrReS33iJUKtVnlOaxx+Ph19fXuU6nw+VyOU6tVnMQOOZ5/gbIKXsGSIpzmQeDwYFGo2EHBwfMYrEwiBARo3JBLIUSPcU9uUpSXCDHKoFQLELlwh7sZzKZj3hJKo8k+/+TXCyCjR202+39fD6/bbVa7+MZWXViTCQHA6NyEXmhUNg2m80PMDaq/6UCVyY3Go2PwKgCJlqT9/l8yyMrUoZYJNRcfBVnPiS/KYVcZrPZlKVSyQAb5uZNjgQ4GSynQodG0P6DQCAwt8yJnEKO7F81m83v0WiUEcQi05bllPr0d/Ho6OgNzpmuTqdju7u7ZyLzIBc2F5b7Eg6HB/Az0+v1ggAEj9GhghVNJtND5CLJLeLM6f9CPB5fxVnyCyXqh0KhExD3cCTHcP8jm81+GjbRVOQkwNfr9ddwTwot/xt78S0Wi1kjkcj7paWlNbS/GnMUwESfE9m44B0Ox8rh4eE7p9P5zGAwPMGkVeAecA2Qeupi6vkQZ0REI9Bp2AHawNhvLcYlhViAFtApSGPUA0RM15niL29D6RkHPOshAAAAAElFTkSuQmCC") 3 21, crosshair;
+  cursor: -webkit-image-set(url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAGKADAAQAAAABAAAAGAAAAADiNXWtAAACkUlEQVRIDdVVPWhaURh95tlGa4MlKaUULLRNM5VQ5w6dWooOhZLWUbAOldKKWzIlZAuuUnFUOxQ3hw6CKCqonRzUihhKKHGRKGr91+T2fC8aXoiNL+rSD47Pd9+953zvu+e7j+P+9+BneIGF4Vo5roSTcVyjSeOeXTbG2+12pd/vv1OpVF4Wi8XnXq/3LhYsAtNynunJ3W73Srlc3uj3+8larVbp9Xr1VqvlSafTLzBLOYuI3OVy3a5Wqx9A+jOVSrG9vb2Tzc1NBgHWaDS+7uzsrEHgOiADrhQCOUpi6Xa7uUQiMcBqplAomFarZVtbWwzjf5LJ5AbGlwGhVFLrReS33iJUKtVnlOaxx+Ph19fXuU6nw+VyOU6tVnMQOOZ5/gbIKXsGSIpzmQeDwYFGo2EHBwfMYrEwiBARo3JBLIUSPcU9uUpSXCDHKoFQLELlwh7sZzKZj3hJKo8k+/+TXCyCjR202+39fD6/bbVa7+MZWXViTCQHA6NyEXmhUNg2m80PMDaq/6UCVyY3Go2PwKgCJlqT9/l8yyMrUoZYJNRcfBVnPiS/KYVcZrPZlKVSyQAb5uZNjgQ4GSynQodG0P6DQCAwt8yJnEKO7F81m83v0WiUEcQi05bllPr0d/Ho6OgNzpmuTqdju7u7ZyLzIBc2F5b7Eg6HB/Az0+v1ggAEj9GhghVNJtND5CLJLeLM6f9CPB5fxVnyCyXqh0KhExD3cCTHcP8jm81+GjbRVOQkwNfr9ddwTwot/xt78S0Wi1kjkcj7paWlNbS/GnMUwESfE9m44B0Ox8rh4eE7p9P5zGAwPMGkVeAecA2Qeupi6vkQZ0REI9Bp2AHawNhvLcYlhViAFtApSGPUA0RM15niL29D6RkHPOshAAAAAElFTkSuQmCC") 1x, url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAMKADAAQAAAABAAAAMAAAAADbN2wMAAAFQElEQVRoBe1ZTUhjVxS+SV5iM06r0fgzMroQZhbSMlMs2IWFotiFv7Qg09aFXc3KgaErkS7cKdoqKKNVUClIO7ooVREs2hZLRRciTkXB31brT/1PTM2Pxtx+5/GeJPE5UTvJCzQHDve+3Pvu+75zzznvvhPGIhKxQMQCEQv8ry1QXV0tlJaWGpqamqJgCAGquY5BrjX5OgsHmKtdXFy8vbq6aszOzn6k0+lePzo6mlxfX7fu7e1t5ebmbuH+U2kNHmCtkA/rLBZLut1u/5xzfgj9C3oMdXg8Hsvh4eHTjY2Nj4HqDagOqpaRFQ0jAOCDk5OT5wDshPLT01NRsQN0KYrNZvsWJJ5gBRP02m6l+ORX8KOws7PzNgAPA+UprM3hLrylpYXn5+fz/v5+PjExIVHg3Gq1Pl9YWPgMz42Fqr4TMvifCbzL5eLz8/M8PT2dp6SkcK1Wy41GIy8vL+cDAwPnJNbW1r5obGx8CAK3oKrJBfBzc3MUmFyj0Ygt9UkNBoNIQt4J7JK1s7OzEGNmKLlSyOUC+JWVFR/QQORzTTtB7kQxAQLO0dHRx1lZWXcxL+S74AMegcsdDgevqKjgOTk5PqC9SZA7UUxQcJ+dnTlB+FlCQsI9zHkNqoX6yIUffEZvfkHg3zKZTF8JgvAewAsISra1tcWam5tZRkYGAwnF1ZOTk1lhIXkNY9iBIxBxSBNDlk59LE8BK/t8d3c3JxciUdoJigkKbMpOJG6321ZUVPQBCKRAb0tEgtpcCh5PFd0mEAnKTpRioS68rZ8VFxe/g3vvBBW1tHhA8IFI0E7RjgG8++Dg4JeqqqoC3HMfSu+BoMqVwQOF4k6QaxF48hzEy2RNTc0jzH0TSoe8oBK4Nnh/EpSdvMBP1dXVfYI5D6CUOoOa/28MXiaxu7vLKcVKlp+qra39VAIfHfbgZZ/3A09HB8o4emjQ5D9bPgL+hnsTsbx3tpECNuLzgbxJh4PZQxyqfkK2ED9G5LMNbrz0VOk9pmbAavBtmoo8/Z0Mns4q3uAC9dUEz1Cz0S4vL98DeDvO5uJ5vr6+nsfFxV2JhKrgYVnW29trxJH2axCwouVOp5NjR/hVSKgOXiIQA9//HgRE8GNjYxynxIAkwgI8COhQw/kQrvMHEejp6eElJSV8eHj4pSTCBTxtgHB8fPyYwNNhq729XfT7pKSkS0mEE3jt0NBQHKz/Avg9qFlyFGDPA1eJBGUntV5SZG1/0eCY+z6+jJZoB8bHx3l8fPw5AUwW3YliggLb/zwf0jesP3LpWhMTE/MRPrLvIPuwwcFBBjdiICFWE/Ly8hjGWWZmJkPVgWEeQznkDLWc31tbW7+srKycwzpLUBdUrjJLS7/aRvFrZ3Z29i7cx6LX629tbm4ylMDFpxYUFLDU1FSWmJjIMCb+hnl2dARkp986OjraAX4e1yEBTwCUCGhR4jNHRUWV0wQCTIKavWhtdMmVNPD3v1EiX0Jr6erq+gYuZ0EdcxNjf0LJ6kG1PNYX5QKBtrY2HYI0DW5B9UjRPdLS0qjIBKyufbROVI1/wM7s4F+VSfSt+/v7B/gQJ8DbUA/UDQ2JXCAwMjKiKSsrM+LpesSvAzFwhCz0I66jp6amfgXBF9PT01ZYnEBaoMdQqppRXw50dEMjSuU63czMzH2z2fzu9vZ2dF9f3z6sa21oaNgAJBv0DErlPlLZTZzoqyJKBAiIHm5kio2NFZDfqS5D1v5HaokAAZfdhKyumlxGgACRexmgBJBAU0v+Tf2wkZcRIJDe46paOmwsFgHiZ4F/AfNcAMVJbWTVAAAAAElFTkSuQmCC") 2x) 3 21, crosshair;
+}
+
+/* The add cursor, for Note and Add text: the macOS pointer (black, a white
+   outline) with a small green add badge. 28px, so the badge
+   clears the pointer's outline; the hotspot on the pointer's tip (4, 2). PNG at
+   1x and 2x; the system copy cursor if neither loads. */
+.cursor-add {
+  cursor: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAHKADAAQAAAABAAAAHAAAAABkvfSiAAAEn0lEQVRIDbVWa0xcVRCeu7t3l30IKGWhPBpKxKqpEVT8o6SlQgJWrSUhCJaU2GjUEIIhQGyMVn4YQ4ImPiuYJdpsSUk2PBraRKH6h0alSEEkIDEL5bGJrOzCsmzZx71+c8uCNpTWlJ3kY86ZO2e+c87MnEVNm6LCkCFsmnZ+xAQsquLiYp3H4ynu7e2Nx1wEIkosTk9PPyVDAoHArx0dHWkg1EWSNGpiYqKQCVn8fv/V7u7uvZEkNYyOjj7PZHNzc6wiRhouEoEFJ6L+/n7q7OwkURQfLSgo6MBJk2DWAjuWUw5kHBkZOcIna29vlzGXkUeeRuSkWxJGkvSWhJEi3ZYwEqS3Jdxp0jsi3CnS8NOGeLeWhoYGQvUSXiGan59XWqawsNDW1dUVh1V3FOPf0bc8YW1trdza2qq0iNPplJQeuemPy+UqR6Dwu8txmFy9rsM9jummaDaHm6PGxkaqrq6W0fzC8PAwDQ0NCXl5eWS32z/Hm3vFaDSuarVad319/RWs4sBMyrEYPOeNBoEAEFoH1A0HZaBWq9mJMjMzqaioiMfLQHRZWZnQ1NREubm5stlsfjg9Pf3T9W8+aA4okqV4T0padA3ptPmgSyRJdlNI7hcdro/tJe2D8FkDeAMbu1Euiw0ZGRmEiaOtre01r9c7mJWVJbvdbhobGxNwsgN9fX2cNy/AhEKq7dihlAfiLpNWfAULU980PS7uFqLitSrVi4Hk2Et7Lxx/HX5RAF+1QshawlO6ygMUxh9Wq7W0vLx8BNd3RqPRCJWVlWSz2fizKjs7+zhrBV8eTpNjdd/SWiAGoCrjk/T2/hP0bsILtLLmx7lCaq9O00hnS/Pgz+/xBmGoqqrqqsPheNVisRytqKgYxzdnSUlJTzAYnM3JyZG5On0+n2wymUrq6uoM+B6VnBpbg6uLAZApmUwqPgiRQa0jbQipgw1alXKv5h2Y+fdVFS6aEK7Km5SUdA5Gzh/nhvCTJSwuLlqRu/rm5ma2C/itnITmE+oCgiqPELhm19Nk0hhoX3QazERmfRydjM+noByiMwuXyUG+x+jUwUQ69SOnYkM4SLikwyVuamlpeQgkvy8vL/cMDAyUwicFuA9IMp8/5v/gp9M3Nct/p53j38nm8+Vy+mfPPYM1Og68nXC58/UZAd4QEqMUiwQdbba9NJKiMux6f18p6UU9JRjjaP/uB+maa44m/56ikBQky5899INvhv4asD9BH/48Gr5SrN9SuJS5mJiIN8c9xTYmD/q813+Z1cnPnvjta0yJ3ttzWCGcdNrp6NAnpIebj7C3oDQFsnm4SLxwOwnn8zqcuA2YONzIa56ZpS8QLISjwCohnfwJQ2i94iUpOmpp9TTM3IuS0hvs9D9FKSC6NOUyHkpdIa36gE+ShBnPLCXIBvpm4gKNry1iLxJpVlbPLbxx8SPE9wCB2+Vwu33wZvVADDUczL8n3vCWXlQ/4pNv/O8jk3RtZcH/FZ383gofN8AVGrwbQqxX3k7uLy4qE718v5mS4xPJ6V8iy+AMbEyyAnBKOPfy3RIihtJKXHz8krDmuuArZwLOOfc0VzXb6B82W6b7t6Nk5gAAAABJRU5ErkJggg==") 4 2, copy;
+  cursor: -webkit-image-set(url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAHKADAAQAAAABAAAAHAAAAABkvfSiAAAEn0lEQVRIDbVWa0xcVRCeu7t3l30IKGWhPBpKxKqpEVT8o6SlQgJWrSUhCJaU2GjUEIIhQGyMVn4YQ4ImPiuYJdpsSUk2PBraRKH6h0alSEEkIDEL5bGJrOzCsmzZx71+c8uCNpTWlJ3kY86ZO2e+c87MnEVNm6LCkCFsmnZ+xAQsquLiYp3H4ynu7e2Nx1wEIkosTk9PPyVDAoHArx0dHWkg1EWSNGpiYqKQCVn8fv/V7u7uvZEkNYyOjj7PZHNzc6wiRhouEoEFJ6L+/n7q7OwkURQfLSgo6MBJk2DWAjuWUw5kHBkZOcIna29vlzGXkUeeRuSkWxJGkvSWhJEi3ZYwEqS3Jdxp0jsi3CnS8NOGeLeWhoYGQvUSXiGan59XWqawsNDW1dUVh1V3FOPf0bc8YW1trdza2qq0iNPplJQeuemPy+UqR6Dwu8txmFy9rsM9jummaDaHm6PGxkaqrq6W0fzC8PAwDQ0NCXl5eWS32z/Hm3vFaDSuarVad319/RWs4sBMyrEYPOeNBoEAEFoH1A0HZaBWq9mJMjMzqaioiMfLQHRZWZnQ1NREubm5stlsfjg9Pf3T9W8+aA4okqV4T0padA3ptPmgSyRJdlNI7hcdro/tJe2D8FkDeAMbu1Euiw0ZGRmEiaOtre01r9c7mJWVJbvdbhobGxNwsgN9fX2cNy/AhEKq7dihlAfiLpNWfAULU980PS7uFqLitSrVi4Hk2Et7Lxx/HX5RAF+1QshawlO6ygMUxh9Wq7W0vLx8BNd3RqPRCJWVlWSz2fizKjs7+zhrBV8eTpNjdd/SWiAGoCrjk/T2/hP0bsILtLLmx7lCaq9O00hnS/Pgz+/xBmGoqqrqqsPheNVisRytqKgYxzdnSUlJTzAYnM3JyZG5On0+n2wymUrq6uoM+B6VnBpbg6uLAZApmUwqPgiRQa0jbQipgw1alXKv5h2Y+fdVFS6aEK7Km5SUdA5Gzh/nhvCTJSwuLlqRu/rm5ma2C/itnITmE+oCgiqPELhm19Nk0hhoX3QazERmfRydjM+noByiMwuXyUG+x+jUwUQ69SOnYkM4SLikwyVuamlpeQgkvy8vL/cMDAyUwicFuA9IMp8/5v/gp9M3Nct/p53j38nm8+Vy+mfPPYM1Og68nXC58/UZAd4QEqMUiwQdbba9NJKiMux6f18p6UU9JRjjaP/uB+maa44m/56ikBQky5899INvhv4asD9BH/48Gr5SrN9SuJS5mJiIN8c9xTYmD/q813+Z1cnPnvjta0yJ3ttzWCGcdNrp6NAnpIebj7C3oDQFsnm4SLxwOwnn8zqcuA2YONzIa56ZpS8QLISjwCohnfwJQ2i94iUpOmpp9TTM3IuS0hvs9D9FKSC6NOUyHkpdIa36gE+ShBnPLCXIBvpm4gKNry1iLxJpVlbPLbxx8SPE9wCB2+Vwu33wZvVADDUczL8n3vCWXlQ/4pNv/O8jk3RtZcH/FZ383gofN8AVGrwbQqxX3k7uLy4qE718v5mS4xPJ6V8iy+AMbEyyAnBKOPfy3RIihtJKXHz8krDmuuArZwLOOfc0VzXb6B82W6b7t6Nk5gAAAABJRU5ErkJggg==") 1x, url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAA4CAYAAACohjseAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAOKADAAQAAAABAAAAOAAAAAANV2hTAAAKG0lEQVRoBe1Za2xUxxU++/Dau9jGNniNjSkyaSGp00JiUERpKwJpSalwUQqtkQKIkjQqlWhphaK0PwoqtA2VDORHAxQlQsEgkLBNYyDhVSAtpJCgokIpCHBCg4HF4Od67X3dft/cnev1+oF5e6Me+ew5c2bu3PnmnDkzdyzyf0ruGbD1MnzaNRvQo720S0qzfefOnRnhcHgj+NCtW7e+ARQp4N4mI+lAuhobGxcaMYpGoy3Xr19/LllB2hOmn15ywnNebbfZbOm5ublVADmZdeCk8mSPACORCIFYFANZmYwgEwESlE4uFkBlND2ZdCATAWpwVhiGQiHBclRgk9GTiQC7eI2FmzdvypYtW5IaZDwoBwpZWGu/0Vn06tWrdJ+xefNmAxlVm6kzu34LdUm1hfQK8PMCsk+AnweQtwWY7CD7BTCZQfYbYLKCvCOAyQjyjgEmG8i7AphMIO8aYLKAvCeAyQDyngEOdJD3BeBABnnfAA5UkPcV4EAA2eVqAgO6a1q6dKksWrRI0tLSuvWBOx5JSeFXFa4LYjcD+Awrzc/P/wCmsKp4SD937cGLFy9a34r9UXBT8DdgGgS2bg8eBMbbftEnvnTSpEly+vRp6ejokJqaGqu6ubnZ0vuj4PnLaPfAb+nuKERnzJgh69atk4KCAoVh+vTpMn/+fNm0aZNUV1fLuHHjLGy46tiPS+N/IyStW3G73W6wjFu7+jVr1lSisVVnPfiAlV5DdO7cuUZ9fX236Dt8+LC60sC4jCtXrlj1LS0tR2EbD34S/ESMH4ccDR4JzgGnghNDlGVGFiefC9cVxyxzjInPwNQz9cuDixcvlhUrVkhGRka3XiZMmCDkEydOyL59+5RH2Sg9Pf2ZAwcOZE6dOpWhGIw9qCcjgnIIzARDG8kE9qfvZhZ+uWCWpNini90x1mWTfDzsdBnSGBTjfCgcOZJzI1Bx9oV3zuEZ9tNnFCTOBGcnA5dJP/N6vcugi9/vF4SWuN1uFhU1NDR8kJ2d/TUU2F62bdsmZWVlMnr0aDl58qQMGsTcoZ59G0B/DrUNrMGxKl5nmR5Lzd3/0suuNOevUm22PM4IXdcTAWhEQtGtn/nalssPNn+CNgSqJ6rLI+y4T+Jg48EhvW/JyclZ1tTU9Hf94JQpU5R6/vx5OXbsmDaLx+OZvXXr1sExg55tznj8YByy+oW8wsOv1KSmOddixvOCvIcFU5ociZPoxsDEOuXFwnzP8eHvLZyG/hi6ic5Sr70tQNXK/DEuX778BhLMH1H0nT179h1dh/9dyKpVq1Rx48aNgiSidO5506ZNm4sCB9ATOeT10jzvU0P/KjZjigo2wo/iB38ucHn+TKkoekmeSxluBmNcPYBm2zyO6sJd82bhqR5BJgLUoRM/wxxYGN757ciRI9dDvw72TZw48UgwGOQ6UFRaWqokw/XMmTMxq0hmZuZCFJhMEt/FsiejZOhmV9QYEwxjUjRH8Hrof8j/nsweNU2+WTBBfl/8irCNaod6LSViOMWd8ucvbp9Xgv7UkoG0KPGlrDAw8CbdAmmx49SpU6+OGTNmC2w3wA1gbnot165do00R19/ChcQiUlnJHcAkh8MxCtlVh5E2U6Z435338mC77dmgEVXrjZJMD1IWpcNrMRo2KNdKp0HUc31SkuFJT3OW802YeIzqgqlLAZX0XLi8vHwX0vyOQCBwEmvqJ9jf3oW9HkxgHWDmgLaVK1dWIRwbofMIJgsWLKAqy5cvl7q6OqXzZ8iQIT+G4Jj0+xyybHI2EsqrEjUEGRKgTEk9qG0wdyHYzXad0hVbry67jC2sLJuD9l2Wg36h7oevCq9evboBobUUSWIOTi4HYSO4FjCBsQ1XQseGDRuQUBt2QFc0fvx4lU2rqqq4TWizpKamTj5y5MgIGHQIOXOL82dj9r3BCLyANdspEapRliH5pnhCW+mB+ayyp6ZyIrssh0SA7I57UyuYoLjeKFnmvhX/SpbbDh48WAGpDswAIhUVFTJz5kyuPZgtiiDs9bGM73S1pzqfx9pDIiEzoWhpJhfaEtMiPdsT81naER9Py7Kpw9C/hSuxDz0i2jVrj+k6LVnPzdGLcF4Pj31bV8TL9vb2s5cuXXqjuLiYC5PhDNdIlvcvL54Up+MLbMvYLS/6oRRlcs11DmlU1gjJ8WSxiaKP6/6lVSXbQgF5q3aX7G6rFZfNrtZt6nV/2X9/VFmNBlxK6jikGif8EFS8txKqVZH1DFn/uXPnNpWUlFgAkZhC2CcPYdPfjpPMR2hzCxwAExxnl+tkmCsMN4HKHyuT2Y9/R+l9/ZQUfKVb9ZdyimT/oV9iIBFMlE06XFKIRoyWPgF266gXAwccwNo7iqSyNisrazLW5Int27dXLlmypA51DG0yTzLtYCIiQDs0BwdFynMPUfJufrLSMuA59IPpDsL5hhicPL6DoYA95N6IXuRMNeEAsAZyPZggCIag6DV6mWvUdBcUEL4pos2GTbJZeOtCjYweMkqGZeay2G9qD3dI5X/e7+wZo7H5I9YWx47uFSD74OD9Mcn+CIQJiEwXxQNDUVHUH4rUehw2BXBP8wXZs2+xrovNvciuZ16T8YVftex5O+YoPQA/ueEgSpLWKX317RdgMiug3A+A7IxgCFSFBSRt1kugxxPtYU9r+3HJdD/NigD2Mjf2UUoSMxdd360HZkoQ61lpyjjdiPjk13vPw8KJVY2tdMpm90DsjJ7SHjNH0nOHysO+2htV2LSj3Ljd6mlTUg/ArGyJvbAcq9eSbQWsZEtkN1pwyXAciu4XQN1ffySHGZQVR88FWiI13KADuJTSkrobw1O2RIARtjPrtWRbwnGHpNX34RXmAAJkNCl6VAAZ0v6Wf15aG4iEm5XXcKakVJ6L6W0h5imT2kMYN30PDvD8GZPUyb76xvWy8R9X0EJna/WgPjqZvTy8X9M3x68Gsp4a8WlgcMrzSBD2AEYdRuxpbmv0ycT8sTgPOGTHqT1SfeOUhLlemWAYxpDcE0KB9veDP31vJVR+CHD5cioUdR4btOXhSU4uD6xDvb979vuSn7kM25fKGwTqxlZGSdJJRycVItA2ozW0t7Vi92vyodB7PCnp8zLUzsOvKjzkH3qRHPEf+ORT/6jBH9uzPU+G7TLUHLyZJekhEzC3BdPDTNZhI+pvqW99M/iLva/LZ+JDM37pdAGHskrrlI+KGEHEwEscXm1ky/Kvl2Z4M2aJ01mM0akIc+OcqUISEhjrsXr3+Q7Xvi1VtZfxDL2mP+Os0IRN0aMM0fgxcD/mZw5Dlld36TKrKFceG/6EeFLyJAXHr3C0SeraLsi6jy6gntmHn288BurTUjdwqHvkHuQYNDGj05sEyi9zSpa5VlnHDYHZl2HITEnWpyUzacGQSAPBg/Fj4njIBKWZ4Gijh2K7npIs9woMdYoGGkA9Li01YJY1GC11mz7l/wCDqU1v4TAiSwAAAABJRU5ErkJggg==") 2x) 4 2, copy;
+}

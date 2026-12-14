@@ -12,7 +12,8 @@ use super::pdf::{
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
-    Align, FontSpec, LooseText, PageText, PageWatermarks, Paragraph, Rect, WatermarkScan,
+    Align, FontSpec, LooseText, MAX_WM_CANDIDATES, MAX_WM_KEY_CHARS, PageText, PageWatermarks, Paragraph,
+    Rect, WatermarkCandidate, WatermarkScan,
 };
 
 const MAX_TEXT_OBJECTS: i32 = 50_000;
@@ -113,6 +114,15 @@ fn named_watermarks(doc: &Doc, page_index: i32, page: &Page) -> Option<Vec<bool>
 /// Maps the odd whitespace PDFs produce (NBSP from font CMaps, en/em spaces, line
 /// breaks inside a run) to plain spaces and drops other control characters, so text
 /// re-wraps normally when edited.
+/// A text object's matrix in display space, and its font size there in points.
+fn text_geometry(b: &dyn PdfiumLibraryBindings, obj: FPDF_PAGEOBJECT, display: &Matrix) -> Option<(Matrix, f32)> {
+    let dm = obj_matrix(b, obj)?.then(display);
+    let mut font_size = 0f32;
+    unsafe { b.FPDFTextObj_GetFontSize(obj, &mut font_size) };
+    let size = font_size * (dm.c * dm.c + dm.d * dm.d).sqrt();
+    (size.is_finite() && size > 0.1).then_some((dm, size))
+}
+
 pub fn normalize_text(s: &str) -> String {
     s.chars()
         .filter_map(|c| match c {
@@ -142,14 +152,7 @@ pub(crate) fn read_text_obj(
     if text.trim().is_empty() {
         return None;
     }
-    let dm = obj_matrix(b, obj)?.then(display);
-    let mut font_size = 0f32;
-    unsafe { b.FPDFTextObj_GetFontSize(obj, &mut font_size) };
-    let v_scale = (dm.c * dm.c + dm.d * dm.d).sqrt();
-    let size = font_size * v_scale;
-    if !size.is_finite() || size <= 0.1 {
-        return None;
-    }
+    let (dm, size) = text_geometry(b, obj, display)?;
     let upright = dm.a > 0.0
         && dm.b.abs() <= 0.02 * dm.a.abs()
         && dm.d < 0.0
@@ -558,18 +561,89 @@ fn make_paragraph(
 
 // ---------- watermark detection ----------
 
-pub fn find_watermarks(doc: &Doc, text: Option<&str>) -> Result<WatermarkScan, String> {
+// Untagged watermarks. A text object is a candidate when it is set large, spans much of
+// its page, and is turned off the axes or see-through. The thresholds come from a tax
+// preview whose watermark is one 50 pt text object turned 55°, light grey but opaque,
+// spanning 79% of the page both ways, the same on every page.
+
+/// Turns within this many degrees of 0/90/180/270 count as upright, so vertical table
+/// labels and slightly skewed scans stay out (the measured watermark sits 35° off).
+const WM_AXIS_TOLERANCE_DEG: f32 = 10.0;
+/// Smallest font size, in points: body and table text is well under (measured: 50).
+const WM_MIN_SIZE: f32 = 24.0;
+/// Share of the page's width or height the bounds must span (measured: 0.79).
+const WM_MIN_SPAN: f32 = 0.4;
+/// Span at which one object counts without a second page (a one-page document).
+const WM_LONE_SPAN: f32 = 0.6;
+
+/// How far a text run's direction (`a`, `b` of its display matrix) turns from the
+/// nearest axis, 0–45°.
+pub(crate) fn off_axis_deg(a: f32, b: f32) -> f32 {
+    let deg = b.atan2(a).to_degrees().rem_euclid(90.0);
+    deg.min(90.0 - deg)
+}
+
+/// Whether text looks like a watermark rather than body text: turned off the axes or
+/// see-through. Upright opaque text never does. Both the untagged scan and a search by
+/// text use this rule.
+pub(crate) fn watermark_styled(off_axis: f32, transparent: bool) -> bool {
+    off_axis > WM_AXIS_TOLERANCE_DEG || transparent
+}
+
+/// Whether a text object is shaped like an untagged watermark. `span`: the larger share
+/// of the page's width or height its bounds cover.
+pub(crate) fn watermark_shaped(off_axis: f32, transparent: bool, size: f32, span: f32) -> bool {
+    watermark_styled(off_axis, transparent) && size >= WM_MIN_SIZE && span >= WM_MIN_SPAN
+}
+
+/// The text a candidate is grouped by across pages: spacing and case don't count.
+pub(crate) fn watermark_key(text: &str) -> String {
+    let text = normalize_text(text);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ").to_lowercase().chars().take(MAX_WM_KEY_CHARS).collect()
+}
+
+/// `Some(lone)` when the object is visible text shaped like an untagged watermark;
+/// `lone` when it spans `WM_LONE_SPAN` of the page.
+fn candidate_shape(b: &dyn PdfiumLibraryBindings, obj: FPDF_PAGEOBJECT, display: &Matrix, (pw, ph): (f32, f32)) -> Option<bool> {
+    if unsafe { b.FPDFPageObj_GetType(obj) } != FPDF_PAGEOBJ_TEXT
+        || unsafe { b.FPDFTextObj_GetTextRenderMode(obj) } == FPDF_TEXTRENDERMODE_INVISIBLE
+    {
+        return None;
+    }
+    let (dm, size) = text_geometry(b, obj, display)?;
+    let [l, bt, r, t] = obj_bounds(b, obj)?;
+    let (x0, y0, x1, y1) = display.apply_rect(l, bt, r, t);
+    let span = ((x1 - x0).abs() / pw).max((y1 - y0).abs() / ph);
+    let transparent = unsafe { b.FPDFPageObj_HasTransparency(obj) } != 0;
+    (span.is_finite() && watermark_shaped(off_axis_deg(dm.a, dm.b), transparent, size, span))
+        .then_some(span >= WM_LONE_SPAN)
+}
+
+/// The page's text page, loaded the first time it is needed.
+fn loaded<'a, 'p>(page: &'p Page, tp: &'a mut Option<TextPage<'p>>) -> Result<&'a TextPage<'p>, String> {
+    let t = match tp.take() {
+        Some(t) => t,
+        None => page.text_page()?,
+    };
+    Ok(tp.insert(t))
+}
+
+/// Watermarks on pages `first .. first + count` (pages past the end are skipped), so a
+/// long document is scanned in short requests that leave room for thumbnails.
+pub fn find_watermarks(doc: &Doc, text: Option<&str>, first: i32, count: i32) -> Result<WatermarkScan, String> {
     let query = text
         .map(|t| t.trim().to_lowercase())
         .filter(|t| !t.is_empty());
     let mut scan = WatermarkScan::default();
-    for page_index in 0..doc.page_count() {
+    for page_index in first.max(0)..first.saturating_add(count).min(doc.page_count()) {
         let page = doc.page(page_index)?;
         let b = page.b();
         let mut found = PageWatermarks { page_index, ..Default::default() };
 
         let display = page.display_matrix();
-        let tp = if query.is_some() { Some(page.text_page()?) } else { None };
+        let size = page.display_size();
+        let mut tp = None;
         let count = page.object_count().min(MAX_TEXT_OBJECTS);
         let watermarks = watermark_flags(doc, page_index, &page, count);
         for i in 0..count {
@@ -582,16 +656,26 @@ pub fn find_watermarks(doc: &Doc, text: Option<&str>) -> Result<WatermarkScan, S
                 scan.marked_objects += 1;
                 continue;
             }
-            if let (Some(q), Some(tp)) = (&query, &tp)
-                && let Some(t) = read_text_obj(&page, tp, &display, i, obj, false)
+            if found.candidates.len() < MAX_WM_CANDIDATES
+                && let Some(lone) = candidate_shape(b, obj, &display, size)
+            {
+                let tp = loaded(&page, &mut tp)?;
+                let key = watermark_key(&read_utf16(|buf, len| unsafe { b.FPDFTextObj_GetText(obj, tp.h, buf, len) }));
+                if !key.is_empty() {
+                    found.candidates.push(WatermarkCandidate { object: i as u32, key, lone });
+                }
+            }
+            // The whole phrase or a piece of it, and only in text that looks like a
+            // watermark: body text that reads exactly the phrase stays, and so does a
+            // body-text "C" when the watermark says "CONFIDENTIAL".
+            if let Some(q) = &query
+                && let Some(t) = read_text_obj(&page, loaded(&page, &mut tp)?, &display, i, obj, false)
+                && let Some((dm, _)) = text_geometry(b, obj, &display)
+                && watermark_styled(off_axis_deg(dm.a, dm.b), t.transparent)
             {
                 let s = t.text.trim().to_lowercase();
-                let exact = s == *q;
-                // Fragments only count when they look like a watermark, so a body-text
-                // "C" is never removed because the watermark says "CONFIDENTIAL".
-                let fragment = !s.is_empty() && q.contains(&s) && (!t.upright || t.transparent);
-                if exact || fragment {
-                    found.objects.push(i as u32);
+                if !s.is_empty() && q.contains(&s) {
+                    found.text.push(i as u32);
                     scan.matching_text += 1;
                 }
             }
@@ -611,7 +695,7 @@ pub fn find_watermarks(doc: &Doc, text: Option<&str>) -> Result<WatermarkScan, S
             }
         }
 
-        if !found.objects.is_empty() || !found.annots.is_empty() {
+        if !found.objects.is_empty() || !found.text.is_empty() || !found.annots.is_empty() || !found.candidates.is_empty() {
             scan.pages.push(found);
         }
     }
