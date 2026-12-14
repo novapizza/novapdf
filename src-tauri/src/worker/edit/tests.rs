@@ -195,13 +195,9 @@ mod more_tests {
     fn fallback_warnings_list_one_based_sorted_pages() {
         assert!(fallback_warnings(&HashSet::new()).is_empty());
         let one = fallback_warnings(&HashSet::from([4]));
-        assert_eq!(
-            one,
-            ["Page 5 could not be edited in place, so its content was rewritten. Check its layout and spacing."]
-        );
+        assert_eq!(one, ["NovaQuire rebuilt page 5. Check the layout."]);
         let many = fallback_warnings(&HashSet::from([9, 0, 2]));
-        assert_eq!(many.len(), 1);
-        assert!(many[0].starts_with("Page 1, 3, 10 could not be edited"), "{}", many[0]);
+        assert_eq!(many, ["NovaQuire rebuilt pages 1, 3, 10. Check the layout."]);
     }
 
     // ---------- rendering helpers ----------

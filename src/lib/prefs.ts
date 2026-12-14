@@ -1,41 +1,42 @@
 import { useEffect, useState } from "react";
 
-/** How a document view sizes its pages when it opens. */
+/** How the document view sizes its pages when it opens. */
 export type ZoomPref = "width" | "page" | "actual";
-/** The view a newly opened file shows in. */
-export type OpenView = "read" | "grid" | "edit";
+/** The view a newly opened file shows in: the document, or Organize. */
+export type OpenView = "doc" | "grid";
 
-/** Preferences set on the Settings page. Theme, automatic updates and the comment
- *  author keep their own keys (`theme.ts`, `autoUpdate.ts`, `annotations.ts`). */
+/** Preferences set on the Settings page. Theme, automatic updates, the comment
+ *  author, the interface size and Home's source keep their own storage. */
 export interface Prefs {
   /** Strip scripts, launch links, media and attachments when saving. */
   sanitize: boolean;
-  /** At launch: the Library, or the file opened last (from the recent list). */
-  startup: "library" | "last";
-  /** Opening a file: always a new tab, or replace the front tab when it has no unsaved changes. */
+  /** At launch: Home, or the file opened last (from the recent list). */
+  startup: "home" | "last";
+  /** Opening a file: always a new tab, or in place of the front tab when it has no unsaved changes. */
   openIn: "tab" | "replace";
   zoom: ZoomPref;
   openView: OpenView;
-  /** Page thumbnails beside the document when a view opens. */
-  showStrip: boolean;
 }
 
 export const DEFAULT_PREFS: Prefs = {
   sanitize: true,
-  startup: "library",
+  startup: "home",
   openIn: "tab",
   zoom: "width",
-  openView: "read",
-  showStrip: true,
+  openView: "doc",
 };
 
+/** The same key upstream's Settings dialog stored under, so a setting made before
+ *  the restyle carries over. */
 const KEY = "novapdf.prefs";
 
 const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fallback: T): T =>
   allowed.includes(v as T) ? (v as T) : fallback;
 const bool = (v: unknown, fallback: boolean) => (typeof v === "boolean" ? v : fallback);
 
-/** The stored preferences. Anything missing or not understood takes its default. */
+/** The stored preferences. Anything missing or not understood takes its default.
+ *  Values from before the restyle map onto its screens: the Library is Home now,
+ *  and Read and Edit are the one document view. */
 export function loadPrefs(): Prefs {
   let raw: Record<string, unknown> = {};
   try {
@@ -45,13 +46,13 @@ export function loadPrefs(): Prefs {
     /* unreadable or blocked storage: defaults */
   }
   const d = DEFAULT_PREFS;
+  const view = raw.openView === "read" || raw.openView === "edit" ? "doc" : raw.openView;
   return {
     sanitize: bool(raw.sanitize, d.sanitize),
-    startup: oneOf(raw.startup, ["library", "last"], d.startup),
+    startup: oneOf(raw.startup === "library" ? "home" : raw.startup, ["home", "last"], d.startup),
     openIn: oneOf(raw.openIn, ["tab", "replace"], d.openIn),
     zoom: oneOf(raw.zoom, ["width", "page", "actual"], d.zoom),
-    openView: oneOf(raw.openView, ["read", "grid", "edit"], d.openView),
-    showStrip: bool(raw.showStrip, d.showStrip),
+    openView: oneOf(view, ["doc", "grid"], d.openView),
   };
 }
 
@@ -72,7 +73,8 @@ export function usePrefs(): [Prefs, (change: Partial<Prefs>) => void] {
  * The document view's zoom for a preference. Zoom there is relative to fit-width,
  * so "width" is 1. `fit` is the fit-width scale (pixels per point), `page` the size
  * of the first page shown, in points, and `room` the space available, in pixels.
- * "page" never goes larger than fit-width. "actual" is the printed size.
+ * "page" never goes larger than fit-width. "actual" is the printed size, `pxPerPt`
+ * pixels per point (the interface size already taken out).
  */
 export function zoomFor(
   pref: ZoomPref,

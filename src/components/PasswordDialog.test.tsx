@@ -19,7 +19,7 @@ describe("PasswordDialog", () => {
   it("names the file, starts focused and hidden, and sends what was typed", async () => {
     const p = props();
     render(<PasswordDialog {...p} />);
-    expect(screen.getByRole("dialog", { name: "Enter password" })).toHaveTextContent("budget.pdf is protected with a password.");
+    expect(screen.getByRole("dialog", { name: "Enter password" })).toHaveTextContent("budget.pdf needs a password to open.");
     expect(box()).toHaveFocus();
     expect(box()).toHaveAttribute("type", "password");
     // Nothing to send yet.
@@ -38,18 +38,24 @@ describe("PasswordDialog", () => {
     expect(p.onSubmit).toHaveBeenCalledWith("pw");
   });
 
-  it("can show the password", async () => {
+  it("the eye shows and hides the password", async () => {
     render(<PasswordDialog {...props()} />);
-    await userEvent.click(screen.getByRole("checkbox", { name: "Show password" }));
+    const eye = screen.getByRole("button", { name: "Show password" });
+    expect(eye).toHaveAttribute("data-tip", "Show");
+    await userEvent.click(eye);
     expect(box()).toHaveAttribute("type", "text");
+    const hide = screen.getByRole("button", { name: "Hide password" });
+    expect(hide).toHaveAttribute("data-tip", "Hide");
+    await userEvent.click(hide);
+    expect(box()).toHaveAttribute("type", "password");
   });
 
   it("a wrong password is reported, and the box is emptied and focused again", async () => {
     const p = props();
     const { rerender } = render(<PasswordDialog {...p} />);
     await userEvent.type(box(), "nope");
-    rerender(<PasswordDialog {...p} error="Wrong password. Try again." />);
-    expect(screen.getByRole("alert")).toHaveTextContent("Wrong password. Try again.");
+    rerender(<PasswordDialog {...p} error="Wrong password" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Wrong password");
     expect(box()).toHaveValue("");
     expect(box()).toHaveFocus();
     expect(box()).toHaveAttribute("aria-invalid", "true");
@@ -65,9 +71,11 @@ describe("PasswordDialog", () => {
     expect(p.onSubmit).not.toHaveBeenCalled();
   });
 
-  it("Cancel and Esc give up; other keys do not", async () => {
+  it("Cancel and Esc give up; other keys and the backdrop do not", async () => {
     const p = props();
-    render(<PasswordDialog {...p} />);
+    const { container } = render(<PasswordDialog {...p} />);
+    fireEvent.mouseDown(container.querySelector(".modal-backdrop")!);
+    fireEvent.click(container.querySelector(".modal-backdrop")!);
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.keyDown(box(), { key: "a" });
     fireEvent.keyDown(box(), { key: "Escape" });

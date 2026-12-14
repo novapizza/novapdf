@@ -62,7 +62,7 @@ export interface AnnotChange {
   index: number;
   /** New text; left out, the text stays as it is. */
   contents?: string;
-  /** New top-left corner of a moved note, in display space. */
+  /** New top-left corner of a moved note or drawing, in display space. */
   at?: Point;
   date: string;
 }
@@ -145,6 +145,17 @@ export interface AnnotInfo {
   color: RGB | null;
   popup: number | null;
   inReplyTo: number | null;
+  /** A drawing's strokes (Ink only). Left out when it has too many points to list;
+   *  such a drawing cannot be moved. */
+  ink?: InkInfo | null;
+}
+
+/** The strokes of a drawing in the file, in display space. */
+export interface InkInfo {
+  strokes: Point[][];
+  /** Pen width in points. */
+  width: number;
+  opacity: number;
 }
 
 export interface PageAnnots {
@@ -188,8 +199,24 @@ export interface PageText {
 
 export interface PageWatermarks {
   pageIndex: number;
+  /** Page objects tagged as a watermark. */
   objects: number[];
+  /** Untagged page objects whose text matches the search. */
+  text: number[];
   annots: number[];
+  /** Untagged text shaped like a watermark: large, spanning much of the page, and
+   *  turned off the axes or see-through. Absent when there is none. The scan keeps only
+   *  the ones `confirmCandidates` accepts. */
+  candidates?: WatermarkCandidate[];
+}
+
+export interface WatermarkCandidate {
+  object: number;
+  /** Its text, lower-cased with spacing evened out: the same key on two pages is the
+   *  same watermark. */
+  key: string;
+  /** Big enough to count without a second page (a one-page document). */
+  lone: boolean;
 }
 
 export interface WatermarkScan {
@@ -235,6 +262,43 @@ export interface RecentItem {
   openedAt: number;
 }
 
+/** One file on Home. The id is only good for this list; the stamp changes when the file does. */
+export interface HomeItem {
+  id: number;
+  fileName: string;
+  stamp: string;
+  /** The file is open in a tab. */
+  open: boolean;
+}
+
+/** What Home shows: the recent files or the PDFs in a chosen folder. */
+export interface HomeView {
+  source: "recent" | "folder";
+  folderName: string | null;
+  state: "ok" | "off" | "missing";
+  items: HomeItem[];
+}
+
+/** The error text for a password-protected PDF. Must match NEEDS_PASSWORD in src-tauri/src/protocol.rs. */
+export const NEEDS_PASSWORD = "This PDF is protected with a password.";
+/** The error a Home cover gives for a Word file. Must match WORD_COVER in src-tauri/src/protocol.rs. */
+export const WORD_COVER = "This is a Word file.";
+
+/** What the File and View menus can do now (src-tauri/src/menu.rs, macOS menu bar). */
+export interface MenuState {
+  hasTab: boolean;
+  canSave: boolean;
+  /** A dialog has the keyboard: every item is off. */
+  modal: boolean;
+  /** The view on screen; null with no tab or in Settings. */
+  view: "home" | "doc" | "grid" | null;
+}
+
+/** A click in the native menu bar ("menu" event). */
+export type MenuAction =
+  | { action: "open" | "importWord" | "merge" | "close" | "save" | "print" | "compress" | "clearRecent" | "showHome" | "showDoc" | "showGrid" }
+  | { action: "openRecent"; id: number };
+
 export interface LayoutResult {
   /** Where each line starts, as code-point offsets into the text. */
   lineStarts: number[];
@@ -266,8 +330,8 @@ export function editsAreEmpty(e: PageEdits): boolean {
 /**
  * Edits for a page-view render. Comments created or changed in the app are drawn by
  * the overlay, not by PDFium, so adding or typing into one never re-renders the page.
- * A note in the file that was moved is left out of the render (the overlay draws it
- * where it now is), so moving one re-renders the page once. (Thumbnails and saves use
+ * A note or drawing in the file that was moved is left out of the render (the overlay
+ * draws it where it now is), so moving one re-renders the page once. (Thumbnails and saves use
  * the full edits.)
  */
 export function viewEdits(e: PageEdits): PageEdits {

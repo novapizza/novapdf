@@ -13,7 +13,8 @@ import {
 } from "../lib/outline";
 import type { DocId, Outline } from "../lib/types";
 import type { DocInfo, PageItem } from "../state/workspace";
-import { Icon } from "./Icon";
+import { Icon } from "./nova/Icon";
+import { MessageBox } from "./nova/MessageBox";
 import { EmptyNote } from "./Shell";
 
 type Loaded = { outline: Outline } | { error: string };
@@ -67,19 +68,11 @@ export function OutlinePanel(props: {
   });
 
   if (withEntries.length === 0) {
-    return pending.length > 0 ? (
-      <div className="marks-status" role="status">
-        <span className="spinner" /> Reading the outline…
-      </div>
-    ) : (
-      <EmptyNote icon="bookmark" title="No outline">
-        This document has no bookmarks.
-      </EmptyNote>
-    );
+    return pending.length > 0 ? <Reading /> : <EmptyNote icon="outline" title="No outline" />;
   }
 
   return (
-    <div className="outline">
+    <div className="bookmarks flex flex-col gap-2">
       {withEntries.map((id) => (
         <DocOutline
           key={id}
@@ -91,11 +84,17 @@ export function OutlinePanel(props: {
           onJump={props.onJump}
         />
       ))}
-      {pending.length > 0 && (
-        <div className="marks-status" role="status">
-          <span className="spinner" /> Reading the outline…
-        </div>
-      )}
+      {pending.length > 0 && <Reading />}
+    </div>
+  );
+}
+
+/** Nova's wait: the grey 16px spinner with a label. */
+function Reading() {
+  return (
+    <div className="py-6 flex items-center justify-center gap-2 text-xs font-medium text-fg-secondary" role="status">
+      <Icon name="spinner" className="text-[16px] text-fg-tertiary animate-spin" />
+      Reading the outline…
     </div>
   );
 }
@@ -125,9 +124,9 @@ function DocOutline(p: {
 
   return (
     <section className="outline-doc" aria-label={p.title ? `Outline of ${p.title}` : "Outline"}>
-      {p.title && <div className="marks-page">{p.title}</div>}
+      {p.title && <div className="h-7 px-2.5 flex items-center text-xs font-medium text-fg-secondary truncate">{p.title}</div>}
       {"error" in p.loaded ? (
-        <div className="notice error">The outline could not be read: {p.loaded.error}</div>
+        <MessageBox kind="error" message="Couldn't read outline" detail={p.loaded.error} />
       ) : (
         <>
           <ul className="outline-list" role="tree" aria-label={p.title ? `Bookmarks of ${p.title}` : "Bookmarks"}>
@@ -136,48 +135,54 @@ function DocOutline(p: {
               const target = targets[i];
               const parent = hasChildren(items, i);
               const open = parent && !collapsed.has(i);
-              const why =
-                it.pageIndex == null
-                  ? "This bookmark does not go to a page in this file"
-                  : target == null
-                    ? "This page was removed from the document"
-                    : undefined;
+              const on = i === active;
+              const tip = it.pageIndex == null ? "No page" : target == null ? "Page removed" : undefined;
+              const text = on ? "text-on-accent" : target == null ? "text-fg-disabled" : "text-fg-secondary";
               return (
                 <li
                   key={i}
                   role="treeitem"
                   aria-level={it.depth + 1}
                   aria-expanded={parent ? open : undefined}
-                  aria-selected={i === active}
-                  className={`outline-row${i === active ? " active" : ""}`}
-                  style={{ paddingLeft: Math.min(it.depth, 12) * 14 }}
+                  aria-selected={on}
+                  className={`outline-row h-7 pr-2.5 flex items-center gap-1 rounded-md ${
+                    on ? "bg-accent" : target != null || parent ? "hover:bg-toolbar-hover" : ""
+                  }`}
+                  // NovaPad's tree: 10px in, then 12px per level.
+                  style={{ paddingLeft: 10 + Math.min(it.depth, 12) * 12 }}
                 >
                   {parent ? (
                     <button
-                      className="outline-toggle ghost icon-btn"
+                      className={`w-4 h-4 flex-shrink-0 inline-flex items-center justify-center rounded ${
+                        on ? "text-on-accent" : "text-fg-secondary hover:text-fg"
+                      }`}
                       onClick={() => toggle(i)}
                       aria-label={`${open ? "Collapse" : "Expand"} ${it.title || "bookmark"}`}
                     >
-                      <Icon name={open ? "chevronDown" : "chevronRight"} size={14} />
+                      <Icon name={open ? "chevron_down" : "chevron_right"} className="text-[14px]" />
                     </button>
                   ) : (
-                    <span className="outline-toggle" />
+                    <span className="w-4 h-4 flex-shrink-0" />
                   )}
                   <button
-                    className="outline-item"
+                    className={`flex-1 min-w-0 h-full flex items-center gap-2 text-left ${text} ${
+                      on || target == null ? "" : "hover:text-fg"
+                    }`}
                     disabled={target == null}
-                    title={why ?? it.title}
+                    data-tip={tip}
                     onClick={() => target != null && p.onJump(target, it.y)}
                   >
-                    <span className="outline-title">{it.title || "Untitled"}</span>
-                    {target != null && <span className="outline-page">{target + 1}</span>}
+                    <span className="flex-1 min-w-0 truncate text-[11px] font-medium">{it.title || "Untitled"}</span>
+                    {target != null && (
+                      <span className="flex-shrink-0 text-[10px] font-medium tabular-nums">{target + 1}</span>
+                    )}
                   </button>
                 </li>
               );
             })}
           </ul>
           {p.loaded.outline.truncated && (
-            <div className="marks-status">Some bookmarks are not shown (the outline is too large or damaged).</div>
+            <p className="px-2.5 pt-2 text-xs font-medium text-fg-secondary">Some bookmarks are not shown (the outline is too large or damaged).</p>
           )}
         </>
       )}

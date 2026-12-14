@@ -124,6 +124,9 @@ Requirements:
 - `NOVAPDF_DEV_PICK`: a text file of paths, one per line, that *Open* and *Merge* return
   instead of showing the native dialog. It is read on every call, so `app.pick([...])`
   sets the files for the next pick. This lives in `open_with_dialog` in `commands.rs`.
+- `NOVAPDF_DEV_PICK_FOLDER`: a text file read on every call. Its first line is the folder
+  Home's folder dialog returns; empty means the user cancelled. `app.pickFolder(dir)` writes
+  it. This lives in `choose_home_folder` in `commands.rs`.
 - `NOVAPDF_DEV_MULTI_INSTANCE`: turns off the one-app-at-a-time lock, so a test can open
   a second app to check a save. `launchApp` sets it unless the test passes
   `singleInstance: true` (see `e2e/window.spec.ts`). This lives in `single_instance` in `lib.rs`.
@@ -143,7 +146,7 @@ drive letter. Without it, Playwright on Windows fails with "did not expect test.
 when the shell's working directory starts with a lower-case `c:\`.
 
 Word import (the default `docx` feature) is covered by `e2e/import.spec.ts`, with
-`letter.docx`, which `e2e/fixtures/make-pdfs.mjs` writes by hand.
+`letter.docx`, which `e2e/fixtures/make-pdfs.mjs` writes by hand. `e2e/settings.spec.ts` covers the Settings rows that change how files open (Documents, and General's At launch).
 
 ## Fuzzing the Word import
 

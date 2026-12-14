@@ -1,0 +1,7 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'>
+<defs><filter id='s' x='-30%' y='-30%' width='160%' height='160%'><feDropShadow dx='0' dy='0.6' stdDeviation='0.6' flood-color='#000' flood-opacity='0.4'/></filter></defs>
+<g filter='url(#s)' transform='translate(3.4 20.6) rotate(-45)'>
+<path d='M0 0 L5.2 -2.7 L18.6 -2.7 Q21.6 -2.7 21.6 0 Q21.6 2.7 18.6 2.7 L5.2 2.7 Z' fill='#000' stroke='#fff' stroke-width='1.3' stroke-linejoin='round'/>
+<path d='M5.2 -2.1 V2.1' stroke='#fff' stroke-width='0.9'/>
+<path d='M16.6 -2.1 V2.1' stroke='#fff' stroke-width='0.9'/>
+</g></svg>

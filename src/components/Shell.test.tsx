@@ -1,11 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { EmptyNote, Library, ModeSwitch, paperName } from "./Shell";
-import { Toasts } from "./Toasts";
-import { Icon } from "./Icon";
-import { doc } from "../test/fixtures";
-import type { RecentView } from "../lib/types";
+import { DropOverlay, EmptyNote, Placeholder, paperName } from "./Shell";
 
 describe("paperName", () => {
   it.each([
@@ -23,164 +19,34 @@ describe("paperName", () => {
   });
 });
 
-describe("ModeSwitch", () => {
-  it("marks the view in use and asks for another", async () => {
-    const onNavigate = vi.fn();
-    const { rerender } = render(<ModeSwitch section="read" onNavigate={onNavigate} />);
-    const view = screen.getByRole("radiogroup", { name: "View" });
-    expect(within(view).getByRole("radio", { name: "Read" })).toHaveAttribute("aria-checked", "true");
-    expect(within(view).getByRole("radio", { name: "Organize" })).toHaveAttribute("aria-checked", "false");
-    await userEvent.click(within(view).getByRole("radio", { name: "Organize" }));
-    expect(onNavigate).toHaveBeenCalledWith("grid");
-    await userEvent.click(within(view).getByRole("radio", { name: "Edit" }));
-    expect(onNavigate).toHaveBeenCalledWith("edit");
-    // In the Library no view is checked.
-    rerender(<ModeSwitch section="library" onNavigate={onNavigate} />);
-    expect(within(view).queryByRole("radio", { checked: true })).not.toBeInTheDocument();
-  });
-});
-
 describe("EmptyNote", () => {
-  it("EmptyNote renders optional body", () => {
+  it("renders the message and an optional line under it", () => {
     const { rerender } = render(<EmptyNote icon="clock" title="Nothing" />);
     expect(screen.getByText("Nothing")).toBeInTheDocument();
-    rerender(<EmptyNote icon="clock" title="Nothing">More</EmptyNote>);
+    rerender(
+      <EmptyNote icon="clock" title="Nothing">
+        More
+      </EmptyNote>,
+    );
     expect(screen.getByText("More")).toBeInTheDocument();
   });
 });
 
-describe("Library", () => {
-  const handlers = () => ({
-    onOpen: vi.fn(),
-    onAdd: vi.fn(),
-    onShow: vi.fn(),
-    onWatermark: vi.fn(),
-    onClean: vi.fn(),
-    onCompress: vi.fn(),
-    onOpenRecent: vi.fn(),
-    onRemoveRecent: vi.fn(),
-    onClearRecent: vi.fn(),
-    recent: null as RecentView | null,
-  });
-
-  it("with nothing open: offers to open, tools that need a document are disabled", async () => {
-    const h = handlers();
-    render(<Library docs={[]} pageCount={0} dirty={false} {...h} />);
-    expect(screen.getByText(/Nothing open/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Add watermark/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Remove watermarks/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Compress PDF/ })).toBeDisabled();
-    // Nothing unbuilt is offered.
-    expect(screen.queryByText(/coming soon/i)).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: /Open a PDF to start/ }));
-    expect(h.onOpen).toHaveBeenCalledTimes(1);
-    // Merging needs nothing open: the picked files become one new document.
-    await userEvent.click(screen.getByRole("button", { name: /Merge PDFs/ }));
-    expect(h.onAdd).toHaveBeenCalledTimes(1);
-  });
-
-  it("with documents: lists them and wires the actions", async () => {
-    const h = handlers();
-    render(<Library docs={[doc(1, 3, "a.pdf"), doc(2, 1, "b.pdf")]} pageCount={4} dirty {...h} />);
-    expect(screen.getByText("2 open", { exact: false })).toBeInTheDocument();
-    expect(screen.getByText("4 pages from 2 files")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "a.pdf" })).toBeInTheDocument();
-    expect(screen.getByText("3 pages")).toBeInTheDocument();
-    expect(screen.getByText("1 page")).toBeInTheDocument();
-    expect(screen.getAllByText("Unsaved")).toHaveLength(2);
-    expect(screen.getAllByText("Letter Portrait")).toHaveLength(2);
-
-    await userEvent.click(screen.getByRole("button", { name: /Merge PDFs/ }));
-    await userEvent.click(screen.getByRole("button", { name: /Append PDFs/ }));
-    expect(h.onAdd).toHaveBeenCalledTimes(2);
-    await userEvent.click(screen.getByRole("button", { name: /Add watermark/ }));
-    expect(h.onWatermark).toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: /Remove watermarks/ }));
-    expect(h.onClean).toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: /Compress PDF/ }));
-    expect(h.onCompress).toHaveBeenCalled();
-    await userEvent.click(screen.getAllByRole("button", { name: "Organize" })[0]);
-    expect(h.onShow).toHaveBeenCalledWith("grid");
-    await userEvent.click(screen.getAllByRole("button", { name: "Open" })[1]);
-    expect(h.onShow).toHaveBeenCalledWith("read");
-  });
-
-  describe("recent files", () => {
-    const item = (id: number, fileName: string, openedAt = Date.now()) => ({
-      id,
-      fileName,
-      folder: "C:\\Users\\me\\Documents",
-      openedAt,
-    });
-    const list = () => screen.getByRole("list");
-
-    it("lists them newest first; a click opens one, the cross removes one", async () => {
-      const h = handlers();
-      const recent: RecentView = { enabled: true, items: [item(7, "report.pdf"), item(3, "contract.pdf", Date.now() - 86_400_000)] };
-      render(<Library docs={[]} pageCount={0} dirty={false} {...h} recent={recent} />);
-      expect(screen.getByRole("heading", { name: "Recent" })).toBeInTheDocument();
-      const rows = within(list()).getAllByRole("listitem");
-      expect(rows[0]).toHaveTextContent("report.pdf");
-      expect(rows[0]).toHaveTextContent("C:\\Users\\me\\Documents");
-      expect(rows[0]).toHaveTextContent("Today");
-      expect(rows[1]).toHaveTextContent("Yesterday");
-
-      await userEvent.click(within(rows[1]).getByRole("button", { name: /^contract\.pdf/ }));
-      expect(h.onOpenRecent).toHaveBeenCalledWith(3);
-      await userEvent.click(within(rows[0]).getByRole("button", { name: "Remove report.pdf from the list" }));
-      expect(h.onRemoveRecent).toHaveBeenCalledWith(7);
-      await userEvent.click(screen.getByRole("button", { name: "Clear list" }));
-      expect(h.onClearRecent).toHaveBeenCalledTimes(1);
-    });
-
-    it("an empty list says what will appear; no Clear button", () => {
-      render(<Library docs={[]} pageCount={0} dirty={false} {...handlers()} recent={{ enabled: true, items: [] }} />);
-      expect(screen.getByText("No recent files")).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Clear list" })).not.toBeInTheDocument();
-    });
-
-    it("turned off, or not loaded yet, the section is not shown", () => {
-      const { rerender } = render(<Library docs={[]} pageCount={0} dirty={false} {...handlers()} recent={{ enabled: false, items: [] }} />);
-      expect(screen.queryByRole("heading", { name: "Recent" })).not.toBeInTheDocument();
-      rerender(<Library docs={[]} pageCount={0} dirty={false} {...handlers()} recent={null} />);
-      expect(screen.queryByRole("heading", { name: "Recent" })).not.toBeInTheDocument();
-    });
-  });
-
-  it("singular wording for one file and page", () => {
-    render(<Library docs={[doc(1, 1)]} pageCount={1} dirty={false} {...handlers()} />);
-    expect(screen.getByText("1 page from 1 file")).toBeInTheDocument();
+describe("Placeholder", () => {
+  it("says there are no pages and offers to open a file", async () => {
+    const onOpen = vi.fn();
+    const { container } = render(<Placeholder onOpen={onOpen} />);
+    expect(container.firstChild).toHaveClass("placeholder");
+    expect(screen.getByRole("heading", { name: "No pages to show" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Open PDF" }));
+    expect(onOpen).toHaveBeenCalledTimes(1);
   });
 });
 
-describe("Toasts", () => {
-  it("shows messages by kind and dismisses on click", async () => {
-    const onDismiss = vi.fn();
-    render(
-      <Toasts
-        toasts={[
-          { id: 1, message: "Saved", kind: "info" },
-          { id: 2, message: "Failed", kind: "error" },
-        ]}
-        onDismiss={onDismiss}
-      />,
-    );
-    expect(screen.getByRole("alert")).toHaveClass("toast", "error");
-    expect(screen.getByRole("alert")).toHaveTextContent("Failed");
-    await userEvent.click(screen.getByText("Saved"));
-    expect(onDismiss).toHaveBeenCalledWith(1);
-    // The close button is how the keyboard dismisses one.
-    await userEvent.click(within(screen.getByRole("alert")).getByRole("button", { name: "Dismiss" }));
-    expect(onDismiss).toHaveBeenLastCalledWith(2);
-  });
-});
-
-describe("Icon", () => {
-  it("renders an aria-hidden svg with one path per segment", () => {
-    const { container } = render(<Icon name="save" size={20} className="x" />);
-    const svg = container.querySelector("svg")!;
-    expect(svg).toHaveAttribute("aria-hidden", "true");
-    expect(svg).toHaveAttribute("width", "20");
-    expect(svg.querySelectorAll("path").length).toBe(3);
+describe("DropOverlay", () => {
+  it("tells what a drop does", () => {
+    render(<DropOverlay />);
+    expect(screen.getByRole("status")).toHaveTextContent("Drop to open");
+    expect(screen.getByRole("status")).toHaveTextContent("Each file opens in its own tab.");
   });
 });

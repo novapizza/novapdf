@@ -142,3 +142,19 @@ export function boxToRotated(r: Rect, rotation: Rotation, w: number, h: number):
   const [x1, y1] = at(r.x + r.width, r.y + r.height);
   return { x: Math.min(x0, x1), y: Math.min(y0, y1), width: Math.abs(x1 - x0), height: Math.abs(y1 - y0) };
 }
+
+/** A movement on the turned page (screen dx, dy) as a movement on the
+ *  unrotated page: dragging a text box on a rotated page moves it the way the
+ *  pointer goes. */
+export function deltaToUnrotated(dx: number, dy: number, rotation: Rotation): { dx: number; dy: number } {
+  switch (rotation) {
+    case 90:
+      return { dx: dy, dy: -dx };
+    case 180:
+      return { dx: -dx, dy: -dy };
+    case 270:
+      return { dx: -dy, dy: dx };
+    default:
+      return { dx, dy };
+  }
+}

@@ -1,6 +1,9 @@
 mod commands;
 pub mod geometry;
+mod home;
 mod host;
+mod interface_size;
+mod menu;
 mod recent;
 pub mod protocol;
 pub mod sandbox;
@@ -15,16 +18,28 @@ use tauri::webview::{PageLoadEvent, Url};
 use tauri::{DragDropEvent, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use crate::commands::{launch_paths, AppState, EarlyLaunch};
-use crate::host::Pool;
+use crate::host::{HOLD_IDLE, Pool};
 
 /// Where the recent files list is stored: the app's data folder. Debug builds only:
 /// NOVAPDF_DEV_DATA_DIR puts it elsewhere, so E2E tests never touch the developer's own list.
-fn recent_file(app: &tauri::App) -> Option<PathBuf> {
+/// The folder for the app's own data (recent.json, interface-size.json).
+/// Debug builds take NOVAPDF_DEV_DATA_DIR instead, so tests never touch the
+/// developer's files.
+fn data_dir(app: &tauri::App) -> Option<PathBuf> {
     #[cfg(debug_assertions)]
     if let Some(dir) = std::env::var_os("NOVAPDF_DEV_DATA_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir).join("recent.json"));
+        return Some(PathBuf::from(dir));
     }
-    app.path().app_data_dir().ok().map(|d| d.join("recent.json"))
+    app.path().app_data_dir().ok()
+}
+
+fn recent_file(app: &tauri::App) -> Option<PathBuf> {
+    data_dir(app).map(|d| d.join("recent.json"))
+}
+
+/// Where the Home page's setting (its folder) is stored, next to the recent list.
+fn home_file(app: &tauri::App) -> Option<PathBuf> {
+    data_dir(app).map(|d| d.join("home.json"))
 }
 
 /// Only the app's own pages may load in the webview; links can never navigate it.
@@ -73,12 +88,22 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .manage(update::PendingUpdate::default())
+        .manage(menu::MenuBar::default())
         // Managed here, not in setup: macOS can send files to open before setup runs.
         .manage(EarlyLaunch::default())
         .setup(|app| {
             // The PDFium library is bundled as a resource under `pdfium/`.
             let lib_dir = app.path().resource_dir().ok().map(|dir| dir.join("pdfium"));
-            app.manage(AppState::new(Pool::new(lib_dir)?, recent_file(app)));
+            app.manage(AppState::new(Pool::new(lib_dir)?, recent_file(app), home_file(app)));
+            // Interface size: read before the window exists, so it opens at
+            // the saved size.
+            app.manage(interface_size::InterfaceSize::load(data_dir(app)));
+            // The recent files list feeds the File menu too (macOS): redraw it
+            // whenever the list changes.
+            let handle = app.handle().clone();
+            app.state::<AppState>().on_recent_change(move || menu::refresh(&handle));
+            #[cfg(target_os = "macos")]
+            menu::install(app)?;
 
             // Files the OS launched us with (a double-clicked PDF): on the command line
             // (Windows), or in an open-documents event that came before setup (macOS).
@@ -104,11 +129,18 @@ pub fn run() {
 
             // Hidden until the UI has loaded, so the user never sees a blank white
             // window. The fallback makes sure it appears even if loading stalls.
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 // productName: the one place the window name comes from.
                 .title(&app.package_info().name)
                 .inner_size(1280.0, 840.0)
-                .min_inner_size(720.0, 480.0)
+                .min_inner_size(interface_size::MIN_W, interface_size::MIN_H);
+            // macOS: the top bar runs under the traffic lights (Nova › Window
+            // chrome). Windows keeps its native title bar.
+            #[cfg(target_os = "macos")]
+            let builder = builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true);
+            let window = builder
                 // Opens maximized; the size above is what "Restore down" returns to.
                 .maximized(true)
                 .visible(false)
@@ -119,20 +151,25 @@ pub fn run() {
                     }
                 })
                 .build()?;
+            // Zoom, minimum size and traffic lights before the window shows.
+            interface_size::prepare_window(&window)?;
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let _ = window.show();
             });
 
             // Start the PDF engine while the UI loads, then stop idle workers so
-            // their PDFium caches go back to the OS.
+            // their PDFium caches go back to the OS, and let go of a Home file
+            // nobody is flipping through any more.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 handle.state::<AppState>().pool.warm().await;
                 let mut tick = tokio::time::interval(Duration::from_secs(10));
                 loop {
                     tick.tick().await;
-                    handle.state::<AppState>().pool.trim_idle();
+                    let pool = &handle.state::<AppState>().pool;
+                    pool.trim_idle();
+                    pool.release_stale_hold(HOLD_IDLE).await;
                 }
             });
 
@@ -150,7 +187,9 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_menu_event(|app, event| menu::on_event(app, event.id().as_ref()))
         .on_window_event(|window, event| {
+            interface_size::on_window_event(window, event);
             let WindowEvent::DragDrop(drag) = event else { return };
             if let Some(over) = drag_hover(drag) {
                 let _ = window.emit("drag-hover", over);
@@ -175,6 +214,13 @@ pub fn run() {
             commands::remove_recent,
             commands::clear_recent,
             commands::set_recent_enabled,
+            commands::list_home,
+            commands::set_home_recent,
+            commands::choose_home_folder,
+            commands::open_home,
+            commands::render_cover,
+            commands::release_cover_hold,
+            menu::set_menu_state,
             commands::unlock_file,
             commands::discard_locked,
             commands::render_page,
@@ -190,6 +236,9 @@ pub fn run() {
             update::download_update,
             update::discard_update,
             update::install_update,
+            interface_size::interface_size_get,
+            interface_size::interface_size_set,
+            quit_app,
         ])
         .build(context)
         .expect("error while building tauri application")
@@ -208,6 +257,13 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);
         });
+}
+
+/// Quits once the UI has settled unsaved changes (the menu's Quit asks it
+/// first through "quit-requested").
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
 }
 
 /// What a native drag event means for the drop overlay ("drag-hover"): `Some(true)`

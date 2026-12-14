@@ -248,7 +248,7 @@ fn worker_speaks_the_frame_protocol() {
     assert!(r.is_null());
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-    let (scan, _) = w.ok(json!({"op": "findWatermarks", "docId": 1, "text": null}), &[]);
+    let (scan, _) = w.ok(json!({"op": "findWatermarks", "docId": 1, "text": null, "first": 0, "count": 20}), &[]);
     assert_eq!(scan, json!({"pages": [], "markedObjects": 0, "annotations": 0, "matchingText": 0}));
 
     // Comments: none in the file; a render with a new note draws it; text characters.
@@ -302,6 +302,23 @@ fn worker_speaks_the_frame_protocol() {
     drop(w.stdin);
     let status = w.child.wait().unwrap();
     assert!(status.success(), "worker exit status {status:?}");
+}
+
+/// The cycle the host runs for a Home cover: open, render, close. A closed document
+/// is gone, and the same id can be opened again.
+#[test]
+fn a_closed_document_is_forgotten() {
+    let mut w = Worker::start();
+    let render = json!({"op": "render", "docId": 900, "pageIndex": 0, "width": 170, "format": "jpeg",
+                        "edits": null, "watermark": null});
+    w.ok(json!({"op": "open", "docId": 900}), &sample_pdf());
+    let (_, jpeg) = w.ok(render.clone(), &[]);
+    assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    w.ok(json!({"op": "close", "docId": 900}), &[]);
+    assert_eq!(w.err(render, &[]), "Document is not open");
+    let (pages, _) = w.ok(json!({"op": "open", "docId": 900}), &sample_pdf());
+    assert_eq!(pages.as_array().unwrap().len(), 1);
+    let _ = w.child.kill();
 }
 
 /// The worker reads installed fonts after it has sandboxed itself: text outside

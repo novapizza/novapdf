@@ -18,6 +18,22 @@ import {
   type TextSel,
 } from "./AnnotationLayer";
 import { thumbRequest } from "./PageGrid";
+import { Icon } from "./nova/Icon";
+import { MessageBox } from "./nova/MessageBox";
+import { BUTTON } from "./nova/button-classes";
+import { useInterfaceSize } from "../lib/interfaceSize";
+import { deltaToUnrotated, rotationTransform, toUnrotated } from "../lib/textSelect";
+
+/**
+ * Device pixels per CSS pixel for a page render. The window is zoomed by the interface
+ * size `z` (Settings › Appearance). Chromium (WebView2) counts that zoom in
+ * devicePixelRatio; WebKit (macOS, Linux) leaves it out, so the factor is added there
+ * or pages would render blurry at 110% to 150%. Over-rendering is the safe side of a
+ * wrong guess: the render cap still holds.
+ */
+export function renderRatio(z: number, dpr = window.devicePixelRatio || 1, ua = navigator.userAgent): number {
+  return /\bChrome\//.test(ua) ? dpr : dpr * z;
+}
 
 /** Width of the filmstrip thumbnails, whose cached images double as placeholders. */
 export const STRIP_W = 176;
@@ -50,7 +66,8 @@ export interface SurfaceActions {
   finishEditing(cancel: boolean): void;
   /** Narrow the glyphs slightly so the edited text fits its line budget. */
   fitDraft(): void;
-  error(message: string): void;
+  /** A failure: "Couldn't …", and the raw reason. */
+  error(message: string, reason?: string): void;
 }
 
 interface Props {
@@ -63,6 +80,8 @@ interface Props {
   left: number;
   scale: number;
   mode: "read" | "edit";
+  /** Comments can be opened and added (every tool but Add text). */
+  comments: boolean;
   tool: "select" | "text";
   watermark: Watermark | null;
   edits: PageEdits;
@@ -95,7 +114,12 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   const cssW = Math.round(p.width * scale);
   const cssH = Math.round(p.height * scale);
   const editMode = mode === "edit";
-  const rotation = editMode ? 0 : page.rotation;
+  // Edits are edited on the turned page, as comments are: the edit layer turns
+  // with it and pointer positions are mapped back.
+  const rotation = page.rotation;
+  /** The page as in the file, unturned (the edit layer's own size). */
+  const uw = rotation % 180 ? p.height : p.width;
+  const uh = rotation % 180 ? p.width : p.height;
 
   // ---- page image (real PDFium output, with edits) ----
   // Comments made in the app are drawn by the overlay, so they are left out here:
@@ -103,7 +127,8 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   const shown = viewEdits(edits);
   const rank = useRef(p.rank);
   rank.current = p.rank;
-  const renderWidth = Math.min(4000, Math.ceil((cssW * (window.devicePixelRatio || 1)) / 200) * 200);
+  const z = useInterfaceSize();
+  const renderWidth = Math.min(4000, Math.ceil((cssW * renderRatio(z)) / 200) * 200);
   const viewRequest = (): RenderRequest => ({
     docId: page.docId,
     pageIndex: page.pageIndex,
@@ -119,7 +144,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   const [rendering, setRendering] = useState(imageUrl == null);
   // Until then, the filmstrip thumbnail (usually cached already) stands in, scaled up.
   const [placeholder] = useState(() =>
-    imageUrl == null && (!editMode || page.rotation === 0)
+    imageUrl == null
       ? cached(thumbRequest(page, STRIP_W, p.watermark))
       : undefined,
   );
@@ -146,7 +171,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
         (e) => {
           if (!alive) return;
           setRendering(false);
-          actions.error(`Page ${p.number}: ${errorMessage(e)}`);
+          actions.error(`Couldn't render page ${p.number}`, errorMessage(e));
         },
       );
     const t = rank.current === 0 ? (start(), undefined) : setTimeout(start, RENDER_DELAY_MS);
@@ -194,7 +219,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
 
   const toPage = (e: React.MouseEvent) => {
     const r = (e.currentTarget as HTMLElement).closest(".page-surface")!.getBoundingClientRect();
-    return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale };
+    return toUnrotated((e.clientX - r.left) / scale, (e.clientY - r.top) / scale, rotation, uw, uh);
   };
 
   const px = (n: number) => `${n * scale}px`;
@@ -204,21 +229,30 @@ export const PageSurface = memo(function PageSurface(p: Props) {
 
   return (
     <div
-      className={`page-surface${editMode ? ` tool-${p.tool}` : ""}${p.pickTarget ? " pick-target" : ""}`}
+      className={`page-surface absolute bg-white${
+        editMode ? ` tool-${p.tool}` : ""
+      }${p.tool === "text" && editMode ? " cursor-add" : ""}${p.pickTarget ? " pick-target" : ""}`}
       style={{ top: p.top, left: p.left, width: cssW, height: cssH }}
       data-page={p.number}
       onClick={(e) => {
-        if (!editMode) return p.annotActions.select(page.id, null);
+        if (p.comments) p.annotActions.select(page.id, null);
+        if (!editMode) return;
         if (!interactive || p.editing) return;
         actions.clickEmpty(page.id, toPage(e));
       }}
     >
       {imageUrl ? (
-        <img className="page-image" src={imageUrl} alt={`Page ${p.number}`} draggable={false} />
+        <img className={PAGE_IMAGE} src={imageUrl} alt={`Page ${p.number}`} draggable={false} />
       ) : (
-        placeholder && <img className="page-image placeholder" src={placeholder} alt="" draggable={false} />
+        placeholder && <img className={`${PAGE_IMAGE} placeholder`} src={placeholder} alt="" draggable={false} />
       )}
-      {rendering && <span className="spinner page-spinner" aria-label="Rendering" />}
+      {rendering && (
+        <Icon
+          name="spinner"
+          title="Rendering"
+          className="page-spinner absolute top-2.5 right-2.5 z-[2] text-[16px] text-fg-tertiary animate-spin"
+        />
+      )}
 
       <AnnotationLayer
         page={page}
@@ -227,8 +261,19 @@ export const PageSurface = memo(function PageSurface(p: Props) {
         scale={scale}
         rotation={rotation}
         edits={edits}
-        interactive={!editMode}
+        interactive={p.comments}
         tool={p.readTool}
+        isText={editMode ? (pt) => paragraphs.some((para) => inside(para.bounds, pt)) : undefined}
+        onTextClick={
+          editMode && interactive && p.tool === "select"
+            ? (pt) => {
+                const para = paragraphs.find((x) => inside(x.bounds, pt));
+                if (!para) return false;
+                actions.clickParagraph(page.id, para);
+                return true;
+              }
+            : undefined
+        }
         style={p.annotStyle}
         author={p.author}
         selected={p.annotSelected}
@@ -236,28 +281,34 @@ export const PageSurface = memo(function PageSurface(p: Props) {
         textSel={p.textSel}
         find={p.find}
         rank={p.rank}
+        under={!!p.editing}
         actions={p.annotActions}
       />
 
+      {editMode && (
+        <div
+          // Above the comment layer's text capture (z 2), so text boxes and objects
+          // take their own presses, and under the comments (z 5) unless a text box is
+          // being typed into; the layer itself lets the rest through (paragraphs are
+          // opened by the Pointer's click).
+          className="edit-layer absolute top-0 left-0 z-[4] origin-top-left pointer-events-none"
+          style={{ width: uw * scale, height: uh * scale, transform: rotationTransform(rotation, uw * scale, uh * scale) }}
+        >
       {showParas &&
         paragraphs.map((para) => (
           <div
             key={`p${para.id}`}
-            className={`ov ov-para${sel?.kind === "para" && sel.para.id === para.id ? " selected" : ""}`}
+            className={`ov ov-para ${ovLook(sel?.kind === "para" && sel.para.id === para.id, p.pickTarget)} ${
+              p.pickTarget ? "" : "cursor-text"
+            }`}
             style={{
               left: px(para.bounds.x),
               top: px(para.bounds.y),
               width: px(para.bounds.width),
               height: px(para.bounds.height),
-              pointerEvents: interactive || p.pickTarget ? "auto" : "none",
+              pointerEvents: p.pickTarget ? "auto" : "none",
             }}
-            title={
-              p.pickTarget
-                ? "Link to this paragraph"
-                : para.mixedStyles
-                  ? "Mixed formatting: editing will use one style"
-                  : "Click to edit"
-            }
+            data-tip={p.pickTarget ? "Link" : para.mixedStyles ? "Mixed formatting" : undefined}
             onClick={(e) => {
               e.stopPropagation();
               actions.clickParagraph(page.id, para);
@@ -271,7 +322,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
         loose.map((l) => (
           <div
             key={`l${l.objectIndex}`}
-            className={`ov ov-loose${sel?.kind === "loose" && sel.loose.objectIndex === l.objectIndex ? " selected" : ""}`}
+            className={`ov ov-loose ${ovLook(sel?.kind === "loose" && sel.loose.objectIndex === l.objectIndex, false)}`}
             style={{
               left: px(l.bounds.x),
               top: px(l.bounds.y),
@@ -279,7 +330,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
               height: px(l.bounds.height),
               pointerEvents: interactive ? "auto" : "none",
             }}
-            title={l.watermarkMark ? "Watermark" : "Text object"}
+            data-tip={l.watermarkMark ? "Watermark" : undefined}
             onClick={(e) => {
               e.stopPropagation();
               actions.select(page.id, { kind: "loose", loose: l });
@@ -292,17 +343,21 @@ export const PageSurface = memo(function PageSurface(p: Props) {
           if (p.editing && p.editing.draft.id === b.id) return null;
           const box = estimateBlockBox(b);
           const moving = drag?.id === b.id;
+          // The drag as a movement on the unrotated page (the layer's axes).
+          const moved = moving ? deltaToUnrotated(drag!.dx, drag!.dy, rotation) : null;
           const linked = p.linkedBlocks?.has(b.id) ?? false;
           return (
             <div
               key={b.id}
-              className={`ov ov-block${linked ? " linked" : ""}${sel?.kind === "block" && sel.id === b.id ? " selected" : ""}`}
+              className={`ov ov-block touch-none ${ovLook(sel?.kind === "block" && sel.id === b.id, linked)} ${
+                moving ? "cursor-grabbing" : "cursor-grab"
+              }${linked ? " linked" : ""}${sel?.kind === "block" && sel.id === b.id ? " selected" : ""}`}
               style={{
                 left: px(box.x),
                 top: px(box.y),
                 width: px(box.width),
                 height: px(box.height),
-                transform: moving ? `translate(${drag!.dx}px, ${drag!.dy}px)` : undefined,
+                transform: moved ? `translate(${moved.dx}px, ${moved.dy}px)` : undefined,
                 pointerEvents: interactive && p.tool === "select" ? "auto" : "none",
               }}
               onPointerDown={(e) => {
@@ -315,7 +370,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
               onPointerMove={(e) => drag && setDrag({ ...drag, dx: e.clientX - drag.x0, dy: e.clientY - drag.y0 })}
               onPointerUp={() => {
                 if (!drag) return;
-                const { dx, dy } = drag;
+                const { dx, dy } = deltaToUnrotated(drag.dx, drag.dy, rotation);
                 setDrag(null);
                 if (Math.hypot(dx, dy) > 2) actions.moveBlock(page.id, b, dx / scale, dy / scale);
               }}
@@ -324,7 +379,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
                 e.stopPropagation();
                 actions.editBlock(page.id, b);
               }}
-              title={linked ? "Linked paragraph: double-click to edit across pages" : "Drag to move, double-click to edit"}
+              data-tip={linked ? "Linked" : undefined}
             />
           );
         })}
@@ -339,17 +394,21 @@ export const PageSurface = memo(function PageSurface(p: Props) {
           onFit={actions.fitDraft}
         />
       )}
-
-      {editMode && textError && (
-        <div className="notice error page-notice" onClick={(e) => e.stopPropagation()}>
-          Text could not be read on this page: {textError}{" "}
-          <button onClick={() => setAttempt((n) => n + 1)}>Retry</button>
         </div>
       )}
-      {editMode && page.rotation !== 0 && (
-        <span className="page-badge" title="Edit mode shows pages unrotated">
-          Shown unrotated · {page.rotation}° on save
-        </span>
+
+      {editMode && textError && (
+        <div
+          className="page-notice absolute left-2 right-2 bottom-2 z-[3] flex items-center gap-3"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex-1 min-w-0">
+            <MessageBox kind="error" message="Couldn't read text on this page" detail={textError} />
+          </div>
+          <button className={BUTTON} onClick={() => setAttempt((n) => n + 1)}>
+            Retry
+          </button>
+        </div>
       )}
     </div>
   );
@@ -365,11 +424,13 @@ function InlineEditor(props: {
 }) {
   const { draft, budget } = props.editing;
   const ref = useRef<HTMLTextAreaElement>(null);
+  /** Esc: the blur that closes the box must not save it. */
+  const cancelling = useRef(false);
   const box = estimateBlockBox(draft);
   const s = props.scale;
   const hs = draft.hScale ?? 1;
   const cssWidth =
-    draft.width != null ? draft.width * s + 6 : Math.max(box.width + draft.size * 2, 120 / s) * s + 6;
+    (draft.width != null ? draft.width * s + 6 : Math.max(box.width + draft.size * 2, 120 / s) * s + 6) + CARET_ROOM;
   const over = budget?.lines != null && budget.capacity != null ? budget.lines - budget.capacity : 0;
 
   useEffect(() => {
@@ -386,28 +447,44 @@ function InlineEditor(props: {
   });
 
   return (
-    <div className="inline-wrap" style={{ left: box.x * s - 3, top: box.y * s - 3, width: cssWidth }}>
+    // The wrapper lets presses through: only the typing box and the line pill take
+    // them. As a press target it spread the box's width over the pill's row and
+    // blocked the text under it.
+    <div className="editor-box absolute z-[5] pointer-events-none" style={{ left: box.x * s - 3, top: box.y * s - 3, width: cssWidth }}>
     <textarea
       ref={ref}
-      className="inline-editor"
+      // The page's own white with a 1px accent edge (Nova › Text fields, typing).
+      className="inline-editor pointer-events-auto block origin-top-left m-0 p-0.5 h-auto bg-white border border-accent rounded-none resize-none overflow-hidden outline-none focus-visible:outline-none select-text"
       value={draft.text}
       spellCheck
       onChange={(e) => props.onChange({ ...draft, text: e.target.value })}
-      onBlur={props.onCommit}
+      onBlur={(e) => {
+        // On to a field in the text callout: still typing (Jasper, 2026-12-14).
+        if ((e.relatedTarget as Element | null)?.closest?.(".text-callout")) return;
+        if (!cancelling.current) props.onCommit();
+      }}
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
+        // Both close the box by blurring it first: macOS only takes down its
+        // autocomplete pop-up on a blur, and a box removed while focused left it
+        // on screen.
         if (e.key === "Escape") {
           e.preventDefault();
+          cancelling.current = true;
+          e.currentTarget.blur();
           props.onCancel();
         } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
           e.preventDefault();
-          props.onCommit();
+          e.currentTarget.blur(); // saves (onBlur)
         }
         e.stopPropagation();
       }}
       style={{
         // Narrowed glyphs are shown by scaling the editor horizontally.
         width: cssWidth / hs,
+        // Room for the caret past the text's own width, so placing it never
+        // scrolls the text over; the text keeps the width it wraps at.
+        paddingRight: (2 + CARET_ROOM) / hs,
         transform: hs !== 1 ? `scaleX(${hs})` : undefined,
         textIndent: (draft.indent ?? 0) * s / hs,
         textAlignLast: draft.align === "justify" && draft.continues ? "justify" : undefined,
@@ -421,29 +498,47 @@ function InlineEditor(props: {
         whiteSpace: draft.width == null ? "pre" : "pre-wrap",
       }}
     />
-      {budget?.capacity != null && budget.lines != null && (
+      {/* Only when the text outgrows its room (Jasper, 2026-12-14): a line count, or
+          a "full" note, told nothing worth acting on. */}
+      {budget?.capacity != null && budget.lines != null && over > 0 && (
         <div
-          className={`line-budget${over > 0 ? " over" : ""}`}
+          className={`line-budget pointer-events-auto mt-1.5 w-max max-w-[420px] flex items-center gap-3 ${FLOATING_PILL} text-[10px] font-medium text-warning-text`}
           // Keep focus in the editor when using these controls.
           onMouseDown={(e) => e.preventDefault()}
           onClick={(e) => e.stopPropagation()}
         >
-          {over > 0 ? (
-            <>
-              <span>
-                {budget.lines} / {budget.capacity} lines · {over} line{over === 1 ? "" : "s"} will overlap the text below
-              </span>
-              <button onClick={props.onFit} title="Narrow the letters slightly so the text fits">
-                Tighten to fit
-              </button>
-            </>
-          ) : (
-            <span>
-              {budget.lines} / {budget.capacity} lines
-            </span>
-          )}
+          <span>{over === 1 ? "1 line overlaps" : `${over} lines overlap`} the text below</span>
+          <button className={BUTTON.replace("h-8", "h-7")} onClick={props.onFit}>
+            Tighten to fit
+          </button>
         </div>
       )}
     </div>
   );
+}
+
+/** Extra room at the typing box's right for the caret, in screen px. */
+const CARET_ROOM = 2;
+
+const PAGE_IMAGE = "page-image absolute inset-0 w-full h-full pointer-events-none";
+
+/** Edit view's floating pills on the page (line budget, rotation badge): Nova's
+ *  floating-bar look, slimmer. */
+const FLOATING_PILL = "bg-toolbar ring-1 ring-inset ring-line rounded-lg px-2.5 py-1.5";
+
+/** An overlay box's edge: none at rest, line-strong under the pointer, 1px accent
+ *  while selected, dashed accent when linked (or a pick target). */
+function ovLook(selected: boolean, dashed: boolean): string {
+  return [
+    // Placed by left / top on the page (App.css's `.ov { position: absolute }`
+    // went with the restyle).
+    "absolute",
+    selected ? "ring-1 ring-inset ring-accent" : "hover:ring-1 hover:ring-inset hover:ring-line-strong",
+    dashed ? "outline-1 outline-dashed outline-accent -outline-offset-1" : "",
+  ].join(" ");
+}
+
+/** Whether a point (unrotated page space) is inside a rectangle, edges included. */
+function inside(r: { x: number; y: number; width: number; height: number }, pt: { x: number; y: number }): boolean {
+  return pt.x >= r.x && pt.x <= r.x + r.width && pt.y >= r.y && pt.y <= r.y + r.height;
 }

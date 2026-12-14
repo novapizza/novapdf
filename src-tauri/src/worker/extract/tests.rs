@@ -333,3 +333,49 @@ fn mixed_styles_are_reported() {
     assert_eq!(p.text, "Regular text and bold");
     assert_eq!(p.source_font, "Helvetica", "dominant style wins");
 }
+
+#[test]
+fn off_axis_angles_fold_onto_the_nearest_axis() {
+    let deg = |a: f32| off_axis_deg(a.to_radians().cos(), a.to_radians().sin());
+    for (angle, off) in [(0.0, 0.0), (90.0, 0.0), (180.0, 0.0), (-90.0, 0.0), (45.0, 45.0), (55.3, 34.7), (-30.0, 30.0), (93.0, 3.0)] {
+        assert!((deg(angle) - off).abs() < 0.01, "{angle}° → {}", deg(angle));
+    }
+    // Display space flips y: a run turned up the page has a negative `b`.
+    assert!((off_axis_deg(0.569, -0.822) - 34.7).abs() < 0.1);
+    assert!(off_axis_deg(f32::NAN, 1.0).is_nan());
+}
+
+#[test]
+fn watermark_style_is_a_turn_off_the_axes_or_see_through() {
+    assert!(watermark_styled(34.7, false));
+    assert!(watermark_styled(0.0, true));
+    // Upright and opaque, at any size: body text, headings, vertical labels.
+    assert!(!watermark_styled(0.0, false));
+    assert!(!watermark_styled(WM_AXIS_TOLERANCE_DEG, false));
+    assert!(!watermark_styled(f32::NAN, false));
+}
+
+#[test]
+fn watermark_shape_needs_a_turn_or_see_through_and_size_and_span() {
+    // The measured watermark: 50 pt, 35° off the axes, opaque, spanning 0.79.
+    assert!(watermark_shaped(34.7, false, 50.0, 0.79));
+    // 45° and see-through upright text both count.
+    assert!(watermark_shaped(45.0, false, 60.0, 0.5));
+    assert!(watermark_shaped(0.0, true, 72.0, 0.6));
+    // Upright and opaque: headings, vertical table labels, slight skews.
+    assert!(!watermark_shaped(0.0, false, 72.0, 0.9));
+    assert!(!watermark_shaped(WM_AXIS_TOLERANCE_DEG, false, 72.0, 0.9));
+    // Small or short: rotated table headers, a see-through stamp in a corner.
+    assert!(!watermark_shaped(45.0, true, WM_MIN_SIZE - 0.5, 0.9));
+    assert!(!watermark_shaped(45.0, true, 72.0, WM_MIN_SPAN - 0.01));
+    assert!(!watermark_shaped(f32::NAN, false, 72.0, 0.9));
+    assert!(!watermark_shaped(45.0, false, f32::NAN, 0.9));
+}
+
+#[test]
+fn watermark_keys_ignore_case_and_spacing_and_are_bounded() {
+    assert_eq!(watermark_key("  Sample\u{A0}\u{A0}COPY \n"), "sample copy");
+    assert_eq!(watermark_key("- Draft -"), watermark_key("-  DRAFT  -"));
+    assert_eq!(watermark_key(" \t "), "");
+    assert_eq!(watermark_key(&"x ".repeat(500)).chars().count(), MAX_WM_KEY_CHARS);
+}

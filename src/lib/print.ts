@@ -91,7 +91,7 @@ export function clearPrintPages() {
 
 /**
  * Puts the page images in a print-only container and opens the system print dialog.
- * The app's own UI never prints: the print stylesheet in App.css shows only this
+ * The app's own UI never prints: the print stylesheet (styles/print.css) shows only this
  * container. Takes ownership of `urls`; they are revoked when printing ends (the
  * `afterprint` event) or when the next print starts.
  */

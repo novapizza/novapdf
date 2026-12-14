@@ -7,6 +7,8 @@
 //             carries a watermark tagged as NovaQuire writes it (/Artifact /Subtype (Watermark)).
 // second.pdf  2 A4 pages with one line each (for merging).
 // spec-watermark.pdf  1 page, watermark tagged with a name /Subtype /Watermark.
+// untagged-watermark.pdf  2 pages, each with a line of text and the same untagged,
+//             light grey, diagonal watermark across the page (UNTAGGED.watermark).
 // outlined.pdf  4 pages with a two-level outline (bookmarks), see OUTLINED.
 // protected.pdf  sample.pdf's first page, encrypted (RC4 128-bit, revision 3) with the
 //             open password PROTECTED.password. Encrypted here by hand, independently
@@ -259,6 +261,12 @@ export const OUTLINED = {
   ],
 };
 
+/** An untagged watermark as tax and accounting tools write it: plain light grey text,
+ *  opaque, turned 45° across the page, drawn under the page's text. */
+const diagonal = (text) => `q 0.9 g BT /F2 80 Tf 0.7071 0.7071 -0.7071 0.7071 110 140 Tm (${esc(text)}) Tj ET Q`;
+
+export const UNTAGGED = { watermark: "PREVIEW COPY" };
+
 export const PHOTO = { heading: "Site Photograph", width: 1200, height: 900 };
 
 /** Busy pixels, like a photo: Flate barely shrinks them. */
@@ -302,6 +310,10 @@ export function writeFixtures(dir) {
     buildPdf([[paragraph(72, 720, ["Watermark tagged the way the PDF spec does."]), watermark("SPEC", "/Watermark")].join("\n")]),
   );
   writeFileSync(
+    join(dir, "untagged-watermark.pdf"),
+    buildPdf([1, 2].map((n) => [diagonal(UNTAGGED.watermark), paragraph(72, 720, [`Untagged watermark, page ${n}.`])].join("\n"))),
+  );
+  writeFileSync(
     join(dir, "outlined.pdf"),
     buildPdf(
       OUTLINED.headings.map((h, i) => paragraph(72, 720, [`${i + 1}. ${h}`], "F2", 20, 24)),
@@ -327,6 +339,7 @@ export function writeFixtures(dir) {
     second: join(dir, "second.pdf"),
     notPdf: join(dir, "not-a.pdf"),
     specWatermark: join(dir, "spec-watermark.pdf"),
+    untaggedWatermark: join(dir, "untagged-watermark.pdf"),
     outlined: join(dir, "outlined.pdf"),
     protected: join(dir, "protected.pdf"),
     photo: join(dir, "photo.pdf"),

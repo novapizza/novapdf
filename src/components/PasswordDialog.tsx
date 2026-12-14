@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import { Icon } from "./Icon";
+import { useEffect, useId, useRef, useState } from "react";
+import { Icon } from "./nova/Icon";
+import { MessageBox } from "./nova/MessageBox";
+import { ACCENT_BUTTON, BUTTON, TEXT_FIELD } from "./nova/button-classes";
+import { useModalEsc } from "../hooks/use-modal-esc";
 
 /** Asks for the password of a protected PDF. The password goes to Rust and is not kept here. */
 export function PasswordDialog(props: {
   fileName: string;
-  /** Why the last try failed ("Wrong password. Try again."), or null. */
+  /** Why the last try failed ("Wrong password"), or null. */
   error: string | null;
   busy: boolean;
   /** Further files waiting for a password after this one. */
@@ -15,6 +18,8 @@ export function PasswordDialog(props: {
   const [password, setPassword] = useState("");
   const [show, setShow] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const titleId = useId();
+  const errorId = useId();
 
   // A failed try, or the next file: start over with an empty box.
   useEffect(() => {
@@ -22,76 +27,81 @@ export function PasswordDialog(props: {
     input.current?.focus();
   }, [props.error, props.fileName]);
 
+  useModalEsc(true, props.onCancel);
+
   const submit = () => {
     if (password && !props.busy) props.onSubmit(password);
   };
 
   return (
-    <div className="modal-backdrop">
+    // A click on the scrim does nothing: a stray click must not drop the file.
+    <div className="modal-backdrop fixed inset-0 z-[60] flex items-center justify-center bg-scrim">
       <div
-        className="modal password-dialog"
         role="dialog"
         aria-modal="true"
-        aria-labelledby="password-title"
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            props.onCancel();
-          }
-        }}
+        aria-labelledby={titleId}
+        className="w-[400px] max-w-[calc(100vw-32px)] max-h-[calc(100vh-32px)] overflow-y-auto rounded-lg bg-elevated border border-line p-3"
       >
-        <div className="studio-head">
-          <span className="tile-icon">
-            <Icon name="lock" />
-          </span>
-          <div>
-            <h2 id="password-title">Enter password</h2>
-            <p>
-              <b>{props.fileName}</b> is protected with a password.
-            </p>
-          </div>
-        </div>
         <form
+          className="flex flex-col gap-3"
           onSubmit={(e) => {
             e.preventDefault();
             submit();
           }}
         >
-          <label className="field">
-            <span>Password</span>
+          <div className="flex flex-col gap-2">
+            <h2 id={titleId} className="text-sm font-semibold text-fg">
+              Enter password
+            </h2>
+            <p className="text-xs text-fg-secondary">
+              <strong className="font-medium text-fg break-all">{props.fileName}</strong> needs a password to open.
+            </p>
+          </div>
+          <div className="relative">
             <input
               ref={input}
+              className={`${TEXT_FIELD} w-full pr-8`}
               type={show ? "text" : "password"}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
+              aria-label="Password"
               autoComplete="off"
               spellCheck={false}
               aria-invalid={props.error ? true : undefined}
-              aria-describedby={props.error ? "password-error" : undefined}
+              aria-describedby={props.error ? errorId : undefined}
               disabled={props.busy}
             />
-          </label>
+            <button
+              type="button"
+              className="absolute right-1.5 top-1.5 w-5 h-5 inline-flex items-center justify-center rounded-md text-fg-secondary hover:text-fg"
+              onClick={() => setShow(!show)}
+              data-tip={show ? "Hide" : "Show"}
+              aria-label={show ? "Hide password" : "Show password"}
+              aria-pressed={show}
+            >
+              <Icon name={show ? "eye_off" : "eye"} className="text-[14px]" />
+            </button>
+          </div>
           {props.error && (
-            <p className="notice error" id="password-error" role="alert">
-              {props.error}
-            </p>
+            <div id={errorId} role="alert">
+              <MessageBox kind="error" message={props.error} />
+            </div>
           )}
-          <label className="check">
-            <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} /> Show password
-          </label>
-          <div className="modal-actions">
+          <div className="flex items-center gap-3">
             {props.waiting > 0 && (
-              <span className="muted small">
+              <span className="text-[10px] font-medium text-fg-secondary">
                 {props.waiting} more file{props.waiting === 1 ? "" : "s"} waiting
               </span>
             )}
-            <div className="spacer" />
-            <button type="button" className="ghost" onClick={props.onCancel} disabled={props.busy}>
-              Cancel
-            </button>
-            <button type="submit" className="primary" disabled={!password || props.busy}>
-              {props.busy ? <span className="spinner" aria-label="Opening" /> : <Icon name="lock" size={15} />} Open
-            </button>
+            <div className="ml-auto flex gap-3">
+              <button type="button" className={BUTTON} onClick={props.onCancel} disabled={props.busy}>
+                Cancel
+              </button>
+              <button type="submit" className={ACCENT_BUTTON} disabled={!password || props.busy}>
+                {props.busy && <Icon name="spinner" className="text-[16px] animate-spin" />}
+                Open
+              </button>
+            </div>
           </div>
         </form>
       </div>

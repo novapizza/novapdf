@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 // Comments (PDF annotations): loading the ones in a file, and the pure logic the
 // overlay and the Marks panel share.
 //
@@ -100,17 +101,29 @@ export function visibleAnnots(list: AnnotInfo[], edits: PageEdits): AnnotInfo[] 
     .map((a) => {
       const c = changed.get(a.index);
       if (!c) return a;
+      const at = c.at;
       return {
         ...a,
         contents: c.contents ?? a.contents,
         date: c.date,
-        rect: c.at ? { ...a.rect, x: c.at.x, y: c.at.y } : a.rect,
+        rect: at ? { ...a.rect, x: at.x, y: at.y } : a.rect,
+        ink: at && a.ink ? { ...a.ink, strokes: shiftStrokes(a.ink.strokes, at.x - a.rect.x, at.y - a.rect.y) } : a.ink,
       };
     });
 }
 
-/** Comments that can be moved: notes (markup stays with its text). */
 export const isNote = (a: NewAnnot | AnnotInfo) => ("kind" in a ? a.kind === "note" : a.subtype === "Text");
+
+/** Comments that can be moved: notes and drawings (markup stays with its text). A
+ *  drawing in the file moves only when its strokes were listed. */
+export const isMovable = (a: NewAnnot | AnnotInfo) =>
+  "kind" in a ? a.kind === "note" || a.kind === "ink" : a.subtype === "Text" || (a.subtype === "Ink" && !!a.ink);
+
+/** Strokes moved by (dx, dy), rounded to 0.01 pt. */
+export function shiftStrokes(strokes: Point[][], dx: number, dy: number): Point[][] {
+  const r = (v: number) => Math.round(v * 100) / 100;
+  return strokes.map((s) => s.map((p) => ({ x: r(p.x + dx), y: r(p.y + dy) })));
+}
 
 /** Has text worth flagging on markup: its own text, or (for one in the file) replies. */
 export function hasComment(a: NewAnnot | AnnotInfo, list: AnnotInfo[] = []): boolean {
@@ -119,11 +132,11 @@ export function hasComment(a: NewAnnot | AnnotInfo, list: AnnotInfo[] = []): boo
 }
 
 /**
- * Edits with comment `ref` moved so its top-left corner is at `at` (clamped onto the
- * page of display size `page`). Returns null for anything but a note, or when it
- * does not move.
+ * Edits with comment `ref` moved so its top-left corner (of `annotBounds` for one made
+ * in the app, of its rect for one in the file) is at `at`, kept on the page of display
+ * size `page`. Returns null for a comment that cannot move, or when it does not move.
  */
-export function moveNote(
+export function moveAnnot(
   edits: PageEdits,
   ref: { kind: "file"; index: number } | { kind: "new"; id: string },
   at: Point,
@@ -131,20 +144,37 @@ export function moveNote(
   existing: AnnotInfo[],
   date: string,
 ): PageEdits | null {
-  const clamp = (v: number, max: number) => Math.round(Math.min(Math.max(0, v), Math.max(0, max)) * 100) / 100;
+  const round = (v: number) => Math.round(v * 100) / 100;
+  const clamp = (v: number, lo: number, hi: number) => round(Math.min(Math.max(lo, v), Math.max(lo, hi)));
   if (ref.kind === "new") {
     const list = edits.annotations ?? [];
     const a = list.find((x) => x.id === ref.id);
-    if (!a || a.kind !== "note") return null;
-    const x = clamp(at.x, page.width - NOTE_SIZE);
-    const y = clamp(at.y, page.height - NOTE_SIZE);
-    if (x === a.x && y === a.y) return null;
-    return { ...edits, annotations: list.map((n) => (n.id === ref.id ? { ...a, x, y } : n)) };
+    if (!a) return null;
+    let moved: NewAnnot;
+    if (a.kind === "note") {
+      const x = clamp(at.x, 0, page.width - NOTE_SIZE);
+      const y = clamp(at.y, 0, page.height - NOTE_SIZE);
+      if (x === a.x && y === a.y) return null;
+      moved = { ...a, x, y };
+    } else if (a.kind === "ink") {
+      // Every point stays on the page (the stroke width may reach past it).
+      const b = annotBounds(a);
+      const pts = a.strokes.flat();
+      const [x0, x1] = [Math.min(...pts.map((p) => p.x)), Math.max(...pts.map((p) => p.x))];
+      const [y0, y1] = [Math.min(...pts.map((p) => p.y)), Math.max(...pts.map((p) => p.y))];
+      const dx = clamp(at.x - b.x, -x0, page.width - x1);
+      const dy = clamp(at.y - b.y, -y0, page.height - y1);
+      if (dx === 0 && dy === 0) return null;
+      moved = { ...a, strokes: shiftStrokes(a.strokes, dx, dy) };
+    } else {
+      return null;
+    }
+    return { ...edits, annotations: list.map((n) => (n.id === ref.id ? moved : n)) };
   }
   const info = visibleAnnots(existing, edits).find((x) => x.index === ref.index);
-  if (!info || !isNote(info)) return null;
-  const x = clamp(at.x, page.width - info.rect.width);
-  const y = clamp(at.y, page.height - info.rect.height);
+  if (!info || !isMovable(info)) return null;
+  const x = clamp(at.x, 0, page.width - info.rect.width);
+  const y = clamp(at.y, 0, page.height - info.rect.height);
   if (x === info.rect.x && y === info.rect.y) return null;
   const prev = (edits.changedAnnots ?? []).find((c) => c.index === ref.index);
   return {
@@ -247,10 +277,13 @@ export function parsePdfDate(s: string): Date | null {
   return Number.isNaN(utc) ? null : new Date(utc);
 }
 
-/** Short, readable date for a comment, or "" when there is none. */
+/** A comment's date as `YYYY-MM-DD HH:MM`, 24-hour, local time (Nova › Type), or ""
+ *  when there is none. */
 export function formatAnnotDate(s: string): string {
   const d = parsePdfDate(s);
-  return d ? d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+  if (!d) return "";
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
 const AUTHOR_KEY = "novapdf.author";
@@ -264,12 +297,28 @@ export function loadAuthor(): string {
   }
 }
 
+const authorListeners = new Set<() => void>();
+let sessionAuthor: string | null = null;
+
 export function saveAuthor(name: string) {
+  sessionAuthor = name;
   try {
     localStorage.setItem(AUTHOR_KEY, name);
   } catch {
     // Storage blocked: the name lasts for this session only.
   }
+  authorListeners.forEach((l) => l());
+}
+
+/** The author name, live: Settings › Comments changes it, the comment tools read it. */
+export function useAuthor(): string {
+  return useSyncExternalStore(
+    (l) => {
+      authorListeners.add(l);
+      return () => authorListeners.delete(l);
+    },
+    () => sessionAuthor ?? loadAuthor(),
+  );
 }
 
 /** Label for a comment kind in the UI. */

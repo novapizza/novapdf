@@ -89,7 +89,7 @@ fn files_opened_before_setup_are_held_and_queued_once_setup_runs() {
     queue_launch_and_notify(handle, Vec::new());
 
     // What setup does once AppState exists.
-    handle.manage(AppState::new(Pool::new(None).unwrap(), None));
+    handle.manage(AppState::new(Pool::new(None).unwrap(), None, None));
     let held = handle.state::<EarlyLaunch>().take();
     assert_eq!(held, vec![a.clone()], "the early file was kept, not dropped");
     assert!(handle.state::<AppState>().queue_launch(held));

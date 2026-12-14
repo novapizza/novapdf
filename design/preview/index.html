@@ -1,0 +1,19 @@
+<!doctype html>
+<!-- The real UI with a faked backend (mock.ts), for the restyle's audit and
+     screenshots in a plain browser. Open through the Vite dev server:
+     http://localhost:1420/design/preview/index.html?docs=1 -->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NovaQuire preview</title>
+    <script src="/theme-boot.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import "./mock.ts";
+      await import("/src/main.tsx");
+    </script>
+  </body>
+</html>

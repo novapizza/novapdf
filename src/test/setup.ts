@@ -3,10 +3,13 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 import { tauriMock } from "./tauri";
+import { clearWatermarkScans } from "../lib/watermarkScan";
 
 afterEach(() => {
   cleanup();
   tauriMock.reset();
+  // The shared watermark scans are kept per document id, which tests reuse.
+  clearWatermarkScans();
   // Persisted UI preferences (theme, sidebar) must not leak between tests.
   localStorage.clear();
 });

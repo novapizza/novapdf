@@ -3,9 +3,11 @@ import type {
   CompressLevel,
   DocId,
   FontSpec,
+  HomeView,
   LayoutResult,
   OpenOutcome,
   Outline,
+  MenuState,
   RecentView,
   PageAnnots,
   PageEdits,
@@ -18,11 +20,23 @@ import type {
 } from "./types";
 import { editsAreEmpty } from "./types";
 
+export interface CoverRequest {
+  id: number;
+  /** Kept for the caller's cache key; not sent. */
+  stamp: string;
+  pageIndex: number;
+  width: number;
+  /** The user is flipping through pages: keep the file loaded. */
+  hold: boolean;
+}
+
 export interface SaveOutcome {
   path: string;
   warnings: string[];
   /** The saved file needs a password to open. */
   protected?: boolean;
+  /** The pages came from files with different passwords (a warning says which one). */
+  mixedPasswords?: boolean;
   /** Size of the saved file, in bytes. */
   size: number;
   /** For a compressed save: the size of the source files together, in bytes. */
@@ -61,6 +75,8 @@ export const api = {
   clearRecent: () => invoke<RecentView>("clear_recent"),
   /** Off also clears the list. */
   setRecentEnabled: (enabled: boolean) => invoke<RecentView>("set_recent_enabled", { enabled }),
+  /** Which File and View menu items can run (macOS menu bar; a no-op elsewhere). */
+  setMenuState: (state: MenuState) => invoke<void>("set_menu_state", { state }),
 
   /** Opens a file that needs a password, by the id its open outcome gave. */
   unlockFile: (lockedId: number, password: string) => invoke<OpenOutcome>("unlock_file", { lockedId, password }),
@@ -73,11 +89,26 @@ export const api = {
     return new Blob([bytes], { type: req.format === "png" ? "image/png" : "image/jpeg" });
   },
 
+  listHome: () => invoke<HomeView>("list_home"),
+  setHomeRecent: () => invoke<HomeView>("set_home_recent"),
+  chooseHomeFolder: () => invoke<HomeView | null>("choose_home_folder"),
+  openHome: (id: number) => invoke<OpenOutcome>("open_home", { id }),
+  releaseCoverHold: () => invoke<void>("release_cover_hold"),
+
+  /** The reply is a little-endian u32 page count, then the JPEG. */
+  async renderCover(req: CoverRequest): Promise<{ blob: Blob; pages: number }> {
+    const { id, pageIndex, width, hold } = req;
+    const bytes = await invoke<ArrayBuffer>("render_cover", { args: { id, pageIndex, width, hold } });
+    const pages = new DataView(bytes).getUint32(0, true);
+    return { blob: new Blob([bytes.slice(4)], { type: "image/jpeg" }), pages };
+  },
+
   extractPage: (docId: DocId, pageIndex: number) =>
     invoke<PageText>("extract_page", { docId, pageIndex }),
 
-  findWatermarks: (docId: DocId, text: string | null) =>
-    invoke<WatermarkScan>("find_watermarks", { docId, text }),
+  /** Watermarks on pages `first .. first + count` (at most 50), on a thumbnail worker. */
+  findWatermarks: (docId: DocId, text: string | null, first: number, count: number) =>
+    invoke<WatermarkScan>("find_watermarks", { docId, text, first, count }),
 
   /** Comments in the file on pages `first .. first + count` (at most 50). May return
    *  fewer pages than asked when the text is large: ask again from the next page. */
@@ -110,8 +141,6 @@ export const api = {
 
   listFonts: () => invoke<string[]>("list_fonts"),
 
-  /** The running app's version (Tauri's app plugin, allowed by `core:default`). */
-  appVersion: () => invoke<string>("plugin:app|version"),
   checkUpdate: () => invoke<UpdateStatus>("check_update"),
   /** Downloads the update the last check found; it installs when the app quits. */
   downloadUpdate: () => invoke<void>("download_update"),
@@ -124,5 +153,5 @@ export const api = {
 export function errorMessage(e: unknown): string {
   if (typeof e === "string") return e;
   if (e instanceof Error) return e.message;
-  return "Something went wrong.";
+  return "No details";
 }

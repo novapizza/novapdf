@@ -17,7 +17,7 @@ export function loadAutoUpdate(): boolean {
 
 /**
  * Whether updates download in the background and install when the app quits.
- * Off means the user checks and installs from the command palette. Persisted.
+ * Off means the user checks and installs from Settings › About or Commands. Persisted.
  */
 export function useAutoUpdate(): [boolean, (v: boolean) => void] {
   const [auto, setAuto] = useState<boolean>(loadAutoUpdate);

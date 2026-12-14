@@ -1,0 +1,36 @@
+/* Edit view: rules Tailwind classes cannot express. */
+
+/* Nova's slider (Nova › Buttons and controls › Sliders): the range input
+   lies over a drawn track (WatermarkDialog's Slider). The input itself is
+   see-through; only its 14px white knob with a line-strong edge shows. */
+.nova-range {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  margin: 0;
+}
+.nova-range::-webkit-slider-runnable-track {
+  height: 14px;
+  background: transparent;
+}
+.nova-range::-moz-range-track {
+  height: 14px;
+  background: transparent;
+}
+.nova-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--color-on-accent);
+  border: 1px solid var(--color-line-strong);
+}
+.nova-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  box-sizing: border-box;
+  border-radius: 9999px;
+  background: var(--color-on-accent);
+  border: 1px solid var(--color-line-strong);
+}

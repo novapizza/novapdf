@@ -18,7 +18,7 @@ const req = (extra: Partial<RenderRequest> = {}): RenderRequest => ({
 
 describe("api", () => {
   it("passes command names and argument names the Rust side expects", async () => {
-    for (const cmd of ["open_with_dialog", "open_dropped", "word_import_available", "pick_word_files", "import_word", "take_launch_files", "close_document", "extract_page", "find_watermarks", "save_with_dialog", "layout_text", "list_fonts", "get_outline", "plugin:app|version", "check_update", "download_update", "discard_update", "install_update"]) {
+    for (const cmd of ["open_with_dialog", "open_dropped", "word_import_available", "pick_word_files", "import_word", "take_launch_files", "close_document", "extract_page", "find_watermarks", "save_with_dialog", "layout_text", "list_fonts", "get_outline", "check_update", "download_update", "discard_update", "install_update", "set_menu_state", "list_home", "set_home_recent", "choose_home_folder", "open_home", "release_cover_hold"]) {
       tauriMock.handle(cmd, () => "ok");
     }
     await api.openWithDialog();
@@ -29,20 +29,25 @@ describe("api", () => {
     await api.takeLaunchFiles();
     await api.closeDocument(3);
     await api.extractPage(3, 4);
-    await api.findWatermarks(3, "DRAFT");
+    await api.findWatermarks(3, "DRAFT", 20, 20);
     await api.listFonts();
     await api.outline(3);
     const font = { family: "Helvetica", bold: false, italic: false };
     await api.layoutText({ text: "hi", font, size: 12, width: 100 });
     const save = { pages: [], watermark: null, sanitize: true, suggestedName: "x.pdf" };
     await api.saveWithDialog(save);
-    await api.appVersion();
     await api.checkUpdate();
     await api.downloadUpdate();
     await api.discardUpdate();
     await api.installUpdate();
+    const menu = { hasTab: true, canSave: false, modal: false, view: "grid" as const };
+    await api.setMenuState(menu);
+    await api.listHome();
+    await api.setHomeRecent();
+    await api.chooseHomeFolder();
+    await api.openHome(5);
+    await api.releaseCoverHold();
 
-    expect(tauriMock.calls("plugin:app|version")).toHaveLength(1);
     expect(tauriMock.calls("check_update")).toHaveLength(1);
     expect(tauriMock.calls("download_update")).toHaveLength(1);
     expect(tauriMock.calls("discard_update")).toHaveLength(1);
@@ -55,9 +60,24 @@ describe("api", () => {
     expect(tauriMock.calls("close_document")).toEqual([{ docId: 3 }]);
     expect(tauriMock.calls("extract_page")).toEqual([{ docId: 3, pageIndex: 4 }]);
     expect(tauriMock.calls("get_outline")).toEqual([{ docId: 3 }]);
-    expect(tauriMock.calls("find_watermarks")).toEqual([{ docId: 3, text: "DRAFT" }]);
+    expect(tauriMock.calls("find_watermarks")).toEqual([{ docId: 3, text: "DRAFT", first: 20, count: 20 }]);
     expect(tauriMock.calls("layout_text")).toEqual([{ args: { text: "hi", font, size: 12, width: 100 } }]);
     expect(tauriMock.calls("save_with_dialog")).toEqual([{ args: save }]);
+    expect(tauriMock.calls("set_menu_state")).toEqual([{ state: menu }]);
+    expect(tauriMock.calls("list_home")).toEqual([{}]);
+    expect(tauriMock.calls("set_home_recent")).toEqual([{}]);
+    expect(tauriMock.calls("choose_home_folder")).toEqual([{}]);
+    expect(tauriMock.calls("open_home")).toEqual([{ id: 5 }]);
+    expect(tauriMock.calls("release_cover_hold")).toEqual([{}]);
+  });
+
+  it("renderCover reads the page count before the image", async () => {
+    tauriMock.handle("render_cover", () => new Uint8Array([7, 0, 0, 0, 0xff, 0xd8, 0xff, 1]).buffer);
+    const { blob, pages } = await api.renderCover({ id: 3, stamp: "s", pageIndex: 0, width: 180, hold: false });
+    expect(pages).toBe(7);
+    expect(blob.type).toBe("image/jpeg");
+    expect(blob.size).toBe(4);
+    expect(tauriMock.calls("render_cover")[0]).toEqual({ args: { id: 3, pageIndex: 0, width: 180, hold: false } });
   });
 
   it("renderPage drops empty edits and wraps bytes in a typed Blob", async () => {
@@ -78,7 +98,7 @@ describe("errorMessage", () => {
   it("reads strings, Errors and falls back otherwise", () => {
     expect(errorMessage("boom")).toBe("boom");
     expect(errorMessage(new Error("bad"))).toBe("bad");
-    expect(errorMessage({ code: 1 })).toBe("Something went wrong.");
+    expect(errorMessage({ code: 1 })).toBe("No details");
   });
 });
 

@@ -3,11 +3,17 @@ import { baseName, convertedNotice, isWordFile, runsByKind } from "./converted";
 
 describe("convertedNotice", () => {
   it("says the file was converted", () => {
-    expect(convertedNotice("a.docx", [])).toBe("a.docx was converted from Word. The layout may differ a little from Word's.");
+    expect(convertedNotice("a.docx", [])).toEqual({
+      message: "Converted a.docx from Word",
+      detail: "The layout may differ a little from Word's",
+      kind: "info",
+    });
   });
 
-  it("names the fonts that were replaced", () => {
-    expect(convertedNotice("a.docx", ["Calibri", "Cambria"])).toMatch(/were replaced: Calibri, Cambria\.$/);
+  it("names the fonts that were replaced, as a warning", () => {
+    const n = convertedNotice("a.docx", ["Calibri", "Cambria"]);
+    expect(n.kind).toBe("warning");
+    expect(n.detail).toMatch(/were replaced: Calibri, Cambria$/);
   });
 });
 

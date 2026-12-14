@@ -8,6 +8,9 @@
 //   NOVAPDF_DEV_PICK     A text file of paths (one per line) that Open and Merge
 //                        "pick" instead of showing the native dialog. `app.pick()`
 //                        writes it before each pick.
+//   NOVAPDF_DEV_PICK_FOLDER  A text file whose first line is the folder the "choose a Home
+//                        folder" dialog returns; empty means cancel. `app.pickFolder()`
+//                        writes it before each choice.
 //   NOVAPDF_DEV_MULTI_INSTANCE  Turns off the one-app-at-a-time lock, so a test can
 //                        open a second app to check a save. Set unless `singleInstance`.
 import { test as base, chromium, expect, type Browser, type Page } from "@playwright/test";
@@ -39,6 +42,8 @@ export interface App {
   dragHover(over: boolean): Promise<void>;
   /** Sets the files the next Open or Merge dialog returns. */
   pick(paths: string[]): void;
+  /** Sets the folder the next Home folder dialog returns (null: the user cancels). */
+  pickFolder(dir: string | null): void;
   close(): Promise<void>;
 }
 
@@ -77,11 +82,14 @@ export async function launchApp(opts: AppOptions = {}): Promise<App> {
   const profile = mkdtempSync(join(WORK_DIR, "profile-"));
   const pickFile = join(profile, "pick.txt");
   writeFileSync(pickFile, "");
+  const folderFile = join(profile, "folder.txt");
+  writeFileSync(folderFile, "");
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     NOVAPDF_DEV_OPEN: (opts.grants ?? []).join(";"),
     NOVAPDF_DEV_SAVE_TO: opts.saveTo ?? "",
     NOVAPDF_DEV_PICK: pickFile,
+    NOVAPDF_DEV_PICK_FOLDER: folderFile,
     NOVAPDF_DEV_MULTI_INSTANCE: opts.singleInstance ? "" : "1",
     NOVAPDF_DEV_DATA_DIR: opts.dataDir ?? profile,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
@@ -128,6 +136,9 @@ export async function launchApp(opts: AppOptions = {}): Promise<App> {
       pick(paths) {
         writeFileSync(pickFile, paths.join("\n"));
       },
+      pickFolder(dir) {
+        writeFileSync(folderFile, dir ?? "");
+      },
     };
   } catch (e) {
     await close();
@@ -160,11 +171,43 @@ export const test = base.extend<{ appOptions: AppOptions; app: App }>({
 });
 export { expect };
 
-/** Status-bar text, e.g. "Page 1 of 3". */
-export const statusBar = (page: Page) => page.locator("footer.status");
+/** A document's tab, by file name. Opening a file shows its tab, and no toast. */
+export const docTab = (page: Page, name: string) =>
+  page.getByRole("tablist", { name: "Open documents" }).getByRole("tab").filter({ hasText: name });
+/** A card on the Home page, by file name. */
+export const homeCard = (page: Page, name: string) =>
+  page.getByRole("list", { name: "Home" }).getByRole("button", { name, exact: true });
 /** Toast messages. */
 export const toast = (page: Page, text: string | RegExp) => page.locator(".toast", { hasText: text });
 
-/** Switches the view with the Read | Organize | Edit control in the top bar. */
-export const showView = (page: Page, name: "Read" | "Organize" | "Edit") =>
-  page.getByRole("radiogroup", { name: "View" }).getByRole("radio", { name }).click();
+/** Switches the view with the Edit | Organize control in the top bar. */
+export const showView = (page: Page, name: "Edit" | "Organize") =>
+  page.getByRole("group", { name: "View" }).getByRole("button", { name }).click();
+
+/** The document's floating bar. */
+export const docBar = (page: Page) => page.getByRole("toolbar", { name: "Document tools" });
+/** The sidebar (Pages | Outline | Comments), always shown. */
+export async function sidebar(page: Page) {
+  const panel = page.getByRole("complementary", { name: "Pages" });
+  await expect(panel).toBeVisible();
+  return panel;
+}
+/** Organize's floating bar. */
+export const pageBar = (page: Page) => page.getByRole("toolbar", { name: "Page tools" });
+/** The page field in the document bar's page group. Its tooltip (`data-tip`)
+ *  says "Page 1 of 3, A4 Portrait": the status bar's page line and paper size. */
+export const pageField = (page: Page) =>
+  docBar(page)
+    .getByRole("group", { name: "Page" })
+    .locator("[data-tip]", { has: page.getByRole("textbox", { name: "Page number" }) });
+/** Organize's page cards. */
+export const pageCards = (page: Page) => page.locator(".thumb[data-id]");
+/** Organize's Delete button while pages are selected ("Delete 3 pages"), the one on show
+ *  (not the bar's hidden measuring copy). Its name carries the selection count. */
+export const deleteSelected = (page: Page) =>
+  pageBar(page).getByRole("button", { name: /^Delete \d+ pages?$/ }).filter({ visible: true });
+/** The unsaved dot on the tab in front. */
+export const unsavedDot = (page: Page) =>
+  page.getByRole("tablist", { name: "Open documents" }).getByRole("tab", { selected: true }).getByRole("img", { name: "Unsaved" });
+/** Picks a tool in the document bar ("Pointer", "Add text", "Highlight", "Note", "Draw"). */
+export const pickTool = (page: Page, name: string) => docBar(page).getByRole("button", { name, exact: true }).click();

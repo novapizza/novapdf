@@ -1,23 +1,33 @@
-import { Icon } from "./Icon";
+import type { ReactNode } from "react";
+import { ToastBox, ToastSlot, useLeaving } from "./nova/Toast";
+import { useToast } from "../lib/nova/toast";
 
-export interface Toast {
-  id: number;
-  message: string;
-  kind: "info" | "error";
-}
-
-export function Toasts(props: { toasts: Toast[]; onDismiss: (id: number) => void }) {
+/** The main window's toasts (Nova › Toasts): the kit's ToastHost, with the `toast`
+ *  class and the kind on each toast for the tests. Centred 8px under the lowest
+ *  docked bar, `top` px down: the tab bar's bottom (94px) normally, the top bar's
+ *  (53px) while Settings hides the tab bar (Jasper, 2026-12-14). First `children`
+ *  (the update toast), then the one current toast (lib/nova/toast.ts), 8px apart. */
+export function Toasts({ children, top = 94 }: { children?: ReactNode; top?: number }) {
+  const { shown: t, leaving } = useLeaving(useToast(), (x) => x.id);
   return (
-    <div className="toasts" aria-live="polite">
-      {props.toasts.map((t) => (
-        <div key={t.id} className={`toast ${t.kind}`} role={t.kind === "error" ? "alert" : undefined} onClick={() => props.onDismiss(t.id)}>
-          <span className="toast-text">{t.message}</span>
-          {/* The click on the toast itself dismisses too; the button is for the keyboard. */}
-          <button className="ghost icon-btn toast-close" aria-label="Dismiss">
-            <Icon name="x" size={14} />
-          </button>
-        </div>
-      ))}
+    <div className="toast-host fixed inset-x-0 z-[80] pt-2 pb-3 overflow-hidden flex flex-col items-center gap-2 pointer-events-none" style={{ top }}>
+      {children}
+      {t && (
+        <ToastSlot key={t.id} leaving={leaving}>
+          <div className={`toast ${t.kind}`}>
+            <ToastBox
+              kind={t.kind}
+              icon={t.icon}
+              message={t.message}
+              detail={t.detail}
+              action={t.action}
+              onClose={t.onClose}
+              closeLabel={t.closeLabel}
+              closeAria={t.closeAria}
+            />
+          </div>
+        </ToastSlot>
+      )}
     </div>
   );
 }

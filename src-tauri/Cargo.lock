@@ -2680,6 +2680,7 @@ dependencies = [
  "image",
  "libc",
  "lopdf",
+ "objc2-app-kit",
  "pdfium-render",
  "roxmltree 0.21.2",
  "serde",

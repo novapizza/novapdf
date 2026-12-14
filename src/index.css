@@ -1,0 +1,339 @@
+@import "tailwindcss" source(none);
+@source "./";
+@import "@fontsource-variable/manrope/wght.css";
+/* Per-area rules Tailwind can't write (page overlays, drawn layers). */
+@import "./styles/document.css";
+@import "./styles/edit.css";
+@import "./styles/print.css";
+
+/* NovaQuire's base (Nova Style Guide; design/STYLEGUIDE.md). Copied from
+   NovaCirrus's src/styles.css on 2026-12-11 (itself Lumia's src/index.css).
+   Fonts are self-hosted: the CSP allows only 'self'. */
+
+/* Colour roles: Nova › Colour. Components use only these roles (bg-toolbar,
+   text-fg-secondary, border-line, bg-accent…), never raw colours, so both
+   themes come from the two blocks below. Dark is the default; html.light
+   switches (hooks/use-theme.ts). lib/nova/theme-colors.ts holds a copy for
+   the custom-theme maths; theme-colors.test.ts keeps the two equal. */
+@theme {
+  /* Layers, highest first: elevated, toolbar, content. */
+  --color-background: #131313;
+  --color-content: #0e0e0e;
+  --color-toolbar: #151515;
+  --color-elevated: #1d1d1d;
+  --color-toolbar-hover: #212121;
+  --color-elevated-hover: #282828;
+  --color-hover-overlay: rgba(255, 255, 255, 0.05);
+  --color-scrim: rgba(8, 8, 8, 0.72);
+
+  /* Lines stay see-through so they blend with the fill under them. */
+  --color-line-subtle: rgba(231, 231, 231, 0.07);
+  --color-line: rgba(231, 231, 231, 0.12);
+  --color-line-strong: rgba(231, 231, 231, 0.22);
+
+  /* Text and icons */
+  --color-fg: #e7e7e7;
+  --color-fg-secondary: #b4b4b4;
+  --color-fg-tertiary: #888888;
+  --color-fg-disabled: #535353;
+  --color-fg-faint: #464646;
+
+  /* Accent: one value in both themes, white on it. */
+  --color-accent: #7440d5;
+  --color-accent-hover: #6931c8;
+  --color-accent-text: var(--color-accent);
+  --color-accent-text-hover: oklch(0.64 0.2 293.5);
+  --color-focus: var(--color-accent);
+  --color-on-accent: #ffffff;
+
+  /* Tooltips: dark in both themes. */
+  --color-tooltip: #1d1d1d;
+  --color-tooltip-ring: #343434;
+  --color-on-tooltip: #ffffff;
+
+  /* Status */
+  --color-danger: #db232f;
+  --color-danger-hover: #c91927;
+  --color-on-danger: #ffffff;
+  --color-danger-subtle: #371210;
+  --color-danger-text: #e84b50;
+  --color-danger-text-hover: oklch(0.754 0.154 22.8);
+  --color-warning-subtle: #421e00;
+  --color-warning-text: #e67a2a;
+  --color-warning-text-hover: oklch(0.81 0.122 52.1);
+  --color-warning-line: #421e00;
+  --color-success-subtle: #002712;
+  --color-success-text: #6dd797;
+
+  --font-body: "Manrope Variable", "Manrope", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+
+  /* Radii: Tailwind's scale, capped below the window's corner. */
+  --radius-3xl: 1rem;
+
+  /* No shadows (Nova › Lines and depth): Tailwind's shadow scale is gone,
+     so a stray shadow-* class draws nothing. */
+  --shadow-*: initial;
+  --drop-shadow-*: initial;
+}
+
+html.light {
+  --color-background: #f5f5f5;
+  --color-content: #f0f0f0;
+  --color-toolbar: #f7f7f7;
+  --color-elevated: #ffffff;
+  --color-toolbar-hover: #ececec;
+  --color-elevated-hover: #f4f4f4;
+  --color-hover-overlay: rgba(0, 0, 0, 0.045);
+  --color-scrim: rgba(29, 29, 29, 0.45);
+
+  --color-line-subtle: rgba(29, 29, 29, 0.1);
+  --color-line: rgba(29, 29, 29, 0.14);
+  --color-line-strong: rgba(29, 29, 29, 0.22);
+
+  --color-fg: #1d1d1d;
+  --color-fg-secondary: #575757;
+  --color-fg-tertiary: #6a6a6a;
+  --color-fg-disabled: #b1b1b1;
+  --color-fg-faint: #c1c1c1;
+
+  --color-accent-text-hover: oklch(0.4 0.21 293.5);
+
+  --color-danger: #d41828;
+  --color-danger-hover: #c3001f;
+  --color-danger-subtle: #ffecea;
+  --color-danger-text: #c21725;
+  --color-danger-text-hover: oklch(0.401 0.2 25);
+  --color-warning-subtle: #ffead9;
+  --color-warning-text: #b95a00;
+  --color-warning-text-hover: oklch(0.453 0.147 52.4);
+  --color-warning-line: #e4c9b5;
+  --color-success-subtle: #e0f9e7;
+  --color-success-text: #007742;
+}
+
+/* Values that aren't colour roles, per theme. */
+:root {
+  --selection-ring: 1px;
+  --tag-mix: 20%;
+  --toggle-knob-off: var(--color-fg-secondary);
+  --toggle-knob-off-hover: var(--color-fg);
+}
+html.light {
+  --selection-ring: 1.5px;
+  --tag-mix: 12%;
+  --toggle-knob-off: var(--color-fg-tertiary);
+  --toggle-knob-off-hover: var(--color-fg-secondary);
+}
+
+/* Native widgets (selects, scroll bars) in the app's theme. */
+html {
+  color-scheme: dark;
+}
+html.light {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-body);
+  font-size: 12px;
+  background: var(--color-background);
+  color: var(--color-fg);
+  /* WebKit (the macOS app) still reads only the prefixed property. */
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+select option {
+  background-color: var(--color-elevated);
+  color: var(--color-fg);
+}
+
+@layer base {
+  /* The arrow on every control (Nova › Tooltips and cursors); a link to a
+     web page opts into the pointing hand with cursor-pointer. */
+  a,
+  button,
+  [role="button"],
+  select,
+  summary,
+  label,
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="color"],
+  input[type="range"] {
+    cursor: default;
+  }
+  a,
+  img {
+    -webkit-user-drag: none;
+  }
+
+  /* Keyboard focus: one ring for every control, drawn inside its edge. */
+  :focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: -2px;
+  }
+  /* A select opened with the mouse shows no ring (hooks/use-native-focus.ts marks it). */
+  select[data-mouse-focus]:focus-visible {
+    outline: none;
+  }
+
+  /* Text fields take a selection (Nova › Type). */
+  input,
+  textarea,
+  [contenteditable="true"] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+}
+
+/* System scroll bars (Nova › Scrolling): no ::-webkit-scrollbar styling, so
+   macOS keeps its overlay bar. Only the thumb colour. */
+html {
+  scrollbar-color: var(--color-line) transparent;
+}
+
+/* Icons (components/nova/Icon.tsx): one line width in screen pixels at
+   every size. 1px at 14 / 16 / 20px, 1.25px at 24px, plus 0.35px for dark
+   icons on light grounds. */
+:root {
+  --icon-stroke: 1.25px;
+  --icon-stroke-sm: 1px;
+  --icon-stroke-boost: 0.35px;
+  --icon-stroke-dark-ink: calc(var(--icon-stroke) + var(--icon-stroke-boost));
+  --icon-stroke-sm-dark-ink: calc(var(--icon-stroke-sm) + var(--icon-stroke-boost));
+}
+.icon {
+  stroke-width: var(--icon-line, var(--icon-stroke));
+}
+.icon:is(.text-\[14px\], .text-\[16px\], .text-\[20px\]) {
+  stroke-width: var(--icon-line-sm, var(--icon-stroke-sm));
+}
+.icon * {
+  vector-effect: non-scaling-stroke;
+}
+html.light {
+  --icon-line: var(--icon-stroke-dark-ink);
+  --icon-line-sm: var(--icon-stroke-sm-dark-ink);
+}
+html.light :is(.text-on-accent, .text-on-danger, .text-white) {
+  --icon-line: var(--icon-stroke);
+  --icon-line-sm: var(--icon-stroke-sm);
+}
+
+/* Bar edges (Nova › Lines and depth): a 1px line inside the bar that stops
+   1px short of each side, so it never stacks on the window's own outline. */
+.edge-b,
+.edge-t {
+  background-image: linear-gradient(var(--color-line), var(--color-line));
+  background-size: calc(100% - 2px) 1px;
+  background-repeat: no-repeat;
+}
+.edge-b {
+  background-position: center bottom;
+}
+.edge-t {
+  background-position: center top;
+}
+
+/* Window drag regions: bars and page headers move the window; controls
+   inside stay clickable. Tauri reads data-tauri-drag-region; this class
+   covers WebKit's own region on macOS. */
+.app-drag {
+  -webkit-app-region: drag;
+}
+.app-drag :is(button, a, input, select, textarea, label, [role="button"], [role="tab"]) {
+  -webkit-app-region: no-drag;
+}
+
+/* A row's hover layer, inside its edge, instant. It goes while the pointer
+   is on one of the row's buttons, so only the button shows a hover. */
+.hover-overlay {
+  position: relative;
+}
+.hover-overlay:not(:disabled):not([aria-disabled="true"]):hover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 7px;
+  background: var(--color-hover-overlay);
+  pointer-events: none;
+}
+.hover-overlay-md::after {
+  border-radius: 5px !important;
+}
+.hover-overlay-square::after {
+  border-radius: 0 !important;
+}
+.hover-overlay:has(button:hover)::after {
+  content: none !important;
+}
+
+/* Motion: only Nova's list (toasts, the segmented pill, the toggle knob),
+   all off under reduced motion. Spinners spin. */
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(calc(-100% - 8px));
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.toast-in {
+  animation: toast-in 200ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+@keyframes toast-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+.toast-out {
+  animation: toast-out 300ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+.segmented-pill-slide {
+  transition:
+    transform 160ms cubic-bezier(0.2, 0, 0, 1),
+    width 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+.segmented-clip-slide {
+  transition: clip-path 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast-in,
+  .toast-out {
+    animation: none;
+  }
+  .segmented-pill-slide,
+  .segmented-clip-slide {
+    transition: none;
+  }
+}
+
+/* A meter (the link editor's line budget): Nova's slider track without its
+   knob, 4px line-strong, the filled part in its colour, no motion. */
+.meter {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--color-line-strong);
+  overflow: hidden;
+}
+.meter > span {
+  display: block;
+  height: 100%;
+  border-radius: 9999px;
+}

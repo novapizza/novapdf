@@ -13,7 +13,7 @@ test("Check for updates reports that a development build can't update itself", a
   // Nothing was found, so there is nothing to install.
   await page.keyboard.press("Control+k");
   await page.getByRole("textbox", { name: "Search commands" }).fill("install novaquire");
-  await expect(page.getByRole("option", { name: /Install NovaQuire update/ })).toHaveAttribute("aria-disabled", "true");
+  await expect(page.getByRole("option", { name: /Install NovaQuire update/ })).toHaveCount(0);
 });
 
 test("automatic updates can be turned off and on from the palette", async ({ app }) => {
@@ -25,7 +25,7 @@ test("automatic updates can be turned off and on from the palette", async ({ app
   };
   // On by default.
   await run("turn off automatic updates");
-  await expect(page.getByText(/Automatic updates are off/)).toBeVisible();
+  await expect(page.getByText("Automatic updates turned off")).toBeVisible();
   await run("turn on automatic updates");
-  await expect(page.getByText(/Automatic updates are on/)).toBeVisible();
+  await expect(page.getByText("Automatic updates turned on")).toBeVisible();
 });

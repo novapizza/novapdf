@@ -220,7 +220,7 @@ fn doc_ids_per_request() {
     };
     assert_eq!(render.doc_ids(), [4]);
     assert_eq!(Request::Extract { doc_id: 5, page_index: 1 }.doc_ids(), [5]);
-    assert_eq!(Request::FindWatermarks { doc_id: 6, text: None }.doc_ids(), [6]);
+    assert_eq!(Request::FindWatermarks { doc_id: 6, text: None, first: 0, count: 1 }.doc_ids(), [6]);
     assert_eq!(Request::Annotations { doc_id: 7, first: 0, count: 1 }.doc_ids(), [7]);
     assert_eq!(Request::TextChars { doc_id: 8, page_index: 0 }.doc_ids(), [8]);
     assert_eq!(Request::Outline { doc_id: 9 }.doc_ids(), [9]);
@@ -615,16 +615,30 @@ fn results_serialize_with_ts_field_names() {
     assert_eq!(keys, ["bounds", "objectIndex", "rotated", "text", "transparent", "watermarkMark"]);
 
     let scan = WatermarkScan {
-        pages: vec![PageWatermarks { page_index: 1, objects: vec![2], annots: vec![] }],
+        pages: vec![PageWatermarks { page_index: 1, objects: vec![2], text: vec![5], annots: vec![], candidates: vec![] }],
         marked_objects: 1,
         annotations: 0,
         matching_text: 0,
     };
     assert_eq!(
         serde_json::to_value(&scan).unwrap(),
-        json!({"pages": [{"pageIndex": 1, "objects": [2], "annots": []}],
+        json!({"pages": [{"pageIndex": 1, "objects": [2], "text": [5], "annots": []}],
                "markedObjects": 1, "annotations": 0, "matchingText": 0})
     );
+    // Candidates are left out when there are none, and read as none when absent.
+    let page = PageWatermarks {
+        page_index: 0,
+        candidates: vec![WatermarkCandidate { object: 3, key: "draft".into(), lone: true }],
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&page).unwrap(),
+        json!({"pageIndex": 0, "objects": [], "text": [], "annots": [],
+               "candidates": [{"object": 3, "key": "draft", "lone": true}]})
+    );
+    let back: PageWatermarks =
+        serde_json::from_value(json!({"pageIndex": 0, "objects": [], "text": [], "annots": []})).unwrap();
+    assert!(back.candidates.is_empty());
     assert_eq!(serde_json::to_value(LayoutResult { line_starts: vec![0, 7] }).unwrap(), json!({"lineStarts": [0, 7]}));
     assert_eq!(serde_json::to_value(PageInfo { width: 1.0, height: 2.0 }).unwrap(), json!({"width": 1.0, "height": 2.0}));
 }
@@ -644,8 +658,8 @@ fn request_tags_use_op_names() {
         (Request::Close { doc_id: 2 }, json!({"op": "close", "docId": 2})),
         (Request::Extract { doc_id: 3, page_index: 4 }, json!({"op": "extract", "docId": 3, "pageIndex": 4})),
         (
-            Request::FindWatermarks { doc_id: 5, text: Some("x".into()) },
-            json!({"op": "findWatermarks", "docId": 5, "text": "x"}),
+            Request::FindWatermarks { doc_id: 5, text: Some("x".into()), first: 20, count: 20 },
+            json!({"op": "findWatermarks", "docId": 5, "text": "x", "first": 20, "count": 20}),
         ),
     ];
     for (req, expected) in cases {
@@ -702,6 +716,74 @@ fn response_tag_is_status() {
     assert!(matches!(fallback, Response::Err { message } if message == "encode"));
 }
 
+// ---------- Listed comments ----------
+
+fn listed_ink(strokes: Vec<Vec<Point>>) -> PageAnnots {
+    let ink = InkInfo { strokes, width: 2.0, opacity: 1.0 };
+    let a = AnnotInfo {
+        index: 0,
+        subtype: "Ink".into(),
+        rect: Rect { x: 0.0, y: 0.0, width: 10.0, height: 10.0 },
+        contents: String::new(),
+        truncated: false,
+        author: String::new(),
+        date: String::new(),
+        color: None,
+        popup: None,
+        in_reply_to: None,
+        ink: Some(ink),
+    };
+    PageAnnots { page_index: 0, annots: vec![a], more: 0 }
+}
+
+#[test]
+fn listed_ink_is_checked() {
+    let p = |x: f32, y: f32| Point { x, y };
+    let ok = listed_ink(vec![vec![p(1.0, 2.0), p(3.0, 4.0)]]);
+    assert!(ok.validate().is_ok());
+    // Without strokes (any subtype) nothing is checked beyond the count.
+    let mut plain = ok.clone();
+    plain.annots[0].ink = None;
+    assert!(plain.validate().is_ok());
+    assert!(listed_ink(vec![]).validate().is_err());
+    assert!(listed_ink(vec![vec![]]).validate().is_err());
+    assert!(listed_ink(vec![vec![p(f32::NAN, 0.0)]]).validate().is_err());
+    assert!(listed_ink(vec![vec![p(0.0, 1e9)]]).validate().is_err());
+    assert!(listed_ink(vec![vec![p(0.0, 0.0)]; MAX_INK_STROKES + 1]).validate().is_err());
+    assert!(listed_ink(vec![vec![p(0.0, 0.0); MAX_INK_POINTS + 1]]).validate().is_err());
+    let bad_width = |w: f32| {
+        let mut x = ok.clone();
+        x.annots[0].ink.as_mut().unwrap().width = w;
+        x.validate().is_err()
+    };
+    assert!(bad_width(f32::INFINITY) && bad_width(-1.0) && bad_width(201.0) && !bad_width(0.0));
+    let mut see_through = ok.clone();
+    see_through.annots[0].ink.as_mut().unwrap().opacity = 1.5;
+    assert!(see_through.validate().is_err());
+    // Each drawing within its cap, but too many points on the page.
+    let mut page = listed_ink(vec![vec![p(0.0, 0.0); MAX_INK_POINTS]]);
+    let one = page.annots[0].clone();
+    page.annots = vec![one; MAX_PAGE_INK_POINTS / MAX_INK_POINTS + 1];
+    assert!(page.validate().is_err());
+    let mut crowded = ok.clone();
+    crowded.annots = vec![plain.annots[0].clone(); MAX_ANNOTS_PER_PAGE + 1];
+    assert!(crowded.validate().is_err());
+}
+
+#[test]
+fn listed_ink_uses_the_ui_json_shape() {
+    let v = serde_json::to_value(listed_ink(vec![vec![Point { x: 1.0, y: 2.0 }]])).unwrap();
+    assert_eq!(v["annots"][0]["ink"], json!({ "strokes": [[{ "x": 1.0, "y": 2.0 }]], "width": 2.0, "opacity": 1.0 }));
+    assert_eq!(v["annots"][0]["inReplyTo"], json!(null));
+    // Comments without strokes leave the field out, and it may be missing on the way in.
+    let mut plain = listed_ink(vec![vec![Point { x: 1.0, y: 2.0 }]]);
+    plain.annots[0].ink = None;
+    let v = serde_json::to_value(&plain).unwrap();
+    assert!(v["annots"][0].get("ink").is_none());
+    let back: PageAnnots = serde_json::from_value(v).unwrap();
+    assert!(back.annots[0].ink.is_none());
+}
+
 // ---------- Outline ----------
 
 fn outline_item(depth: u32) -> OutlineItem {
@@ -740,7 +822,7 @@ fn outline_uses_the_ui_json_shape() {
 fn passwords_are_checked() {
     assert!(validate_password("open sesame").is_ok());
     assert!(validate_password(&"x".repeat(MAX_PASSWORD_BYTES)).is_ok());
-    assert_eq!(validate_password("").unwrap_err(), "Enter the password.");
+    assert_eq!(validate_password("").unwrap_err(), "Enter a password");
     assert!(validate_password(&"x".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
     // PDFium reads a C string: a NUL would cut the password short.
     assert!(validate_password("ab\0cd").is_err());
@@ -764,6 +846,21 @@ fn encrypt_settings_are_checked_and_never_printed() {
     let plain = serde_json::to_value(Request::Save { pages: vec![], watermark: None, sanitize: true, encrypt: None, compress: None }).unwrap();
     assert!(plain.get("encrypt").is_none());
     assert!(plain.get("compress").is_none());
+}
+
+#[test]
+fn watermark_scans_are_bounded() {
+    let candidate = |key: String| WatermarkCandidate { object: 1, key, lone: false };
+    let page = |candidates: Vec<WatermarkCandidate>| PageWatermarks { page_index: 0, candidates, ..Default::default() };
+    let scan = |pages: Vec<PageWatermarks>| WatermarkScan { pages, ..Default::default() };
+    assert!(scan(vec![]).validate(0).is_ok());
+    assert!(scan(vec![page(vec![])]).validate(0).is_err());
+    let full = vec![candidate("a".repeat(MAX_WM_KEY_CHARS)); MAX_WM_CANDIDATES];
+    assert!(scan(vec![page(full.clone())]).validate(1).is_ok());
+    let mut over = full.clone();
+    over.push(candidate("a".into()));
+    assert!(scan(vec![page(over)]).validate(1).is_err());
+    assert!(scan(vec![page(vec![candidate("é".repeat(MAX_WM_KEY_CHARS + 1))])]).validate(1).is_err());
 }
 
 #[test]

@@ -139,7 +139,7 @@ fn a_save_that_cannot_write_reports_it() {
     let mut r = Recent::load(Some(file.clone()));
     r.record(abs("a.pdf"), 1);
     let err = r.save().unwrap_err();
-    assert!(err.starts_with("Could not save the recent files list"), "{err}");
+    assert!(err.starts_with("Couldn't save recent files"), "{err}");
     assert!(!file.with_extension("json.tmp").exists());
 }
 
@@ -217,4 +217,22 @@ fn a_path_with_no_file_name_still_shows_something() {
     let v = r.view();
     assert_eq!(v.items[0].file_name, display(&root));
     assert!(now_ms() > 1_600_000_000_000);
+}
+
+#[test]
+fn paths_are_newest_first() {
+    let mut r = Recent::load(None);
+    r.record(abs("a.pdf"), 1);
+    r.record(abs("b.pdf"), 2);
+    assert_eq!(r.paths(), vec![abs("b.pdf"), abs("a.pdf")]);
+}
+
+#[test]
+fn remove_path_takes_one_entry_off() {
+    let mut r = Recent::load(None);
+    r.record(abs("a.pdf"), 1);
+    r.record(abs("b.pdf"), 2);
+    assert!(r.remove_path(&abs("a.pdf")));
+    assert!(!r.remove_path(&abs("c.pdf")));
+    assert_eq!(names(&r), ["b.pdf"]);
 }

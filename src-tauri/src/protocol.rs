@@ -131,7 +131,7 @@ pub struct AnnotChange {
     /// listed).
     #[serde(default)]
     pub contents: Option<String>,
-    /// New top-left corner of a note, in display space; the size stays.
+    /// New top-left corner of a moved note or drawing, in display space; the size stays.
     #[serde(default)]
     pub at: Option<Point>,
     /// PDF date, written as `/M`.
@@ -283,9 +283,34 @@ pub struct PageText {
 #[serde(rename_all = "camelCase")]
 pub struct PageWatermarks {
     pub page_index: i32,
+    /// Page objects tagged as a watermark.
     pub objects: Vec<u32>,
+    /// Untagged page objects whose text matches the search.
+    pub text: Vec<u32>,
     pub annots: Vec<u32>,
+    /// Untagged text shaped like a watermark (at most `MAX_WM_CANDIDATES`). Whether it
+    /// is one depends on other pages, so the UI decides once the whole document is in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<WatermarkCandidate>,
 }
+
+/// An untagged text object that is large, spans much of its page, and is turned off the
+/// axes or see-through.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WatermarkCandidate {
+    pub object: u32,
+    /// Its text, trimmed, lower-cased, runs of spaces made one, and cut to
+    /// `MAX_WM_KEY_CHARS`: the same key on two pages is the same watermark.
+    pub key: String,
+    /// Big enough to count without a second page (a one-page document).
+    pub lone: bool,
+}
+
+/// Most watermark candidates listed for one page.
+pub const MAX_WM_CANDIDATES: usize = 16;
+/// Longest candidate key, in characters.
+pub const MAX_WM_KEY_CHARS: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -294,6 +319,18 @@ pub struct WatermarkScan {
     pub marked_objects: u32,
     pub annotations: u32,
     pub matching_text: u32,
+}
+
+impl WatermarkScan {
+    /// Worker output is untrusted: at most `max_pages` pages, and candidates bounded.
+    pub fn validate(&self, max_pages: usize) -> Result<(), String> {
+        let ok = self.pages.len() <= max_pages
+            && self.pages.iter().all(|p| {
+                p.candidates.len() <= MAX_WM_CANDIDATES
+                    && p.candidates.iter().all(|c| c.key.chars().count() <= MAX_WM_KEY_CHARS)
+            });
+        if ok { Ok(()) } else { Err("The PDF engine returned an invalid scan.".into()) }
+    }
 }
 
 /// An annotation already in the file, as listed for the comments overlay and panel.
@@ -318,6 +355,21 @@ pub struct AnnotInfo {
     pub popup: Option<u32>,
     /// Index of the annotation this one replies to (`/IRT`).
     pub in_reply_to: Option<u32>,
+    /// A drawing's strokes, for `/Ink` only. Left out when there are too many points
+    /// (see `MAX_PAGE_INK_POINTS`); such a drawing cannot be moved in the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink: Option<InkInfo>,
+}
+
+/// The strokes of an ink annotation in the file, in display space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InkInfo {
+    pub strokes: Vec<Vec<Point>>,
+    /// Pen width in points (`/Border`), 1 when the file does not say.
+    pub width: f32,
+    /// `/CA`, 1 when the file does not say.
+    pub opacity: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -327,6 +379,39 @@ pub struct PageAnnots {
     pub annots: Vec<AnnotInfo>,
     /// Comments on the page beyond the per-page cap, not listed.
     pub more: u32,
+}
+
+/// Most ink points listed for one page; drawings past it are listed without strokes.
+pub const MAX_PAGE_INK_POINTS: usize = 100_000;
+
+impl PageAnnots {
+    /// Checks what a worker listed: it parsed a hostile file, so its output is
+    /// untrusted too.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut points = 0;
+        let ok = self.annots.len() <= MAX_ANNOTS_PER_PAGE
+            && self.annots.iter().all(|a| {
+                a.ink.as_ref().is_none_or(|ink| {
+                    points += ink.strokes.iter().map(Vec::len).sum::<usize>();
+                    ink_ok(ink)
+                })
+            })
+            && points <= MAX_PAGE_INK_POINTS;
+        if ok { Ok(()) } else { Err("The PDF engine returned invalid comments.".into()) }
+    }
+}
+
+fn ink_ok(ink: &InkInfo) -> bool {
+    finite_in(ink.width, 0.0, 200.0) && finite_in(ink.opacity, 0.0, 1.0) && strokes_ok(&ink.strokes)
+}
+
+/// Ink strokes within the caps, none empty, every point finite and in range.
+fn strokes_ok(strokes: &[Vec<Point>]) -> bool {
+    !strokes.is_empty()
+        && strokes.len() <= MAX_INK_STROKES
+        && strokes.iter().all(|s| !s.is_empty())
+        && strokes.iter().map(Vec::len).sum::<usize>() <= MAX_INK_POINTS
+        && strokes.iter().flatten().all(|p| coord_ok(p.x) && coord_ok(p.y))
 }
 
 /// Characters of a page in PDFium's reading order, for text selection and highlights.
@@ -428,8 +513,9 @@ pub enum Request {
     },
     #[serde(rename_all = "camelCase")]
     Extract { doc_id: DocId, page_index: i32 },
+    /// Watermarks on pages `first .. first + count` (at most `MAX_ANNOT_PAGES`).
     #[serde(rename_all = "camelCase")]
-    FindWatermarks { doc_id: DocId, text: Option<String> },
+    FindWatermarks { doc_id: DocId, text: Option<String>, first: i32, count: i32 },
     /// Comments on pages `first .. first + count` (at most `MAX_ANNOT_PAGES`).
     #[serde(rename_all = "camelCase")]
     Annotations { doc_id: DocId, first: i32, count: i32 },
@@ -523,6 +609,10 @@ pub struct LayoutResult {
 /// The host matches on it to ask the user for one.
 pub const NEEDS_PASSWORD: &str = "This PDF is protected with a password.";
 
+/// The error a Home cover gives for a Word file: it has no cover until it is
+/// converted, which happens only when it opens.
+pub const WORD_COVER: &str = "This is a Word file.";
+
 /// Longest password accepted. PDF passwords are at most 127 bytes; this leaves room for
 /// what people paste, while keeping requests small.
 pub const MAX_PASSWORD_BYTES: usize = 1024;
@@ -531,7 +621,7 @@ pub const MAX_PASSWORD_BYTES: usize = 1024;
 /// as a C string, so a NUL would silently cut it short).
 pub fn validate_password(p: &str) -> Result<(), String> {
     if p.is_empty() {
-        return Err("Enter the password.".into());
+        return Err("Enter a password".into());
     }
     if p.len() > MAX_PASSWORD_BYTES || p.contains('\0') {
         return Err("That password is not valid.".into());
@@ -737,10 +827,12 @@ pub const MAX_ANNOT_TEXT: usize = 20_000;
 /// Most pages listed by one `Annotations` request.
 pub const MAX_ANNOT_PAGES: i32 = 50;
 const MAX_HIGHLIGHT_RECTS: usize = 2000;
-const MAX_INK_STROKES: usize = 500;
-const MAX_INK_POINTS: usize = 50_000;
+/// Most strokes, and points over all strokes, in one drawing.
+pub const MAX_INK_STROKES: usize = 500;
+pub const MAX_INK_POINTS: usize = 50_000;
 
-fn coord_ok(v: f32) -> bool {
+/// A coordinate in display space: finite and within ±20 000 points.
+pub fn coord_ok(v: f32) -> bool {
     finite_in(v, -20_000.0, 20_000.0)
 }
 
@@ -779,14 +871,7 @@ impl NewAnnot {
                             && finite_in(r.height, 0.0, 20_000.0)
                     })
             }
-            AnnotShape::Ink { strokes, width } => {
-                finite_in(*width, 0.1, 200.0)
-                    && !strokes.is_empty()
-                    && strokes.len() <= MAX_INK_STROKES
-                    && strokes.iter().all(|s| !s.is_empty())
-                    && strokes.iter().map(Vec::len).sum::<usize>() <= MAX_INK_POINTS
-                    && strokes.iter().flatten().all(|p| coord_ok(p.x) && coord_ok(p.y))
-            }
+            AnnotShape::Ink { strokes, width } => finite_in(*width, 0.1, 200.0) && strokes_ok(strokes),
         };
         if geometry_ok { Ok(()) } else { Err("Comment has invalid geometry".into()) }
     }

@@ -80,9 +80,10 @@ describe("OutlinePanel", () => {
     expect(onJump).toHaveBeenCalledWith(0, null);
     expect(row(/^Intro/)).toHaveTextContent("Intro2");
     expect(row("Background")).toBeDisabled();
-    expect(row("Background")).toHaveAttribute("title", "This page was removed from the document");
+    expect(row("Background")).toHaveAttribute("data-tip", "Page removed");
+    expect(row("Background")).toHaveClass("text-fg-disabled");
     expect(row("Elsewhere")).toBeDisabled();
-    expect(row("Elsewhere")).toHaveAttribute("title", "This bookmark does not go to a page in this file");
+    expect(row("Elsewhere")).toHaveAttribute("data-tip", "No page");
     await userEvent.click(row("Elsewhere"));
     expect(onJump).toHaveBeenCalledTimes(1);
   });
@@ -106,7 +107,8 @@ describe("OutlinePanel", () => {
     });
     const report = await screen.findByRole("region", { name: "Outline of report.pdf" });
     expect(within(report).getByText("report.pdf")).toBeInTheDocument();
-    expect(await screen.findByText("The outline could not be read: worker crashed")).toBeInTheDocument();
+    expect(await screen.findByText("Couldn't read outline")).toBeInTheDocument();
+    expect(screen.getByText("worker crashed")).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Outline of notes.pdf" })).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: /doc3/ })).not.toBeInTheDocument();
   });

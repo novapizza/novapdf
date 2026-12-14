@@ -1,17 +1,23 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { useMemo, useReducer, useState } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { FIND_DELAY_MS, DocumentView } from "./DocumentView";
+import { renderRatio } from "./PageSurface";
+import { CALLOUT_W } from "./Inspector";
 import { type Workspace, initialHistory, reducer } from "../state/workspace";
 import type { AnnotInfo, LooseText, NewAnnot, Outline, PageEdits, PageText, TextChars } from "../lib/types";
 import { EMPTY_EDITS } from "../lib/types";
-import { DEFAULT_ANNOT_STYLE, type ReadTool } from "./AnnotationLayer";
-import { clearAnnotCache, loadAuthor, saveAuthor } from "../lib/annotations";
-import type { ZoomPref } from "../lib/prefs";
-import { clearCharCache } from "../lib/textSelect";
+import { DEFAULT_ANNOT_STYLE } from "./AnnotationLayer";
+import { estimateBlockBox } from "../lib/fontCss";
+import type { DocTool } from "../lib/tools";
+import { clearAnnotCache, saveAuthor } from "../lib/annotations";
+import { setInterfaceSize } from "../lib/interfaceSize";
+import { dismissToast } from "../lib/nova/toast";
+import { ToastHost } from "./nova/Toast";
+import { boxToRotated, clearCharCache } from "../lib/textSelect";
 import { tauriMock } from "../test/tauri";
-import { JPEG_BYTES, annotInfo, doc, newHighlight, newNote, outlineItem, page, pageText, paragraph } from "../test/fixtures";
+import { JPEG_BYTES, annotInfo, block, doc, newHighlight, newInk, newNote, outlineItem, page, pageText, paragraph } from "../test/fixtures";
 
 // jsdom has no layout: give the scroll area a real size so pages get a sensible scale.
 const sizeProps = ["clientWidth", "clientHeight"] as const;
@@ -22,6 +28,10 @@ beforeAll(() => {
 afterAll(() => {
   for (const p of sizeProps) delete (HTMLElement.prototype as unknown as Record<string, unknown>)[p];
 });
+afterEach(() => act(() => dismissToast()));
+
+/** The toast showing, as its text. */
+const toastText = () => document.querySelector("[role=status], [role=alert]")?.textContent ?? "";
 
 const WM_LOOSE: LooseText = {
   objectIndex: 5,
@@ -61,6 +71,7 @@ const TEXT: PageText[] = [
 
 let docCounter = 1000; // page text is cached per doc id: a fresh id per test
 interface Opts {
+  /** Both start with the Pointer (it reads and edits); kept for the tests' wording. */
   mode?: "read" | "edit";
   text?: PageText[];
   layoutLines?: (args: { text: string; hScale?: number }) => number;
@@ -70,22 +81,18 @@ interface Opts {
   /** Comments in the file, per page index. */
   annots?: Record<number, AnnotInfo[]>;
   chars?: Record<number, TextChars>;
-  tool?: ReadTool;
+  tool?: DocTool;
   /** Edits the pages start with, per page index. */
   edits?: Record<number, PageEdits>;
   /** The document's bookmarks. */
   outline?: Outline;
   /** Find in document is open. */
   find?: boolean;
-  /** Settings: the zoom the view opens at, and whether the thumbnail strip starts shown. */
-  zoom?: ZoomPref;
-  strip?: boolean;
 }
 
 function setup(opts: Opts = {}) {
   const docId = docCounter++;
-  const notify = vi.fn();
-  const onExitEdit = vi.fn();
+  const onFind = vi.fn();
   const onRemoveEverywhere = vi.fn();
   const onWatermark = vi.fn();
   const onFindClose = vi.fn();
@@ -100,7 +107,8 @@ function setup(opts: Opts = {}) {
   );
   tauriMock.handle("text_chars", (a) => opts.chars?.[a.pageIndex as number] ?? { codes: [], boxes: [] });
   tauriMock.handle("get_outline", () => opts.outline ?? { items: [], truncated: false });
-  const tool: { current: ReadTool } = { current: opts.tool ?? "hand" };
+  const startTool: DocTool = opts.tool ?? "pointer";
+  const tool: { current: DocTool } = { current: startTool };
   tauriMock.handle("extract_page", opts.extract ?? ((a) => (opts.text ?? TEXT)[a.pageIndex as number]));
   tauriMock.handle("layout_text", (a) => {
     const args = a.args as { text: string; hScale?: number };
@@ -119,53 +127,51 @@ function setup(opts: Opts = {}) {
       }),
     );
     state.ws = h.present;
-    const [readTool, setReadTool] = useState<ReadTool>(opts.tool ?? "hand");
-    tool.current = readTool;
-    setTool = setReadTool;
-    const [mode, setMode] = useState(opts.mode ?? "edit");
-    setModeOut = setMode;
+    const [current, setCurrent] = useState<DocTool>(startTool);
+    tool.current = current;
+    setTool = setCurrent;
     const docs = useMemo(() => new Map([[docId, doc(docId, opts.pages ?? 2)]]), []);
-    const [author, setAuthor] = useState(loadAuthor);
     return (
+      <>
+      <ToastHost />
       <DocumentView
         pages={h.present.pages}
         docs={docs}
         links={h.present.links}
         watermark={null}
         fonts={["Helvetica", "Times"]}
-        mode={mode}
         initialPageId="A"
         onCurrentPage={() => {}}
         onChangeEdits={(updates, links) => dispatch({ type: "setEdits", updates, links })}
-        onExitEdit={onExitEdit}
         onRemoveEverywhere={onRemoveEverywhere}
         onWatermark={onWatermark}
         findRequest={opts.find ? findRequest : 0}
         onFindClose={onFindClose}
-        notify={notify}
-        readTool={readTool}
+        tool={current}
+        onTool={setCurrent}
         annotStyle={DEFAULT_ANNOT_STYLE}
-        onReadTool={setReadTool}
-        author={author}
-        onAuthor={(name) => {
-          setAuthor(name);
-          saveAuthor(name);
-        }}
-        zoomPref={opts.zoom ?? "width"}
-        showStrip={opts.strip ?? true}
+        onAnnotStyle={() => {}}
+        watermarksFound={0}
+        onFind={onFind}
+        canUndo={h.past.length > 0}
+        canRedo={h.future.length > 0}
+        onUndo={() => dispatch({ type: "undo" })}
+        onRedo={() => dispatch({ type: "redo" })}
       />
+      </>
     );
   }
-  let setTool: (t: ReadTool) => void = () => {};
-  let setModeOut: (m: "read" | "edit") => void = () => {};
+  let setTool: (t: DocTool) => void = () => {};
   const utils = render(<Harness />);
   const edits = (i: number) => state.ws.pages[i].edits;
-  const useTool = (t: ReadTool) => act(() => setTool(t));
-  const switchMode = (m: "read" | "edit") => act(async () => setModeOut(m));
-  return { ...utils, docId, notify, onExitEdit, onRemoveEverywhere, onWatermark, onFindClose, state, edits, tool, useTool, switchMode };
+  const useTool = (t: DocTool) => act(() => setTool(t));
+  const switchMode = (m: "read" | "edit") => act(async () => setTool(m === "read" ? "ink" : "pointer"));
+  return { ...utils, docId, onFind, onRemoveEverywhere, onWatermark, onFindClose, state, edits, tool, useTool, switchMode };
 }
 
 const surface = (n: number) => document.querySelector<HTMLElement>(`.page-surface[data-page="${n}"]`)!;
+/** The zoom field's value in the document bar ("81" for 81%). */
+const zoomValue = () => (screen.getByRole("textbox", { name: "Zoom" }) as HTMLInputElement).value;
 const paraOverlay = async (n: number) => {
   await waitFor(() => expect(surface(n).querySelector(".ov-para")).not.toBeNull());
   return surface(n).querySelector<HTMLElement>(".ov-para")!;
@@ -174,8 +180,8 @@ const editor = () => screen.getByRole("textbox", { name: "" }) as HTMLTextAreaEl
 const press = (init: KeyboardEventInit) => fireEvent.keyDown(document.activeElement ?? document.body, init);
 
 describe("DocumentView: reading", () => {
-  it("renders pages with the real page image and no edit overlays", async () => {
-    setup({ mode: "read" });
+  it("renders pages with the real page image; a drawing tool loads no page text", async () => {
+    setup({ tool: "ink" });
     expect(await screen.findByAltText("Page 1")).toHaveAttribute("src", expect.stringMatching(/^blob:/));
     expect(document.querySelector(".ov-para")).toBeNull();
     expect(tauriMock.calls("extract_page")).toHaveLength(0);
@@ -190,8 +196,8 @@ describe("DocumentView: reading", () => {
     Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 3000 });
     try {
       setup({ mode: "read" });
-      const pill = screen.getByRole("toolbar", { name: "Page and zoom" });
-      expect(pill).toHaveTextContent("150%");
+      const pill = screen.getByRole("toolbar", { name: "Document tools" });
+      expect(zoomValue()).toBe("150");
       // 792 pt at 150% is 1584 px: the render asked for is that wide, not 3000.
       const widest = () =>
         Math.max(
@@ -205,7 +211,26 @@ describe("DocumentView: reading", () => {
       await waitFor(() => expect(widest()).toBe(1600));
       // Zooming in past it is still allowed.
       await userEvent.click(within(pill).getByRole("button", { name: "Zoom in" }));
-      expect(pill).toHaveTextContent("180%");
+      expect(zoomValue()).toBe("180");
+    } finally {
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 900 });
+    }
+  });
+
+  it("never requests a render before the view width is measured", async () => {
+    // At the old 900 px default the first page would be asked for at about 1700 px.
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 3000 });
+    try {
+      setup({ mode: "read" });
+      await waitFor(() => expect(tauriMock.calls("render_page").length).toBeGreaterThan(0));
+      const views = tauriMock
+        .calls("render_page")
+        .map((c) => c.args as { pageIndex: number; width: number; priority: string })
+        .filter((a) => a.priority === "view");
+      expect(views.length).toBeGreaterThan(0);
+      expect(views.map((a) => a.width)).toEqual(views.map(() => 1400));
+      const idx = views.map((a) => a.pageIndex);
+      expect(new Set(idx).size).toBe(idx.length);
     } finally {
       Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 900 });
     }
@@ -213,67 +238,77 @@ describe("DocumentView: reading", () => {
 
   it("zoom buttons and keyboard shortcuts", async () => {
     setup({ mode: "read" });
-    const pill = screen.getByRole("toolbar", { name: "Page and zoom" });
+    const pill = screen.getByRole("toolbar", { name: "Document tools" });
     // The readout is the size against the printed page, not against fit-width: a 792 pt
     // wide page fitted to 852 px is 81% of its real size.
-    expect(pill).toHaveTextContent("81%");
-    expect(within(pill).getByRole("button", { name: "Fit width" })).toHaveAttribute("aria-pressed", "true");
+    expect(zoomValue()).toBe("81");
+    // At fit width there is nothing to do: Fit width is off.
+    expect(within(pill).getByRole("button", { name: "Fit width" })).toBeDisabled();
     await userEvent.click(within(pill).getByRole("button", { name: "Zoom in" }));
-    expect(pill).toHaveTextContent("97%");
+    expect(zoomValue()).toBe("97");
     await userEvent.click(within(pill).getByRole("button", { name: "Zoom out" }));
-    expect(pill).toHaveTextContent("81%");
+    expect(zoomValue()).toBe("81");
     press({ key: "=", ctrlKey: true });
-    expect(pill).toHaveTextContent("97%");
+    expect(zoomValue()).toBe("97");
     press({ key: "0", ctrlKey: true });
-    expect(pill).toHaveTextContent("81%");
+    expect(zoomValue()).toBe("81");
     press({ key: "-", ctrlKey: true });
-    expect(pill).toHaveTextContent("67%");
+    expect(zoomValue()).toBe("67");
     await userEvent.click(within(pill).getByRole("button", { name: "Fit width" }));
-    expect(pill).toHaveTextContent("81%");
+    expect(zoomValue()).toBe("81");
+    expect(within(pill).getByRole("button", { name: "Fit width" })).toBeDisabled();
+    // Typing a zoom: Enter applies it, measured against the printed page.
+    const field = screen.getByRole("textbox", { name: "Zoom" });
+    await userEvent.clear(field);
+    await userEvent.type(field, "200{Enter}");
+    expect(zoomValue()).toBe("200");
+    await userEvent.click(within(pill).getByRole("button", { name: "Fit width" }));
+    expect(zoomValue()).toBe("81");
     const scroll = document.querySelector(".doc-scroll")!;
     fireEvent.wheel(scroll, { deltaY: -100, ctrlKey: true });
-    expect(pill).toHaveTextContent("89%");
+    expect(zoomValue()).toBe("89");
     fireEvent.wheel(scroll, { deltaY: -100 }); // plain wheel scrolls, does not zoom
-    expect(pill).toHaveTextContent("89%");
+    expect(zoomValue()).toBe("89");
   });
 
-  it("opens at the zoom chosen in Settings", async () => {
-    // 100%: the printed size.
-    setup({ mode: "read", zoom: "actual" });
-    expect(screen.getByRole("toolbar", { name: "Page and zoom" })).toHaveTextContent("100%");
-    cleanup();
-    // Fit page in a short window: the whole first page (792 pt tall) fits in 600 - 48 px.
-    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 600 });
+  it("100% stays the printed size at a larger interface size, and renders stay sharp", async () => {
+    tauriMock.handle("interface_size_set", (a) => a.factor);
+    const widest = () =>
+      Math.max(
+        0,
+        ...tauriMock
+          .calls("render_page")
+          .map((c) => c.args as { width: number; priority: string })
+          .filter((a) => a.priority === "view")
+          .map((a) => a.width),
+      );
     try {
-      setup({ mode: "read", zoom: "page" });
-      const pill = screen.getByRole("toolbar", { name: "Page and zoom" });
-      expect(pill).toHaveTextContent("52%");
-      expect(within(pill).getByRole("button", { name: "Fit width" })).toHaveAttribute("aria-pressed", "false");
-    } finally {
-      Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 2000 });
-    }
-  });
-
-  it("opens at exactly 100% whatever the window width", async () => {
-    // The zoom is kept relative to fit-width; rounding it would land on 99% or 101% for
-    // many widths.
-    try {
-      for (let width = 700; width <= 1700; width += 37) {
-        Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => width });
-        setup({ mode: "read", zoom: "actual" });
-        expect(screen.getByRole("toolbar", { name: "Page and zoom" }), `width ${width}`).toHaveTextContent("100%");
-        cleanup();
-      }
+      const { unmount } = setup({ mode: "read" });
+      expect(zoomValue()).toBe("81");
+      await waitFor(() => expect(widest()).toBe(1000));
+      // The window zoomed to 125%: the page keeps its size on screen, so the readout
+      // goes up, and WebKit (no zoom in devicePixelRatio) asks for 1.25× the pixels.
+      await act(async () => setInterfaceSize(1.25));
+      expect(zoomValue()).toBe("101");
+      await waitFor(() => expect(widest()).toBe(1200));
+      // Fit-width's cap is 150% of the printed size at every interface size.
+      unmount();
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 3000 });
+      await act(async () => setInterfaceSize(1.5));
+      setup({ mode: "read" });
+      expect(zoomValue()).toBe("150");
     } finally {
       Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 900 });
+      await act(async () => setInterfaceSize(1));
     }
   });
 
-  it("starts without the thumbnail strip when Settings says so, and it can still be shown", async () => {
-    setup({ mode: "read", strip: false });
-    expect(screen.queryByRole("complementary", { name: "Pages" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Toggle page thumbnails" }));
-    expect(screen.getByRole("complementary", { name: "Pages" })).toBeInTheDocument();
+  it("render pixels: Chromium counts the window's zoom in devicePixelRatio, WebKit does not", () => {
+    const chrome = "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/120.0 Safari/537.36 Edg/120.0";
+    const webkit = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+    expect(renderRatio(1.25, 2.5, chrome)).toBe(2.5);
+    expect(renderRatio(1.25, 2, webkit)).toBe(2.5);
+    expect(renderRatio(1)).toBe(window.devicePixelRatio || 1);
   });
 
   it("page number box: valid numbers jump, others reset", async () => {
@@ -299,13 +334,31 @@ describe("DocumentView: reading", () => {
     expect(within(strip).getByRole("button", { name: "Go to page 1" })).toHaveAttribute("aria-current", "page");
     await userEvent.click(within(strip).getByRole("button", { name: "Go to page 2" }));
     expect(document.querySelector<HTMLElement>(".doc-scroll")!.scrollTop).toBeGreaterThan(500);
-    await userEvent.click(within(strip).getByRole("tab", { name: "Outline" }));
+    // Icon tabs; counts in their tooltips: pages always, bookmarks and comments once read.
+    expect(within(strip).getByRole("button", { name: "Pages" })).toHaveAttribute("data-tip", "Pages: 2");
+    await userEvent.click(within(strip).getByRole("button", { name: "Outline" }));
     expect(await screen.findByText("No outline")).toBeInTheDocument();
-    await userEvent.click(within(strip).getByRole("tab", { name: "Comments" }));
+    await userEvent.click(within(strip).getByRole("button", { name: "Comments" }));
     expect(await screen.findByText("No comments yet")).toBeInTheDocument();
-    await userEvent.click(within(strip).getByRole("tab", { name: /Pages/ }));
-    await userEvent.click(screen.getByRole("button", { name: "Toggle page thumbnails" }));
-    expect(screen.queryByRole("complementary", { name: "Pages" })).not.toBeInTheDocument();
+    expect(within(strip).getByRole("button", { name: "Outline" })).toHaveAttribute("data-tip", "Outline: 0");
+    expect(within(strip).getByRole("button", { name: "Comments" })).toHaveAttribute("data-tip", "Comments: 0");
+  });
+
+  it("sidebar: Lumia's floating panel, always pinned: no pin, never fades, the document makes room", () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      setup({ mode: "read" });
+      const strip = screen.getByRole("complementary", { name: "Pages" });
+      expect(strip).toHaveClass("absolute", "rounded-lg", "bg-toolbar", "ring-1", "ring-inset", "ring-line");
+      expect(within(strip).queryByRole("button", { name: /pin/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Toggle page thumbnails" })).not.toBeInTheDocument();
+      expect(document.querySelector<HTMLElement>(".doc-area")!.style.marginLeft).toBe("246px");
+      act(() => vi.advanceTimersByTime(10_000));
+      expect(strip).not.toHaveClass("opacity-0");
+      expect(strip.style.bottom).toBe("20px");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("outline: a bookmark scrolls its spot on the page to the top", async () => {
@@ -313,23 +366,21 @@ describe("DocumentView: reading", () => {
       items: [outlineItem("Second page", 0, 1), outlineItem("Halfway down", 0, 1, { y: 300 })],
       truncated: false,
     };
-    // Edit view shows page 2 unturned, so the bookmark's y is used.
-    const { switchMode } = setup({ mode: "edit", outline });
+    // Page 1 is upright: the bookmark's y is used.
+    setup({ mode: "edit", outline: { items: [outlineItem("First page", 0, 0), outlineItem("Lower on one", 0, 0, { y: 300 }), ...outline.items], truncated: false } });
     const scroll = document.querySelector<HTMLElement>(".doc-scroll")!;
     const strip = screen.getByRole("complementary", { name: "Pages" });
-    await userEvent.click(within(strip).getByRole("tab", { name: "Outline" }));
-    await userEvent.click(await screen.findByRole("button", { name: /^Second page/ }));
+    await userEvent.click(within(strip).getByRole("button", { name: "Outline" }));
+    await userEvent.click(await screen.findByRole("button", { name: /^First page/ }));
+    const first = scroll.scrollTop;
+    await userEvent.click(screen.getByRole("button", { name: /^Lower on one/ }));
+    expect(scroll.scrollTop - first).toBeGreaterThan(200);
+    // Page 2 is turned a quarter, with every tool: the bookmark goes to the top of the page.
+    await userEvent.click(screen.getByRole("button", { name: /^Second page/ }));
     const top = scroll.scrollTop;
     expect(top).toBeGreaterThan(500);
     await userEvent.click(screen.getByRole("button", { name: /^Halfway down/ }));
-    const scale = (900 - 48) / 612;
-    expect(scroll.scrollTop - top).toBeCloseTo(300 * scale, 0);
-    // Read view turns page 2 a quarter: the bookmark goes to the top of the page.
-    await switchMode("read");
-    await userEvent.click(screen.getByRole("button", { name: /^Second page/ }));
-    const readTop = scroll.scrollTop;
-    await userEvent.click(screen.getByRole("button", { name: /^Halfway down/ }));
-    expect(scroll.scrollTop).toBe(readTop);
+    expect(scroll.scrollTop).toBe(top);
   });
 
   it("jumping far renders the landing page first; pages seen before show at once", async () => {
@@ -347,6 +398,16 @@ describe("DocumentView: reading", () => {
     const before = views().length;
     const scroll = document.querySelector<HTMLElement>(".doc-scroll")!;
     const strip = screen.getByRole("complementary", { name: "Pages" });
+    // Its thumbnail is in (thumbnails render in the background lane).
+    await waitFor(() => expect(within(strip).getByRole("button", { name: "Go to page 20" }).querySelector("img")).not.toBeNull());
+    // Page 20's own render waits until the placeholder was seen.
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    tauriMock.handle("render_page", async (a) => {
+      const r = a.args as { pageIndex: number; format: string };
+      if (r.pageIndex === 19 && r.format === "png") await gate;
+      return JPEG_BYTES;
+    });
     await userEvent.click(within(strip).getByRole("button", { name: "Go to page 20" }));
     fireEvent.scroll(scroll);
     await waitFor(() => expect(surface(20)).not.toBeNull());
@@ -354,6 +415,7 @@ describe("DocumentView: reading", () => {
     expect(views().slice(before)).toEqual([19]);
     // Until its image arrives, the filmstrip thumbnail stands in.
     expect(surface(20).querySelector("img.placeholder")).not.toBeNull();
+    release();
     expect(await screen.findByAltText("Page 20")).toBeInTheDocument();
     await waitFor(() => expect(views().length).toBeGreaterThan(before + 1));
 
@@ -367,32 +429,390 @@ describe("DocumentView: reading", () => {
   });
 
   it("reports render failures", async () => {
-    const { notify } = setup({ mode: "read" });
+    setup({ mode: "read" });
     tauriMock.handle("render_page", () => {
       throw "engine restarted";
     });
     // A zoom change triggers a new render at a new width.
     await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
-    await waitFor(() => expect(notify).toHaveBeenCalledWith(expect.stringContaining("engine restarted"), "error"));
+    await waitFor(() => expect(toastText()).toMatch(/^Couldn't render page \dengine restarted$/));
+  });
+});
+
+describe("DocumentView: one view, the tool decides", () => {
+  it("switching from the Pointer to a drawing tool commits the open typing box", async () => {
+    const { edits, useTool } = setup();
+    fireEvent.click(await paraOverlay(1));
+    await userEvent.type(editor(), " (kept)");
+    await useTool("ink");
+    expect(edits(0).blocks).toEqual([expect.objectContaining({ text: "Bottom of page one (kept)" })]);
+    expect(document.querySelector(".ov-para")).toBeNull();
+  });
+
+  it("V picks the Pointer and T Add text, from a drawing tool too", () => {
+    const { tool } = setup({ tool: "ink" });
+    press({ key: "T" });
+    expect(tool.current).toBe("text");
+    press({ key: "v" });
+    expect(tool.current).toBe("pointer");
+  });
+
+  it("Pointer: one click on a paragraph opens it for typing; a click on no text does nothing", async () => {
+    setup();
+    await paraOverlay(1); // page text loaded
+    await waitFor(() => expect(tauriMock.calls("text_chars").length).toBeGreaterThan(0));
+    const capture = () => surface(1).querySelector<HTMLElement>('[data-testid="annot-capture"]')!;
+    const scale = parseFloat(surface(1).style.width) / 612;
+    // Off the text: nothing opens.
+    fireEvent.pointerDown(capture(), { button: 0, clientX: 10 * scale, clientY: 10 * scale, pointerId: 1 });
+    fireEvent.pointerUp(capture(), { pointerId: 1 });
+    expect(screen.queryByRole("textbox", { name: "" })).not.toBeInTheDocument();
+    // On the paragraph (x 72–372, y 690–720 on page 1): one click and it opens.
+    fireEvent.pointerDown(capture(), { button: 0, clientX: 200 * scale, clientY: 705 * scale, pointerId: 1 });
+    fireEvent.pointerUp(capture(), { pointerId: 1 });
+    expect(editor()).toHaveValue("Bottom of page one");
+  });
+
+  it("Pointer: text boxes stay above the text layer, so they can be picked and dragged", async () => {
+    setup({ edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 200 })] } } });
+    await waitFor(() => expect(surface(1).querySelector(".ov-block")).not.toBeNull());
+    const layer = surface(1).querySelector<HTMLElement>(".edit-layer")!;
+    expect(layer).toHaveClass("z-[4]", "pointer-events-none");
+    expect(surface(1).querySelector<HTMLElement>(".ov-block")!.style.pointerEvents).toBe("auto");
+  });
+
+  it("V typed into the typing box types, it doesn't switch tools", async () => {
+    const { tool } = setup();
+    fireEvent.click(await paraOverlay(1));
+    await userEvent.type(editor(), "vt");
+    expect(editor().value).toMatch(/vt$/);
+    expect(tool.current).toBe("pointer");
+  });
+
+  it("Esc with nothing open leaves the tool alone (only the user picks a tool)", () => {
+    const { tool } = setup({ tool: "text" });
+    press({ key: "Escape" });
+    expect(tool.current).toBe("text");
+  });
+});
+
+describe("DocumentView: overlay boxes", () => {
+  it("paragraph, object and text box overlays are positioned on the page (absolute)", async () => {
+    setup({ edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 200 })] } } });
+    await paraOverlay(1);
+    await waitFor(() => expect(surface(1).querySelector(".ov-block")).not.toBeNull());
+    const boxes = [...document.querySelectorAll<HTMLElement>(".ov")];
+    expect(boxes.length).toBeGreaterThanOrEqual(3);
+    for (const el of boxes) expect(el).toHaveClass("absolute");
+  });
+});
+
+describe("DocumentView: the text callout, the side panel and Restore page", () => {
+  const withBlock = { edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 200 })] } } };
+  const callout = () => document.querySelector<HTMLElement>(".text-callout");
+  const px = (v: string) => parseFloat(v);
+  /** The callout's triangle tip, in the content's px. */
+  const tipX = () => px(callout()!.style.left) + px(callout()!.querySelector("svg")!.style.left) + 8;
+  /** The text box's overlay in the content's px (an upright page). */
+  const overlay = (n = 1) => {
+    const el = surface(n).querySelector<HTMLElement>(".ov-block")!;
+    const x = px(surface(n).style.left) + px(el.style.left);
+    const y = px(surface(n).style.top) + px(el.style.top);
+    return { x, y, width: px(el.style.width), height: px(el.style.height) };
+  };
+  const pick = async (n = 1) => {
+    const el = await waitFor(() => surface(n).querySelector<HTMLElement>(".ov-block")!);
+    fireEvent.pointerDown(el, { button: 0, clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerUp(el, { pointerId: 1 });
+  };
+  /** The callout's height before it's measured (jsdom has no layout). */
+  const H = 96;
+
+  it("a picked text box gets its panel as a callout above it, in the document, so pages keep their size", async () => {
+    setup({ edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 400 })] } } });
+    await waitFor(() => surface(1).querySelector(".ov-block"));
+    expect(callout()).toBeNull();
+    const width = surface(1).style.width;
+    await pick();
+    const box = callout()!;
+    expect(within(box).getByRole("heading", { name: "Text box" })).toBeInTheDocument();
+    // In the scrolled content beside the pages (a page clips what it holds), not a side panel.
+    expect(box.closest(".doc-scroll")).not.toBeNull();
+    expect(box.closest(".page-surface")).toBeNull();
+    expect(document.querySelector(".inspector")).toBeNull();
+    expect(surface(1).style.width).toBe(width);
+    // 12px above the text, the triangle on its bottom edge at the text's centre.
+    const o = overlay();
+    expect(px(box.style.top)).toBeCloseTo(o.y - 12 - H, 2);
+    expect(box.querySelector("svg")!.style.top).toBe("calc(100% - 1px)");
+    expect(tipX()).toBeCloseTo(o.x + o.width / 2, 2);
+  });
+
+  it("flips below a text box with no room above it on screen", async () => {
+    setup({ edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 30 })] } } });
+    await pick();
+    const o = overlay();
+    expect(px(callout()!.style.top)).toBeCloseTo(o.y + o.height + 12, 2);
+    expect(callout()!.querySelector("svg")!.style.bottom).toBe("calc(100% - 1px)");
+  });
+
+  it("stays inside the document area from side to side", async () => {
+    setup({ edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 580, baseline: 200, width: 20 })] } } });
+    await pick();
+    // 900px wide, 8px kept to the edge.
+    expect(px(callout()!.style.left)).toBe(900 - CALLOUT_W - 8);
+    // The triangle still points at the text.
+    const o = overlay();
+    expect(tipX()).toBeCloseTo(o.x + o.width / 2, 2);
+  });
+
+  it("turns with the page: on a turned page it points at the text where it shows", async () => {
+    const b = block("b2", { x: 100, baseline: 200 });
+    setup({ edits: { 1: { ...EMPTY_EDITS, blocks: [b] } } });
+    await pick(2);
+    // Page 2 is turned 90°: Letter shown 792 wide.
+    const scale = px(surface(2).style.width) / 792;
+    const d = boxToRotated(estimateBlockBox(b), 90, 612, 792);
+    const top = px(surface(2).style.top) + d.y * scale;
+    expect(px(callout()!.style.top)).toBeCloseTo(top - 12 - H, 2);
+    expect(tipX()).toBeCloseTo(px(surface(2).style.left) + (d.x + d.width / 2) * scale, 2);
+  });
+
+  it("a one-page document's paragraph gets the toolbar callout, with no split-across-pages row", async () => {
+    setup({ pages: 1 });
+    fireEvent.click(await paraOverlay(1));
+    expect(editor()).toBeInTheDocument();
+    const box = callout()!;
+    expect(within(box).getByRole("heading", { name: "Paragraph" })).toBeInTheDocument();
+    expect(within(box).getByRole("button", { name: "Bold" })).toBeInTheDocument();
+    await userEvent.click(within(box).getByRole("button", { name: "More" }));
+    expect(within(box).getByLabelText("Baseline")).toBeInTheDocument();
+    expect(within(box).queryByText("Split across pages")).toBeNull();
+    expect(within(box).queryByRole("button", { name: "Link to next page…" })).toBeNull();
+  });
+
+  it("an opened paragraph shows its panel in the callout, at the typing box", async () => {
+    setup();
+    fireEvent.click(await paraOverlay(1));
+    const box = callout()!;
+    expect(within(box).getByRole("heading", { name: "Paragraph" })).toBeInTheDocument();
+    // The split-across-pages row is behind More.
+    expect(within(box).queryByRole("button", { name: "Link to next page…" })).toBeNull();
+    await userEvent.click(within(box).getByRole("button", { name: "More" }));
+    expect(within(box).getByRole("button", { name: "Link to next page…" })).toBeInTheDocument();
+    // Page 1's paragraph sits at y 690: room above it.
+    expect(box.querySelector("svg")!.style.top).toBe("calc(100% - 1px)");
+  });
+
+  it("presses inside it keep the typing going, and what it changes goes into the typed text", async () => {
+    const { edits } = setup(withBlock);
+    const el = await waitFor(() => surface(1).querySelector<HTMLElement>(".ov-block")!);
+    fireEvent.doubleClick(el);
+    expect(editor()).toHaveValue("Hello");
+    editor().focus();
+    // A button: the typing box keeps focus, the draft turns bold, nothing is saved yet.
+    await userEvent.click(within(callout()!).getByRole("button", { name: "Bold" }));
+    expect(editor()).toHaveFocus();
+    expect(editor().style.fontWeight).toBe("700");
+    expect(edits(0).blocks[0].font.bold).toBe(false);
+    // A field takes focus without ending the typing; Enter goes back to the typing box.
+    const size = within(callout()!).getByLabelText("Size");
+    await userEvent.click(size);
+    expect(editor()).toBeInTheDocument();
+    await userEvent.clear(size);
+    await userEvent.type(size, "20{Enter}");
+    expect(editor()).toHaveFocus();
+    expect(edits(0).blocks[0].size).toBe(12);
+    // A font pick goes back to the typing box too.
+    await userEvent.selectOptions(within(callout()!).getByRole("combobox", { name: "Font" }), "Times");
+    expect(editor()).toHaveFocus();
+    fireEvent.blur(editor());
+    expect(edits(0).blocks[0]).toMatchObject({ size: 20, font: { family: "Times", bold: true } });
+  });
+
+  it("a press elsewhere while a field in it has focus saves the field and the typed text", async () => {
+    const { edits } = setup(withBlock);
+    fireEvent.doubleClick(await waitFor(() => surface(1).querySelector<HTMLElement>(".ov-block")!));
+    await userEvent.type(editor(), "!");
+    const size = within(callout()!).getByLabelText("Size");
+    await userEvent.click(size);
+    await userEvent.clear(size);
+    await userEvent.type(size, "18");
+    fireEvent.pointerDown(document.querySelector<HTMLElement>(".doc-scroll")!);
+    expect(screen.queryByRole("textbox", { name: "" })).toBeNull();
+    expect(edits(0).blocks[0]).toMatchObject({ text: "Hello!", size: 18 });
+    expect(callout()).toBeNull();
+  });
+
+  it("a field that has focus while a box is only picked is saved by a press on the page", async () => {
+    const { edits } = setup(withBlock);
+    await pick();
+    const size = within(callout()!).getByLabelText("Size");
+    await userEvent.click(size);
+    await userEvent.clear(size);
+    await userEvent.type(size, "16");
+    fireEvent.pointerDown(surface(1));
+    expect(edits(0).blocks[0].size).toBe(16);
+  });
+
+  it("Tab from a field on to something else ends the typing", async () => {
+    const { edits } = setup(withBlock);
+    fireEvent.doubleClick(await waitFor(() => surface(1).querySelector<HTMLElement>(".ov-block")!));
+    await userEvent.type(editor(), "?");
+    const size = within(callout()!).getByLabelText("Size");
+    size.focus();
+    fireEvent.blur(size, { relatedTarget: screen.getByRole("button", { name: "Pointer" }) });
+    expect(edits(0).blocks[0].text).toBe("Hello?");
+  });
+
+  it("a paragraph's callout edits its draft: a style change alone is saved, and a picked paragraph opens with it", async () => {
+    const { edits } = setup();
+    fireEvent.click(await paraOverlay(1));
+    await userEvent.click(within(callout()!).getByRole("button", { name: "Bold" }));
+    fireEvent.blur(editor());
+    expect(edits(0).removedObjects).toEqual([10, 11]);
+    expect(edits(0).blocks).toEqual([expect.objectContaining({ text: "Bottom of page one", font: expect.objectContaining({ bold: true }) })]);
+  });
+
+  it("a picked paragraph (typing ended unchanged) shows its callout; a change opens it for typing", async () => {
+    const { edits } = setup();
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.keyDown(editor(), { key: "Escape" });
+    expect(document.querySelector(".inline-editor")).toBeNull();
+    await userEvent.click(within(callout()!).getByRole("button", { name: "Italic" }));
+    expect(editor()).toBeInTheDocument();
+    fireEvent.blur(editor());
+    expect(edits(0).blocks).toEqual([expect.objectContaining({ font: expect.objectContaining({ italic: true }) })]);
+  });
+
+  it("a new text box gets the callout while it's typed, and keeps what was picked there", async () => {
+    const { edits } = setup({ tool: "text" });
+    fireEvent.click(surface(1), { clientX: 200, clientY: 300 });
+    expect(within(callout()!).getByRole("heading", { name: "Text box" })).toBeInTheDocument();
+    await userEvent.click(within(callout()!).getByRole("button", { name: "Italic" }));
+    await userEvent.type(editor(), "Hi");
+    fireEvent.blur(editor());
+    expect(edits(0).blocks).toEqual([expect.objectContaining({ text: "Hi", font: expect.objectContaining({ italic: true }) })]);
+  });
+
+  it("Link to next page while typing: unchanged text starts the pick, changed text is saved instead", async () => {
+    const { edits } = setup();
+    fireEvent.click(await paraOverlay(1));
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    await userEvent.click(screen.getByRole("button", { name: "Link to next page…" }));
+    expect(screen.getByText(/Click where this text continues on page 2/)).toBeInTheDocument();
+    press({ key: "Escape" });
+    await waitFor(() => expect(screen.queryByText(/Click where this text continues/)).toBeNull());
+
+    fireEvent.click(await paraOverlay(1));
+    await userEvent.type(editor(), " changed");
+    await userEvent.click(screen.getByRole("button", { name: "Link to next page…" }));
+    expect(screen.queryByText(/Click where this text continues/)).toBeNull();
+    expect(edits(0).blocks[0].text).toBe("Bottom of page one changed");
+  });
+
+  it("a text object gets its panel as a callout at the object, not a side panel", async () => {
+    setup({ text: [pageText({ loose: [{ ...WM_LOOSE, bounds: { x: 200, y: 300, width: 60, height: 60 } }] }), TEXT[1]] });
+    await waitFor(() => expect(surface(1).querySelector(".ov-loose")).not.toBeNull());
+    fireEvent.click(surface(1).querySelector<HTMLElement>(".ov-loose")!);
+    const box = callout()!;
+    expect(within(box).getByRole("heading", { name: "Watermark" })).toBeInTheDocument();
+    // One compact row, as wide as it needs.
+    expect(box.style.width).toBe("max-content");
+    expect(within(box).getByRole("button", { name: "Delete" })).toHaveAttribute("data-tip", "Delete");
+    expect(box.closest(".doc-scroll")).not.toBeNull();
+    expect(document.querySelector(".inspector")).toBeNull();
+  });
+
+  it("a watermark taller than the screen keeps its callout on screen", async () => {
+    setup({ text: [pageText({ loose: [{ ...WM_LOOSE, bounds: { x: 50, y: 10, width: 500, height: 770 } }] }), TEXT[1]] });
+    await waitFor(() => expect(surface(1).querySelector(".ov-loose")).not.toBeNull());
+    fireEvent.click(surface(1).querySelector<HTMLElement>(".ov-loose")!);
+    expect(px(callout()!.style.top)).toBeGreaterThanOrEqual(8);
+  });
+
+  it("the filmstrip no longer hides on narrow windows with a text tool", () => {
+    setup();
+    expect(screen.getByRole("complementary", { name: "Pages" }).className).not.toMatch(/max-\[1100px\]:hidden/);
+  });
+
+  it("Restore page in the bar: off for an unedited page, and it clears the page's edits", async () => {
+    const { edits } = setup({ ...withBlock, mode: "read" });
+    const bar = screen.getByRole("toolbar", { name: "Document tools" });
+    const restore = within(bar).getByRole("button", { name: "Restore page 1" });
+    expect(restore).toBeEnabled();
+    await userEvent.click(restore);
+    expect(edits(0)).toEqual(EMPTY_EDITS);
+    expect(restore).toBeDisabled();
+  });
+});
+
+describe("DocumentView: editing a turned page", () => {
+  // Page 2 is turned 90° in the app; edits stay in the file's unrotated space.
+  const W = 612;
+  const H = 792;
+  const scaleOf = (n: number) => parseFloat(surface(n).style.width) / H; // turned: 792 wide
+
+  it("renders the page turned and draws the edit layer turned with it; no 'shown unrotated' badge", async () => {
+    setup();
+    await waitFor(() =>
+      expect(
+        tauriMock.calls("render_page").some((c) => (c.args as { pageIndex: number; rotation: number }).pageIndex === 1 && (c.args as { rotation: number }).rotation === 90),
+      ).toBe(true),
+    );
+    const layer = surface(2).querySelector<HTMLElement>(".edit-layer")!;
+    expect(layer.style.transform).toMatch(/rotate\(90deg\)/);
+    expect(parseFloat(layer.style.width)).toBeCloseTo(W * scaleOf(2), 0);
+    expect(screen.queryByText(/Shown unrotated/)).not.toBeInTheDocument();
+  });
+
+  it("Add text places the box where you click, mapped back to the unrotated page", async () => {
+    const { edits } = setup({ tool: "text" });
+    const s = scaleOf(2);
+    fireEvent.click(surface(2), { clientX: 100, clientY: 50 });
+    await userEvent.type(editor(), "Here");
+    fireEvent.blur(editor());
+    const b = edits(1).blocks[0];
+    // toUnrotated at 90°: x = screen y, y = H - screen x.
+    expect(Math.abs(b.x - 50 / s)).toBeLessThan(1);
+    expect(Math.abs(b.baseline - (H - 100 / s + 12 * 0.8))).toBeLessThan(1);
+  });
+
+  it("dragging a text box moves it the way the pointer goes", async () => {
+    const { edits } = setup({ edits: { 1: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 200 })] } } });
+    const s = scaleOf(2);
+    const el = await waitFor(() => surface(2).querySelector<HTMLElement>(".ov-block")!);
+    fireEvent.pointerDown(el, { button: 0, clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(el, { clientX: 30, clientY: 10, pointerId: 1 });
+    // While dragging, the box follows in the turned layer's own axes.
+    expect(el.style.transform).toBe("translate(10px, -30px)");
+    fireEvent.pointerUp(el, { pointerId: 1 });
+    // 30 px right and 10 px down on screen is +10 x and -30 y on the unrotated page.
+    expect(edits(1).blocks[0].x).toBeCloseTo(100 + 10 / s, 1);
+    expect(edits(1).blocks[0].baseline).toBeCloseTo(200 - 30 / s, 1);
   });
 });
 
 describe("DocumentView: editing text", () => {
   it("edits a paragraph in place: the original is removed and a block drawn", async () => {
     const { edits } = setup();
-    expect(screen.getByRole("radiogroup", { name: "Edit tool" })).toBeInTheDocument();
+    const bar = screen.getByRole("toolbar", { name: "Document tools" });
+    expect(within(bar).getByRole("button", { name: "Pointer" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(await paraOverlay(1));
     const ta = editor();
     expect(ta).toHaveValue("Bottom of page one");
     await userEvent.type(ta, " (revised)");
+    // Closed by a blur (macOS takes its autocomplete pop-up down only then).
+    const blur = vi.spyOn(ta, "blur");
     fireEvent.keyDown(ta, { key: "Enter", ctrlKey: true });
+    expect(blur).toHaveBeenCalled();
 
     expect(edits(0).removedObjects).toEqual([10, 11]);
     expect(edits(0).blocks).toEqual([
       expect.objectContaining({ text: "Bottom of page one (revised)", x: 72, baseline: 700, width: 306, size: 12 }),
     ]);
-    // The new block is selected in the inspector.
-    expect(screen.getByRole("heading", { name: "Text box" })).toBeInTheDocument();
+    // The new block is selected in the inspector, named as the paragraph it came from.
+    expect(screen.getByRole("heading", { name: "Paragraph" })).toBeInTheDocument();
   });
 
   it("Escape cancels, and committing unchanged text changes nothing", async () => {
@@ -420,34 +840,63 @@ describe("DocumentView: editing text", () => {
     // Too long at normal width; fits when narrowed below 95%.
     setup({ layoutLines: (a) => ((a.hScale ?? 1) < 0.95 ? 2 : 10) });
     fireEvent.click(await paraOverlay(1));
-    const budget = await screen.findByText(/lines will overlap the text below/);
-    expect(budget).toHaveTextContent("10 / 4 lines · 6 lines will overlap");
+    const budget = await screen.findByText(/overlap the text below/);
+    expect(budget).toHaveTextContent("6 lines overlap the text below");
+    // Only the typing box and the pill take presses; the wrapper around them lets
+    // them through to the text beside the pill.
+    expect(document.querySelector(".editor-box")).toHaveClass("pointer-events-none");
+    expect(editor()).toHaveClass("pointer-events-auto");
+    expect(document.querySelector(".line-budget")).toHaveClass("pointer-events-auto");
     await userEvent.click(screen.getByRole("button", { name: "Tighten to fit" }));
-    expect(await screen.findByText("2 / 4 lines")).toBeInTheDocument();
+    // Fits with room to spare: the pill goes.
+    await waitFor(() => expect(document.querySelector(".line-budget")).toBeNull());
     expect(editor().style.transform).toMatch(/scaleX\(0\.9/);
   });
 
+  it("the line pill shows only once the text overlaps what's below", async () => {
+    let lines = 1;
+    setup({ layoutLines: () => lines });
+    fireEvent.click(await paraOverlay(1));
+    await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+    expect(document.querySelector(".line-budget")).toBeNull();
+    lines = 4;
+    fireEvent.change(editor(), { target: { value: "Bottom of page one, longer" } });
+    await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(1));
+    expect(document.querySelector(".line-budget")).toBeNull();
+    lines = 5;
+    fireEvent.change(editor(), { target: { value: "Bottom of page one, longer still" } });
+    expect(await screen.findByText("1 line overlaps the text below")).toBeInTheDocument();
+  });
+
   it("says when even narrower letters will not fit", async () => {
-    const { notify } = setup({ layoutLines: () => 20 });
+    setup({ layoutLines: () => 20 });
     fireEvent.click(await paraOverlay(1));
     await userEvent.click(await screen.findByRole("button", { name: "Tighten to fit" }));
-    await waitFor(() => expect(notify).toHaveBeenCalledWith(expect.stringContaining("too long for the space"), "error"));
+    await waitFor(() => expect(toastText()).toBe("Text doesn't fitShorten it or let it overlap"));
   });
 
   it("adds a text box with the text tool", async () => {
     const { edits } = setup();
     press({ key: "t" });
-    expect(screen.getByRole("radio", { name: /Add text/ })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("button", { name: "Add text" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(surface(1), { clientX: 200, clientY: 100 });
     await userEvent.type(editor(), "New note");
     fireEvent.blur(editor());
     expect(edits(0).blocks).toEqual([expect.objectContaining({ text: "New note", font: expect.objectContaining({ family: "Helvetica" }) })]);
-    expect(screen.getByRole("radio", { name: /Select/ })).toHaveAttribute("aria-checked", "true");
+    // The tool stays until the user picks another (Lumia's rule): still Add text.
+    const bar = screen.getByRole("toolbar", { name: "Document tools" });
+    expect(within(bar).getByRole("button", { name: "Add text" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("Add text shows the add cursor, the same as Note (the pointer with an add badge)", () => {
+    setup({ tool: "text" });
+    expect(surface(1)).toHaveClass("cursor-add");
+    expect(surface(1)).not.toHaveClass("cursor-text");
   });
 
   it("an empty new text box is discarded", async () => {
     const { edits } = setup();
-    await userEvent.click(screen.getByRole("radio", { name: /Add text/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Add text" }));
     fireEvent.click(surface(1), { clientX: 10, clientY: 10 });
     fireEvent.blur(editor());
     expect(edits(0).blocks).toEqual([]);
@@ -490,8 +939,8 @@ describe("DocumentView: editing text", () => {
     expect(edits(0).blocks).toEqual([]);
   });
 
-  it("Delete key removes the selected block; Escape clears selection, then exits", async () => {
-    const { edits, onExitEdit } = setup();
+  it("Delete key removes the selected block; Escape clears the selection and keeps the tool", async () => {
+    const { edits, tool } = setup();
     fireEvent.click(await paraOverlay(1));
     await userEvent.type(editor(), "!");
     fireEvent.blur(editor());
@@ -499,10 +948,9 @@ describe("DocumentView: editing text", () => {
     press({ key: "Delete" });
     expect(edits(0).blocks).toEqual([]);
     press({ key: "t" });
-    press({ key: "Escape" }); // text tool → select tool
-    expect(onExitEdit).not.toHaveBeenCalled();
-    press({ key: "Escape" });
-    expect(onExitEdit).toHaveBeenCalled();
+    expect(tool.current).toBe("text");
+    press({ key: "Escape" }); // Esc closes things; it never changes the tool
+    expect(tool.current).toBe("text");
   });
 
   it("watermark text: delete here, or remove on all pages", async () => {
@@ -510,9 +958,12 @@ describe("DocumentView: editing text", () => {
     await waitFor(() => expect(surface(1).querySelector(".ov-loose")).not.toBeNull());
     fireEvent.click(surface(1).querySelector(".ov-loose")!);
     expect(screen.getByRole("heading", { name: "Watermark" })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Remove on all pages…" }));
-    expect(onRemoveEverywhere).toHaveBeenCalledWith("DRAFT", docId);
-    await userEvent.click(screen.getByRole("button", { name: "Delete here" }));
+    await userEvent.click(screen.getByRole("button", { name: "Delete from all pages" }));
+    // Straight to the removal, no dialog: the picked object goes with the matches.
+    expect(onRemoveEverywhere).toHaveBeenCalledWith("DRAFT", docId, { pageId: expect.any(String), objectIndex: 5 });
+    expect(screen.queryByRole("heading", { name: "Watermark" })).toBeNull();
+    fireEvent.click(surface(1).querySelector(".ov-loose")!);
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
     expect(edits(0).removedObjects).toEqual([5]);
     expect(surface(1).querySelector(".ov-loose")).toBeNull();
   });
@@ -521,9 +972,9 @@ describe("DocumentView: editing text", () => {
     const { edits } = setup();
     fireEvent.click(await paraOverlay(1));
     fireEvent.keyDown(editor(), { key: "Escape" });
-    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    press({ key: "Delete" });
     expect(edits(0).removedObjects).toEqual([10, 11]);
-    await userEvent.click(screen.getByRole("button", { name: "Restore page 1 to original" }));
+    await userEvent.click(within(screen.getByRole("toolbar", { name: "Document tools" })).getByRole("button", { name: "Restore page 1" }));
     expect(edits(0).removedObjects).toEqual([]);
   });
 
@@ -531,12 +982,6 @@ describe("DocumentView: editing text", () => {
     const { onWatermark } = setup();
     await userEvent.click(screen.getByRole("button", { name: /Watermark/ }));
     expect(onWatermark).toHaveBeenCalled();
-  });
-
-  it("edit mode shows pages unrotated with a badge", async () => {
-    setup();
-    await waitFor(() => expect(surface(2)).not.toBeNull());
-    expect(within(surface(2)).getByText(/Shown unrotated · 90° on save/)).toBeInTheDocument();
   });
 });
 
@@ -549,11 +994,12 @@ describe("DocumentView: text extraction failure", () => {
         return TEXT[a.pageIndex as number];
       },
     });
-    const notice = await within(surface(1)).findByText(/Text could not be read on this page: Text layer is damaged/);
+    expect(await within(surface(1)).findByText("Couldn't read text on this page")).toBeInTheDocument();
+    expect(within(surface(1)).getByText("Text layer is damaged")).toBeInTheDocument();
     fail = false;
-    await userEvent.click(within(notice).getByRole("button", { name: "Retry" }));
+    await userEvent.click(within(surface(1)).getByRole("button", { name: "Retry" }));
     expect(await paraOverlay(1)).toBeTruthy();
-    expect(within(surface(1)).queryByText(/could not be read/)).not.toBeInTheDocument();
+    expect(within(surface(1)).queryByText(/Couldn't read text/)).not.toBeInTheDocument();
   });
 });
 
@@ -563,19 +1009,20 @@ describe("DocumentView: paragraph across a page break", () => {
     fireEvent.click(await paraOverlay(1));
     fireEvent.keyDown(editor(), { key: "Escape" });
     expect(screen.getByRole("heading", { name: "Paragraph" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Continued from previous…" })).toBeDisabled();
-    await userEvent.click(screen.getByRole("button", { name: "Continues on next page…" }));
-    expect(screen.getByText(/Click the paragraph on page 2 where this text continues/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getByRole("button", { name: "Link to previous page…" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Link to next page…" }));
+    expect(screen.getByText(/Click where this text continues on page 2/)).toBeInTheDocument();
     const target = await paraOverlay(2);
-    expect(target).toHaveAttribute("title", "Link to this paragraph");
+    expect(target).toHaveAttribute("data-tip", "Link");
     fireEvent.click(target);
-    expect(await screen.findByRole("heading", { name: "Paragraph across pages 1–2" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Linked paragraph (pages 1–2)" })).toBeInTheDocument();
     return s;
   }
 
   it("links two halves, edits them as one and applies to both pages", async () => {
     const { edits, state } = await linkParagraphs();
-    const ta = screen.getByRole("textbox", { name: "" });
+    const ta = screen.getByRole("textbox", { name: "Paragraph text" });
     expect(ta).toHaveValue("Bottom of page one top of page two");
     await userEvent.type(ta, " more");
     const apply = screen.getByRole("button", { name: "Link and apply" });
@@ -587,7 +1034,7 @@ describe("DocumentView: paragraph across a page break", () => {
     expect(edits(1).removedObjects).toEqual([20]);
     expect(edits(0).blocks[0].text).toBe("Bottom of page one top of page two more");
     // The first half is selected and shown as linked.
-    expect(screen.getByRole("heading", { name: "Linked paragraph · pages 1–2" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Linked paragraph (pages 1–2)" })).toBeInTheDocument();
 
     // Restyle re-flows both halves.
     await userEvent.click(screen.getByRole("button", { name: "Align center" }));
@@ -611,7 +1058,7 @@ describe("DocumentView: paragraph across a page break", () => {
 
   it("cancel leaves the page untouched", async () => {
     const { edits } = await linkParagraphs();
-    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(within(document.querySelector<HTMLElement>(".link-editor")!).getByRole("button", { name: "Cancel" }));
     expect(edits(0)).toEqual({ removedObjects: [], removedAnnots: [], blocks: [] });
   });
 
@@ -619,12 +1066,15 @@ describe("DocumentView: paragraph across a page break", () => {
     setup();
     fireEvent.click(await paraOverlay(1));
     fireEvent.keyDown(editor(), { key: "Escape" });
-    await userEvent.click(screen.getByRole("button", { name: "Continues on next page…" }));
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    await userEvent.click(screen.getByRole("button", { name: "Link to next page…" }));
+    // An info toast while picking, with Cancel.
+    expect(screen.getByRole("status")).toHaveTextContent("Click where this text continues on page 2");
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByText(/Click the paragraph on page 2/)).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Continues on next page…" }));
+    await waitFor(() => expect(screen.queryByText(/Click where this text continues on page 2/)).not.toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: "Link to next page…" }));
     press({ key: "Escape" });
-    expect(screen.queryByText(/Click the paragraph on page 2/)).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText(/Click where this text continues on page 2/)).not.toBeInTheDocument());
   });
 
   it("re-flow that does not fit is refused with a message", async () => {
@@ -632,7 +1082,8 @@ describe("DocumentView: paragraph across a page break", () => {
     const s = setup({ layoutLines: () => lines });
     fireEvent.click(await paraOverlay(1));
     fireEvent.keyDown(editor(), { key: "Escape" });
-    await userEvent.click(screen.getByRole("button", { name: "Continues on next page…" }));
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    await userEvent.click(screen.getByRole("button", { name: "Link to next page…" }));
     fireEvent.click(await paraOverlay(2));
     await waitFor(() => expect(screen.getByRole("button", { name: "Link and apply" })).toBeEnabled());
     await userEvent.click(screen.getByRole("button", { name: "Link and apply" }));
@@ -641,7 +1092,8 @@ describe("DocumentView: paragraph across a page break", () => {
     await userEvent.clear(size);
     await userEvent.type(size, "40");
     await act(async () => fireEvent.blur(size));
-    await waitFor(() => expect(s.notify).toHaveBeenCalledWith(expect.stringContaining("That change does not fit"), "error"));
+    await waitFor(() => expect(toastText()).toMatch(/^Text doesn't fit\d+ lines too long for page 2$/));
+    expect(s.state.ws.links).toHaveLength(1);
   });
 });
 
@@ -669,7 +1121,8 @@ describe("DocumentView: comments in read view", () => {
     await act(async () => {});
   };
 
-  it("adds a note: click with the Note tool, type, Save; clicking away closes without adding another", async () => {
+  it("adds a note: click with the Note tool, type, Save; clicking elsewhere places the next one there", async () => {
+    act(() => saveAuthor("Linh"));
     const s = setup({ mode: "read", pages: 1, tool: "note" });
     fireEvent.pointerDown(capture(), { button: 0, ...pointAt(110, 210) });
     const box = screen.getByRole("textbox", { name: "Comment text" });
@@ -682,23 +1135,30 @@ describe("DocumentView: comments in read view", () => {
     expect(note.kind === "note" && note.x).toBeCloseTo(100, 0);
     expect(note.kind === "note" && note.y).toBeCloseTo(200, 0);
     expect(note.id).toMatch(/^nova-note-/);
+    // The name from Settings › Comments.
+    expect(note.author).toBe("Linh");
     expect(note.date).toMatch(/^D:\d{14}[+-]\d{2}'\d{2}'$/);
     // Saved and closed.
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(s.edits(0).annotations).toHaveLength(1);
 
-    // A new note, then a click elsewhere: the typed text is kept, and no second note opens.
+    // A new note, then a click elsewhere: the typed text is kept, and a new note
+    // opens where the click was (like Add text).
     fireEvent.pointerDown(capture(), { button: 0, ...pointAt(300, 300) });
     await userEvent.type(screen.getByRole("textbox", { name: "Comment text" }), "Second");
     fireEvent.pointerDown(capture(), { button: 0, ...pointAt(400, 400) });
     await act(async () => {});
-    expect(screen.queryByRole("dialog")).toBeNull();
     expect(s.edits(0).annotations!.map((a) => a.contents)).toEqual(["Check this", "Second"]);
+    expect(screen.getByRole("dialog", { name: "New note" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Comment text" })).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "Comment text" })).toHaveFocus();
 
-    // An empty new note is dropped when clicked away.
+    // An empty new note is dropped when the next click places another.
     fireEvent.pointerDown(capture(), { button: 0, ...pointAt(300, 500) });
-    fireEvent.pointerDown(capture(), { button: 0, ...pointAt(400, 600) });
     await act(async () => {});
+    expect(screen.getAllByRole("dialog", { name: "New note" })).toHaveLength(1);
+    expect(s.edits(0).annotations).toHaveLength(2);
+    press({ key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(s.edits(0).annotations).toHaveLength(2);
 
@@ -810,6 +1270,42 @@ describe("DocumentView: comments in read view", () => {
     expect(nudged.contents).toBe("Comment 0!");
   });
 
+  it("drawings drag to move and nudge with the arrow keys, like notes", async () => {
+    const ink = { strokes: [[{ x: 102, y: 104 }, { x: 118, y: 110 }]], width: 2, opacity: 1 };
+    const s = setup({
+      mode: "read",
+      pages: 1,
+      tool: "pointer",
+      edits: { 0: { ...EMPTY_EDITS, annotations: [newInk("i1")] } },
+      annots: { 0: [annotInfo(0, { subtype: "Ink", ink })] },
+    });
+    // The new drawing: points (10, 10) to (30, 20), its bounds from (9, 9).
+    const hit = screen.getByTestId("annot-i1");
+    fireEvent.pointerDown(hit, { button: 0, ...pointAt(20, 15) });
+    fireEvent.pointerMove(hit, pointAt(120, 115));
+    fireEvent.pointerUp(hit, pointAt(120, 115));
+    const i1 = () => s.edits(0).annotations![0] as NewAnnot & { kind: "ink" };
+    expect(i1().strokes[0][0].x).toBeCloseTo(110, 1);
+    expect(i1().strokes[0][0].y).toBeCloseTo(110, 1);
+    await userEvent.click(screen.getByTestId("annot-i1"));
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    press({ key: "ArrowLeft", shiftKey: true });
+    expect(i1().strokes[0][0].x).toBeCloseTo(100, 1);
+
+    // The drawing in the file (rect at 100, 100) moves by its rect and nudges too.
+    const fileHit = await screen.findByTestId("file-annot-0");
+    fireEvent.pointerDown(fileHit, { button: 0, ...pointAt(105, 105) });
+    fireEvent.pointerMove(fileHit, pointAt(305, 405));
+    fireEvent.pointerUp(fileHit, pointAt(305, 405));
+    const [change] = s.edits(0).changedAnnots!;
+    expect(change.index).toBe(0);
+    expect(change.at!.x).toBeCloseTo(300, 1);
+    await userEvent.click(screen.getByTestId("file-annot-0"));
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    press({ key: "ArrowUp" });
+    expect(s.edits(0).changedAnnots![0].at!.y).toBeCloseTo(change.at!.y - 1, 1);
+  });
+
   it("arrow keys leave markup alone, and do nothing with no comment open", async () => {
     const edits = { 0: { ...EMPTY_EDITS, annotations: [newHighlight("h1")] } };
     const s = setup({ mode: "read", pages: 1, edits });
@@ -834,28 +1330,125 @@ describe("DocumentView: comments in read view", () => {
   it("selects text to copy or highlight; Esc steps back to the hand", async () => {
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-    const s = setup({ mode: "read", pages: 1, tool: "select", chars: { 0: HELLO } });
+    const s = setup({ mode: "read", pages: 1, tool: "pointer", chars: { 0: HELLO } });
     await charsLoaded();
     drag([75, 105], [115, 105]);
     expect(screen.getByRole("toolbar", { name: "Selected text" })).toBeInTheDocument();
     press({ key: "c", ctrlKey: true });
     expect(writeText).toHaveBeenCalledWith("Hello");
-    await waitFor(() => expect(s.notify).toHaveBeenCalledWith("Copied"));
+    await waitFor(() => expect(toastText()).toBe("Text copied"));
 
     press({ key: "Escape" });
     expect(screen.queryByRole("toolbar", { name: "Selected text" })).toBeNull();
 
     // Again, and highlight it this time.
     drag([75, 105], [115, 105]);
-    await userEvent.click(screen.getByRole("button", { name: /Highlight/ }));
+    await userEvent.click(within(screen.getByRole("toolbar", { name: "Selected text" })).getByRole("button", { name: /Highlight/ }));
     expect(s.edits(0).annotations).toEqual([
       expect.objectContaining({ kind: "highlight", rects: [{ x: 72, y: 100, width: 50, height: 12 }] }),
     ]);
     expect(screen.getByRole("dialog", { name: "Highlight" })).toBeInTheDocument();
     press({ key: "Escape" }); // closes the card
     expect(screen.queryByRole("dialog")).toBeNull();
-    press({ key: "Escape" }); // back to the hand
-    expect(s.tool.current).toBe("hand");
+    press({ key: "Escape" }); // nothing else open: the tool stays
+    expect(s.tool.current).toBe("pointer");
+  });
+
+  it("a press anywhere lets go of selected text, and the press still does its own thing", async () => {
+    setup({ mode: "read", pages: 1, tool: "pointer", chars: { 0: HELLO } });
+    await paraOverlay(1);
+    await charsLoaded();
+    const bar = () => screen.queryByRole("toolbar", { name: "Selected text" });
+    drag([75, 105], [115, 105]);
+    expect(bar()).toBeInTheDocument();
+    // On a paragraph: the selection goes and the paragraph opens.
+    fireEvent.pointerDown(capture(), { button: 0, ...pointAt(200, 705) });
+    fireEvent.pointerUp(capture(), { pointerId: 1 });
+    expect(bar()).toBeNull();
+    expect(editor()).toHaveValue("Bottom of page one");
+    press({ key: "Escape" });
+
+    // On white space of the page, and off the pages: the selection goes.
+    drag([75, 105], [115, 105]);
+    fireEvent.pointerDown(capture(), { button: 0, ...pointAt(300, 400) });
+    fireEvent.pointerUp(capture(), { pointerId: 1 });
+    expect(bar()).toBeNull();
+    drag([75, 105], [115, 105]);
+    fireEvent.pointerDown(document.body);
+    expect(bar()).toBeNull();
+    // Its own buttons keep it.
+    drag([75, 105], [115, 105]);
+    fireEvent.pointerDown(within(bar()!).getByRole("button", { name: "Copy" }));
+    expect(bar()).toBeInTheDocument();
+  });
+
+  it("a press in the document off the typing box ends the typing and saves it; the press still picks what it hits", async () => {
+    const s = setup({ mode: "read", pages: 1, tool: "pointer", edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 200 })] } } });
+    await paraOverlay(1);
+    await charsLoaded();
+    const open = () => {
+      fireEvent.pointerDown(capture(), { button: 0, ...pointAt(200, 705) });
+      fireEvent.pointerUp(capture(), { pointerId: 1 });
+      act(() => editor().focus());
+    };
+    // A press inside the typing box keeps it open.
+    open();
+    fireEvent.pointerDown(editor());
+    expect(editor()).toHaveFocus();
+    // White space: the typing ends, the text is kept.
+    fireEvent.change(editor(), { target: { value: "Changed once" } });
+    fireEvent.pointerDown(capture(), { button: 0, ...pointAt(300, 400) });
+    // Gone in one step: no outline around the saved box while the button is down.
+    expect(screen.queryByRole("textbox", { name: "" })).not.toBeInTheDocument();
+    expect(surface(1).querySelector(".ov-block.selected")).toBeNull();
+    fireEvent.pointerUp(capture(), { pointerId: 1 });
+    expect(screen.queryByRole("textbox", { name: "" })).not.toBeInTheDocument();
+    expect(s.edits(0).blocks.map((b) => b.text)).toContain("Changed once");
+    // Typing in a text box, then a press on another one: the typing ends and the
+    // other box is picked.
+    fireEvent.doubleClick(surface(1).querySelectorAll<HTMLElement>(".ov-block")[0]);
+    act(() => editor().focus());
+    expect(surface(1).querySelectorAll(".ov-block")).toHaveLength(1);
+    fireEvent.pointerDown(surface(1).querySelector<HTMLElement>(".ov-block")!, { button: 0, pointerId: 1 });
+    expect(screen.queryByRole("textbox", { name: "" })).not.toBeInTheDocument();
+    expect(surface(1).querySelector(".ov-block.selected")).not.toBeNull();
+  });
+
+  it("one thing is picked at a time: a press elsewhere lets go of a comment or a text box", async () => {
+    setup({
+      mode: "read",
+      pages: 1,
+      tool: "pointer",
+      edits: { 0: { ...EMPTY_EDITS, annotations: [newNote("n1")], blocks: [block("b1", { x: 100, baseline: 200 })] } },
+    });
+    await waitFor(() => expect(surface(1).querySelector(".ov-block")).not.toBeNull());
+    const card = () => screen.queryByRole("dialog", { name: "Note" });
+    const box = () => surface(1).querySelector<HTMLElement>(".ov-block")!;
+    const picked = () => surface(1).querySelector(".ov-block.selected");
+    // An open comment, then a press on a text box: the card closes, the box is picked.
+    await userEvent.click(screen.getByTestId("annot-n1"));
+    expect(card()).toBeInTheDocument();
+    fireEvent.pointerDown(box(), { button: 0, pointerId: 1 });
+    fireEvent.pointerUp(box(), { pointerId: 1 });
+    expect(card()).toBeNull();
+    expect(picked()).not.toBeNull();
+    // A picked box, then a press on a comment: the box lets go, the card opens.
+    await userEvent.click(screen.getByTestId("annot-n1"));
+    expect(card()).toBeInTheDocument();
+    expect(picked()).toBeNull();
+    // Its own card keeps it open; a press outside the document closes it.
+    fireEvent.pointerDown(within(card()!).getByRole("textbox", { name: "Comment text" }));
+    expect(card()).toBeInTheDocument();
+    fireEvent.pointerDown(document.body);
+    expect(card()).toBeNull();
+    // A picked box stays picked for presses outside the document (the Inspector
+    // changes it), and lets go on a press in the document off the pages.
+    fireEvent.pointerDown(box(), { button: 0, pointerId: 1 });
+    fireEvent.pointerUp(box(), { pointerId: 1 });
+    fireEvent.pointerDown(document.body);
+    expect(picked()).not.toBeNull();
+    fireEvent.pointerDown(document.querySelector<HTMLElement>(".doc-scroll")!);
+    expect(picked()).toBeNull();
   });
 
   it("copy failures are reported", async () => {
@@ -863,11 +1456,11 @@ describe("DocumentView: comments in read view", () => {
       configurable: true,
       value: { writeText: vi.fn(async () => Promise.reject(new Error("denied"))) },
     });
-    const s = setup({ mode: "read", pages: 1, tool: "select", chars: { 0: HELLO } });
+    setup({ mode: "read", pages: 1, tool: "pointer", chars: { 0: HELLO } });
     await charsLoaded();
     drag([75, 105], [95, 105]);
-    await userEvent.click(screen.getByRole("button", { name: /Copy/ }));
-    await waitFor(() => expect(s.notify).toHaveBeenCalledWith("denied", "error"));
+    await userEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(toastText()).toBe("Couldn't copy textdenied"));
   });
 
   it("clicking the page with the hand closes a card", async () => {
@@ -881,40 +1474,41 @@ describe("DocumentView: comments in read view", () => {
   it("the Comments tab lists comments and opens one", async () => {
     const s = setup({ mode: "read", pages: 3, tool: "ink", annots: { 2: [annotInfo(0, { contents: "On page three" })] } });
     const strip = screen.getByRole("complementary", { name: "Pages" });
-    await userEvent.click(within(strip).getByRole("tab", { name: "Comments" }));
+    await userEvent.click(within(strip).getByRole("button", { name: "Comments" }));
     await userEvent.click(await screen.findByRole("button", { name: /On page three/ }));
-    expect(s.tool.current).toBe("hand");
+    // Draw keeps working with comments: the card opens, the tool stays.
+    expect(s.tool.current).toBe("ink");
     expect(await screen.findByRole("dialog", { name: "Note" })).toBeInTheDocument();
     expect(document.querySelector<HTMLElement>(".doc-scroll")!.scrollTop).toBeGreaterThan(1000);
-    // The author name typed there goes on new comments, and is remembered.
-    await userEvent.type(screen.getByRole("textbox", { name: "Your name on new comments" }), "Linh");
-    expect(localStorage.getItem("novapdf.author")).toBe("Linh");
-    localStorage.removeItem("novapdf.author");
+    // The author field moved to Settings › Comments.
+    expect(screen.queryByRole("textbox", { name: "Your name on new comments" })).toBeNull();
   });
 
-  it("switching to edit mode saves a note being written; edit mode shows comments dimmed", async () => {
+  it("switching to Add text saves a note being written and shows comments dimmed; with Add text the Comments tab only scrolls to a comment", async () => {
     const s = setup({ mode: "read", pages: 1, tool: "note" });
     fireEvent.pointerDown(capture(), { button: 0, ...pointAt(100, 100) });
     await userEvent.type(screen.getByRole("textbox", { name: "Comment text" }), "Half-written");
-    await s.switchMode("edit");
+    await s.useTool("text");
     expect(s.edits(0).annotations).toEqual([expect.objectContaining({ kind: "note", contents: "Half-written" })]);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(surface(1).querySelector(".annot-layer.dim [data-kind=note]")).not.toBeNull();
     expect(surface(1).querySelector(".annot-capture")).toBeNull();
-    // Opening a comment from the Comments tab in edit mode only scrolls to it.
+    // With Add text, opening a comment from the Comments tab only scrolls to it:
+    // the tool stays, and Add text doesn't open comments.
     const strip = screen.getByRole("complementary", { name: "Pages" });
-    await userEvent.click(within(strip).getByRole("tab", { name: "Comments" }));
+    await userEvent.click(within(strip).getByRole("button", { name: "Comments" }));
     await userEvent.click(await screen.findByRole("button", { name: /Half-written/ }));
+    expect(s.tool.current).toBe("text");
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("warns when an edited paragraph sits under a highlight", async () => {
     const hl = newHighlight("h1", { rects: [{ x: 80, y: 695, width: 50, height: 12 }] });
-    const s = setup({ edits: { 0: { ...EMPTY_EDITS, annotations: [hl] } } });
+    setup({ edits: { 0: { ...EMPTY_EDITS, annotations: [hl] } } });
     fireEvent.click(await paraOverlay(1));
     await userEvent.type(editor(), " (revised)");
     fireEvent.keyDown(editor(), { key: "Enter", ctrlKey: true });
-    expect(s.notify).toHaveBeenCalledWith(expect.stringContaining("has a highlight on it"));
+    expect(toastText()).toBe("Highlight kept in place");
   });
 });
 
@@ -935,8 +1529,10 @@ describe("DocumentView: find in document", () => {
   };
 
   it("marks every match, shows the count, and steps through them with wrap-around", async () => {
+    // A drawing tool: no Pointer reading characters for its I-beam, so the
+    // count below is Find's own.
     const { onFindClose } = setup({
-      mode: "read",
+      tool: "ink",
       pages: 3,
       find: true,
       chars: { 0: line("soil and soil", 100), 2: line("more soil", 300) },
@@ -980,15 +1576,15 @@ describe("DocumentView: find in document", () => {
   });
 
   it("a new query replaces a search that has not started yet", async () => {
-    setup({ mode: "read", pages: 1, find: true, chars: { 0: line("soil", 100) } });
+    setup({ tool: "ink", pages: 1, find: true, chars: { 0: line("soil", 100) } });
     fireEvent.change(findBox(), { target: { value: "so" } });
     await type("soil");
     await waitFor(() => expect(findStatus()).toHaveTextContent("1 of 1"));
     expect(tauriMock.calls("text_chars")).toHaveLength(1);
   });
 
-  it("is a read-view tool: edit mode has no find box", () => {
+  it("works with every tool, Edit text included", () => {
     setup({ mode: "edit", find: true });
-    expect(screen.queryByRole("textbox", { name: "Find in document" })).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Find in document" })).toBeInTheDocument();
   });
 });

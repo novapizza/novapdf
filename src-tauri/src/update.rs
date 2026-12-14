@@ -101,7 +101,7 @@ pub async fn download_update(pending: State<'_, PendingUpdate>) -> Result<(), St
         if p.bytes.is_some() {
             return Ok(());
         }
-        p.update.clone().ok_or("No update is pending. Check for updates first.")?
+        p.update.clone().ok_or("No update found. Check for updates first.")?
     };
     let bytes = update.download(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
     let mut p = pending.0.lock().unwrap();
@@ -124,7 +124,7 @@ pub fn discard_update(pending: State<'_, PendingUpdate>) {
 #[tauri::command]
 pub async fn install_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<(), String> {
     let Pending { update, bytes } = std::mem::take(&mut *pending.0.lock().unwrap());
-    let update = update.ok_or("No update is pending. Check for updates first.")?;
+    let update = update.ok_or("No update found. Check for updates first.")?;
     // On Windows both calls start the installer and exit the process; the
     // installer then relaunches the app.
     match bytes {
