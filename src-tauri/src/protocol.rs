@@ -155,15 +155,57 @@ pub struct PageEdits {
     /// Annotations created in the app.
     #[serde(default)]
     pub annotations: Vec<NewAnnot>,
+    /// Values filled into form fields already in the file.
+    #[serde(default)]
+    pub fields: Vec<FieldEdit>,
 }
 
 impl PageEdits {
     pub fn is_empty(&self) -> bool {
+        self.page_is_unchanged() && self.fields.is_empty()
+    }
+
+    /// Nothing but form fields is changed: the page can be drawn or copied as it is.
+    pub fn page_is_unchanged(&self) -> bool {
         self.removed_objects.is_empty()
             && self.removed_annots.is_empty()
             && self.blocks.is_empty()
             && self.changed_annots.is_empty()
             && self.annotations.is_empty()
+    }
+}
+
+/// A value filled into a form field already in the file. Exactly one of `text`,
+/// `checked` and `selected` is set, matching the field's kind.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldEdit {
+    /// Index of the field's widget among the annotations of the original page.
+    pub index: u32,
+    /// New text of a text field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// New state of a check box; a radio button can only be turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    /// Index of the option picked in a dropdown or list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<u32>,
+}
+
+impl FieldEdit {
+    pub fn validate(&self) -> Result<(), String> {
+        let set = self.text.is_some() as u8 + self.checked.is_some() as u8 + self.selected.is_some() as u8;
+        if set != 1 {
+            return Err("A form field needs exactly one value".into());
+        }
+        if self.text.as_ref().is_some_and(|t| t.chars().count() > MAX_FIELD_TEXT || t.contains('\0')) {
+            return Err("Form field text is too long or not valid".into());
+        }
+        if self.selected.is_some_and(|i| i as usize >= MAX_FIELD_OPTIONS) {
+            return Err("Form field option is out of range".into());
+        }
+        Ok(())
     }
 }
 
@@ -381,6 +423,91 @@ pub struct PageAnnots {
     pub more: u32,
 }
 
+/// The kinds of form field the app fills in. Buttons and signatures are not listed.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldKind {
+    Text,
+    Checkbox,
+    Radio,
+    /// A dropdown.
+    Combo,
+    List,
+}
+
+/// A form field's widget on a page, as listed for the form overlay.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldInfo {
+    /// Index among the page's annotations (the index `FieldEdit` uses).
+    pub index: u32,
+    pub kind: FieldKind,
+    /// Full field name, cut to `MAX_FIELD_NAME` characters. Radio buttons of one group
+    /// share it.
+    pub name: String,
+    /// Bounds in display space.
+    pub rect: Rect,
+    /// Text of a text field, cut to `MAX_FIELD_TEXT` characters (a cut field is
+    /// `read_only`). Empty for other kinds.
+    pub value: String,
+    /// State of a check box or radio button.
+    pub checked: bool,
+    /// Labels of a dropdown's or list's options.
+    pub options: Vec<String>,
+    /// Index of the option picked.
+    pub selected: Option<u32>,
+    /// The file forbids changes, or the app cannot change it safely.
+    pub read_only: bool,
+    pub multiline: bool,
+    pub password: bool,
+    /// Most characters the field takes, when the file says.
+    pub max_len: Option<u32>,
+    /// Font size in points; 0 when the field sizes its text to fit.
+    pub font_size: f32,
+    /// 0 left, 1 centred, 2 right.
+    pub align: u8,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PageFields {
+    pub page_index: i32,
+    pub fields: Vec<FieldInfo>,
+    /// Fields on the page beyond the per-page cap, not listed.
+    pub more: u32,
+}
+
+/// Most form fields listed or filled on one page.
+pub const MAX_FIELDS_PER_PAGE: usize = 2000;
+/// Longest text of a form field, in characters.
+pub const MAX_FIELD_TEXT: usize = 20_000;
+/// Longest field name and option label, in characters.
+pub const MAX_FIELD_NAME: usize = 256;
+/// Most options listed for one dropdown or list.
+pub const MAX_FIELD_OPTIONS: usize = 1000;
+
+impl PageFields {
+    /// Checks what a worker listed: it parsed a hostile file, so its output is
+    /// untrusted too.
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = self.fields.len() <= MAX_FIELDS_PER_PAGE
+            && self.fields.iter().all(|f| {
+                f.name.chars().count() <= MAX_FIELD_NAME
+                    && f.value.chars().count() <= MAX_FIELD_TEXT
+                    && f.options.len() <= MAX_FIELD_OPTIONS
+                    && f.options.iter().all(|o| o.chars().count() <= MAX_FIELD_NAME)
+                    && f.selected.is_none_or(|i| (i as usize) < f.options.len())
+                    && coord_ok(f.rect.x)
+                    && coord_ok(f.rect.y)
+                    && finite_in(f.rect.width, 0.0, 20_000.0)
+                    && finite_in(f.rect.height, 0.0, 20_000.0)
+                    && finite_in(f.font_size, 0.0, 1000.0)
+                    && f.align <= 2
+            });
+        if ok { Ok(()) } else { Err("The PDF engine returned invalid form fields.".into()) }
+    }
+}
+
 /// Most ink points listed for one page; drawings past it are listed without strokes.
 pub const MAX_PAGE_INK_POINTS: usize = 100_000;
 
@@ -519,6 +646,10 @@ pub enum Request {
     /// Comments on pages `first .. first + count` (at most `MAX_ANNOT_PAGES`).
     #[serde(rename_all = "camelCase")]
     Annotations { doc_id: DocId, first: i32, count: i32 },
+    /// Form fields on pages `first .. first + count` (at most `MAX_ANNOT_PAGES`). The
+    /// reply is empty when the document has no form.
+    #[serde(rename_all = "camelCase")]
+    Fields { doc_id: DocId, first: i32, count: i32 },
     #[serde(rename_all = "camelCase")]
     TextChars { doc_id: DocId, page_index: i32 },
     /// The document's bookmarks.
@@ -670,6 +801,7 @@ impl Request {
             | Request::Extract { doc_id, .. }
             | Request::FindWatermarks { doc_id, .. }
             | Request::Annotations { doc_id, .. }
+            | Request::Fields { doc_id, .. }
             | Request::TextChars { doc_id, .. }
             | Request::Outline { doc_id } => vec![*doc_id],
             Request::Save { pages, .. } => {
@@ -815,6 +947,12 @@ impl PageEdits {
                 return Err("Comment has invalid geometry".into());
             }
             validate_pdf_date(&c.date)?;
+        }
+        if self.fields.len() > MAX_FIELDS_PER_PAGE {
+            return Err("Too many form fields on one page".into());
+        }
+        for f in &self.fields {
+            f.validate()?;
         }
         Ok(())
     }

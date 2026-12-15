@@ -63,6 +63,8 @@ export interface History {
   present: Workspace;
   future: Workspace[];
   saved: Workspace;
+  /** The `merge` key of the last change, when it had one. */
+  merge?: string;
 }
 
 const HISTORY_LIMIT = 200;
@@ -73,7 +75,9 @@ export type Action =
   | { type: "delete"; ids: string[] }
   | { type: "move"; ids: string[]; overId: string }
   | { type: "rotate"; ids: string[]; delta: 90 | -90 | 180 }
-  | { type: "setEdits"; updates: { id: string; edits: PageEdits }[]; links?: ParagraphLink[] }
+  /** `merge`: changes in a row with the same key are one undo step (typing into a
+   *  form field). */
+  | { type: "setEdits"; updates: { id: string; edits: PageEdits }[]; links?: ParagraphLink[]; merge?: string }
   | { type: "setWatermark"; watermark: Watermark | null }
   | { type: "undo" }
   | { type: "redo" }
@@ -117,12 +121,14 @@ export function pruneLinks(ws: Workspace): Workspace {
   return links.length === ws.links.length ? ws : { ...ws, links };
 }
 
-function commit(h: History, raw: Workspace): History {
+function commit(h: History, raw: Workspace, merge?: string): History {
   if (raw === h.present) return h;
   const next = pruneLinks(raw);
+  // The step before this one is the same change, still going on: replace it.
+  if (merge && h.merge === merge && h.past.length > 0) return { ...h, present: next, future: [] };
   const past = [...h.past, h.present];
   if (past.length > HISTORY_LIMIT) past.shift();
-  return { ...h, past, present: next, future: [] };
+  return { ...h, past, present: next, future: [], merge };
 }
 
 /** Moves the selected pages as one block next to `overId`, keeping their order. */
@@ -173,22 +179,23 @@ export function reducer(h: History, a: Action): History {
         ...ws,
         pages: ws.pages.map((p) => (map.has(p.id) ? { ...p, edits: map.get(p.id)! } : p)),
         links: a.links ?? ws.links,
-      });
+      }, a.merge);
     }
     case "setWatermark":
       return commit(h, { ...ws, watermark: a.watermark });
     case "undo": {
       if (h.past.length === 0) return h;
       const prev = h.past[h.past.length - 1];
-      return { ...h, past: h.past.slice(0, -1), present: prev, future: [h.present, ...h.future] };
+      return { ...h, past: h.past.slice(0, -1), present: prev, future: [h.present, ...h.future], merge: undefined };
     }
     case "redo": {
       if (h.future.length === 0) return h;
       const [next, ...future] = h.future;
-      return { ...h, past: [...h.past, h.present], present: next, future };
+      return { ...h, past: [...h.past, h.present], present: next, future, merge: undefined };
     }
     case "markSaved":
-      return { ...h, saved: h.present };
+      // A change after a save is a step of its own: undoing it leads back to the save.
+      return { ...h, saved: h.present, merge: undefined };
   }
 }
 

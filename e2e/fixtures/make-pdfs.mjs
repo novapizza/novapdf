@@ -15,6 +15,8 @@
 //             of the app's own encryption code.
 // photo.pdf   1 Letter page: a heading and a busy 1200 x 900 picture drawn 4 x 3 inches,
 //             about 300 ppi (for Compress), see PHOTO.
+// form.pdf    1 Letter page with a form (AcroForm), see FORM: a text field under a
+//             parent field, a check box, a radio group and a dropdown.
 // not-a.pdf   Text with a .pdf name (must be rejected).
 // letter.docx  A two-page Word file (Letter size, a page break between two paragraphs),
 //             see LETTER. A stored zip written by hand, like the PDFs.
@@ -291,6 +293,75 @@ export const SAMPLE = {
   watermark: "SAMPLE",
 };
 
+/** form.pdf: field names, the values in the file, and where the fields are (PDF
+ *  points from the page's top-left). */
+export const FORM = {
+  name: { label: "applicant.name", value: "Old name" },
+  agree: { label: "agree" },
+  sex: { label: "sex" },
+  country: { label: "country", options: ["Vietnam", "Japan", "Denmark"] },
+};
+
+/**
+ * A one-page form. The name field sits under a parent field (`applicant`), and the
+ * radio group's value is held by the group, not its buttons: both are lost by a save
+ * that only copies the page. A script on the name field must not survive a save.
+ */
+export function buildFormPdf() {
+  const label = (x, y, text) => `BT /F1 11 Tf ${x} ${y} Td (${esc(text)}) Tj ET`;
+  const content = [
+    label(72, 740, "Application form"),
+    label(72, 705, "Name"),
+    label(72, 665, "I agree"),
+    label(72, 625, "Sex: M / F"),
+    label(72, 585, "Country"),
+    // The boxes the buttons sit in, drawn by the page itself.
+    "0.5 w 150 660 14 14 re S 150 620 14 14 re S 180 620 14 14 re S",
+  ].join("\n");
+  const mark = "0 0 14 14 re f";
+  const stream = (dict, data) => `<< ${dict} /Length ${data.length} >>\nstream\n${data}\nendstream`;
+  const da = "/DA (/Helv 11 Tf 0 g)";
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>",
+    "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+    `<< /Fields [5 0 R 8 0 R 9 0 R 12 0 R] ${da} /DR << /Font << /Helv 13 0 R >> >> >>`,
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 13 0 R >> >> " +
+      "/Contents 16 0 R /Annots [6 0 R 8 0 R 10 0 R 11 0 R 12 0 R] >>",
+    // 5: parent of the name field
+    "<< /T (applicant) /Kids [6 0 R] >>",
+    `<< /Type /Annot /Subtype /Widget /Parent 5 0 R /T (name) /FT /Tx /V (${FORM.name.value}) ${da} ` +
+      "/Rect [150 700 400 718] /F 4 /AA << /K << /S /JavaScript /JS (app.alert\\(1\\)) >> >> >>",
+    "<< >>",
+    // 8: check box
+    "<< /Type /Annot /Subtype /Widget /T (agree) /FT /Btn /V /Off /AS /Off /Rect [150 660 164 674] /F 4 " +
+      "/AP << /N << /Yes 14 0 R /Off 15 0 R >> >> >>",
+    // 9: radio group, its value held here
+    "<< /T (sex) /FT /Btn /Ff 32768 /V /M /Kids [10 0 R 11 0 R] >>",
+    "<< /Type /Annot /Subtype /Widget /Parent 9 0 R /Rect [150 620 164 634] /F 4 /AS /M " +
+      "/AP << /N << /M 14 0 R /Off 15 0 R >> >> >>",
+    "<< /Type /Annot /Subtype /Widget /Parent 9 0 R /Rect [180 620 194 634] /F 4 /AS /Off " +
+      "/AP << /N << /F 14 0 R /Off 15 0 R >> >> >>",
+    // 12: dropdown
+    `<< /Type /Annot /Subtype /Widget /T (country) /FT /Ch /Ff 131072 ${da} /Rect [150 580 400 598] /F 4 ` +
+      `/Opt [${FORM.country.options.map((o) => `(${o})`).join(" ")}] /V (${FORM.country.options[0]}) >>`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    stream("/Type /XObject /Subtype /Form /BBox [0 0 14 14]", mark),
+    stream("/Type /XObject /Subtype /Form /BBox [0 0 14 14]", ""),
+    stream("", content),
+  ];
+  let out = "%PDF-1.7\n";
+  const offsets = [];
+  objs.forEach((body, i) => {
+    offsets.push(out.length);
+    out += `${i + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (const o of offsets) out += `${String(o).padStart(10, "0")} 00000 n \n`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, "latin1");
+}
+
 export function writeFixtures(dir) {
   mkdirSync(dir, { recursive: true });
   const page1 = [
@@ -326,6 +397,7 @@ export function writeFixtures(dir) {
       images: [{ name: "Im1", width: PHOTO.width, height: PHOTO.height, pixels: photoPixels(PHOTO.width, PHOTO.height) }],
     }),
   );
+  writeFileSync(join(dir, "form.pdf"), buildFormPdf());
   writeFileSync(join(dir, "not-a.pdf"), "This is plain text pretending to be a PDF.\n");
   writeFileSync(
     join(dir, "protected.pdf"),

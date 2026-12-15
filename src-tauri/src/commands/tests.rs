@@ -729,6 +729,24 @@ fn comments_from_the_worker_are_checked() {
 }
 
 #[test]
+fn form_fields_from_the_worker_are_checked() {
+    let page = |name: &str| {
+        json!([{ "pageIndex": 0, "more": 0, "fields": [{
+            "index": 0, "kind": "text", "name": name, "rect": { "x": 0, "y": 0, "width": 1, "height": 1 },
+            "value": "v", "checked": false, "options": [], "selected": null, "readOnly": false,
+            "multiline": false, "password": false, "maxLen": 5, "fontSize": 0, "align": 0,
+        }] }])
+    };
+    let ok = check_fields(page("city")).unwrap();
+    assert_eq!((ok[0].fields[0].name.as_str(), ok[0].fields[0].max_len), ("city", Some(5)));
+    assert!(check_fields(json!([])).unwrap().is_empty());
+    assert!(check_fields(page(&"n".repeat(crate::protocol::MAX_FIELD_NAME + 1))).is_err());
+    assert!(check_fields(json!({ "pages": "nope" })).is_err());
+    let many = json!(vec![json!({ "pageIndex": 0, "fields": [], "more": 0 }); crate::protocol::MAX_ANNOT_PAGES as usize + 1]);
+    assert!(check_fields(many).is_err());
+}
+
+#[test]
 fn outlines_from_the_worker_are_checked() {
     let ok = serde_json::json!({ "items": [{ "title": "A", "depth": 0, "pageIndex": 2, "y": null, "open": false }], "truncated": false });
     assert_eq!(check_outline(ok).unwrap().items[0].page_index, Some(2));

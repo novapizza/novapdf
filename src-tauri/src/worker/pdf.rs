@@ -3,14 +3,15 @@
 //! Every handle is closed in `Drop`, and handles borrow their parent (`Page` borrows
 //! `Doc`, `Doc` borrows `Lib`) so a page can never outlive its document.
 
+use std::cell::OnceCell;
 use std::ffi::{c_int, c_uint, c_ulong, c_void};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr;
 
 use pdfium_render::prelude::{
-    FPDF_DOCUMENT, FPDF_DWORD, FPDF_FILEWRITE, FPDF_FONT, FPDF_PAGE, FPDF_PAGEOBJECT,
-    FPDF_TEXTPAGE, FPDF_WCHAR, FS_MATRIX, FS_RECTF, FS_SIZEF, Pdfium, PdfiumLibraryBindings,
+    FPDF_DOCUMENT, FPDF_DWORD, FPDF_FILEWRITE, FPDF_FONT, FPDF_FORMFILLINFO, FPDF_FORMHANDLE, FPDF_PAGE,
+    FPDF_PAGEOBJECT, FPDF_TEXTPAGE, FPDF_WCHAR, FS_MATRIX, FS_RECTF, FS_SIZEF, Pdfium, PdfiumLibraryBindings,
 };
 
 use crate::geometry::Matrix;
@@ -30,6 +31,7 @@ pub const FPDF_ANNOT_FILEATTACHMENT: c_int = 17;
 pub const FPDF_ANNOT_SOUND: c_int = 18;
 pub const FPDF_ANNOT_MOVIE: c_int = 19;
 pub const FPDF_ANNOT_SCREEN: c_int = 21;
+pub const FPDF_ANNOT_WIDGET: c_int = 20;
 pub const FPDF_ANNOT_WATERMARK: c_int = 24;
 pub const FPDF_ANNOT_THREED: c_int = 25;
 pub const FPDF_ANNOT_RICHMEDIA: c_int = 26;
@@ -89,6 +91,28 @@ pub struct Doc<'l> {
     /// PDFium reads lazily from this buffer, so it must live as long as the document.
     /// Declared after `h` is irrelevant: `Drop::drop` closes the document first.
     _bytes: Option<Backing>,
+    /// The password the file opened with, to open a second copy of it (`reload`).
+    password: Option<String>,
+    /// PDFium's form environment, set up on first use; `None` inside when the
+    /// document has no form.
+    form: OnceCell<Option<FormEnv>>,
+}
+
+/// PDFium's form environment for one document. PDFium keeps the pointer to the
+/// callback table, so the table lives here, boxed, until the environment is closed.
+struct FormEnv {
+    h: FPDF_FORMHANDLE,
+    _info: Box<FPDF_FORMFILLINFO>,
+}
+
+/// Form fields to draw over a page render: PDFium's page render leaves them out.
+pub struct Widgets {
+    pub form: FPDF_FORMHANDLE,
+    /// The page holding the fields. It may belong to another copy of the document
+    /// than the page being rendered, as long as both show the same page.
+    pub page: FPDF_PAGE,
+    /// Extra quarter turns for this page, so it lines up with the render.
+    pub rotate: i32,
 }
 
 impl<'l> Doc<'l> {
@@ -105,7 +129,49 @@ impl<'l> Doc<'l> {
         if h.is_null() {
             return Err(lib.last_error());
         }
-        Ok(Self { lib, h, _bytes: Some(bytes) })
+        Ok(Self { lib, h, _bytes: Some(bytes), password: password.map(str::to_string), form: OnceCell::new() })
+    }
+
+    /// The file's bytes; `None` for a document made in the app.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self._bytes.as_ref().map(Backing::bytes)
+    }
+
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+
+    /// A second, separate copy of this document, read from the same bytes. Changes
+    /// to it (filled form fields) never reach this one. It borrows this document,
+    /// whose bytes it reads.
+    pub fn reload(&self) -> Result<Doc<'_>, String> {
+        let bytes = self.bytes().ok_or("This document has no file to read again")?;
+        let h = unsafe { self.lib.b().FPDF_LoadMemDocument64(bytes, self.password()) };
+        if h.is_null() {
+            return Err(self.lib.last_error());
+        }
+        Ok(Doc { lib: self.lib, h, _bytes: None, password: None, form: OnceCell::new() })
+    }
+
+    /// PDFium's form environment for this document, or `None` when it has no form.
+    /// The build has no JavaScript engine and the callback table is empty, so scripts
+    /// and actions in the file have nothing to run on.
+    pub fn form(&self) -> Option<FPDF_FORMHANDLE> {
+        self.form
+            .get_or_init(|| {
+                let b = self.lib.b();
+                if unsafe { b.FPDF_GetFormType(self.h) } == 0 {
+                    return None;
+                }
+                // SAFETY: every field is an optional callback, a pointer or an integer,
+                // for which all-zero is valid; PDFium checks each callback before use.
+                let mut info: Box<FPDF_FORMFILLINFO> = Box::new(unsafe { std::mem::zeroed() });
+                info.version = 2;
+                let h = unsafe { b.FPDFDOC_InitFormFillEnvironment(self.h, &mut *info) };
+                (!h.is_null()).then_some(FormEnv { h, _info: info })
+            })
+            .as_ref()
+            .map(|e| e.h)
     }
 
     pub fn new_empty(lib: &'l Lib) -> Result<Self, String> {
@@ -113,7 +179,7 @@ impl<'l> Doc<'l> {
         if h.is_null() {
             return Err("Could not create a PDF document".into());
         }
-        Ok(Self { lib, h, _bytes: None })
+        Ok(Self { lib, h, _bytes: None, password: None, form: OnceCell::new() })
     }
 
     /// Appends a blank page (used by tests and future "insert page" support).
@@ -219,6 +285,9 @@ impl<'l> Doc<'l> {
 
 impl Drop for Doc<'_> {
     fn drop(&mut self) {
+        if let Some(Some(env)) = self.form.take() {
+            unsafe { self.lib.b().FPDFDOC_ExitFormFillEnvironment(env.h) };
+        }
         unsafe { self.lib.b().FPDF_CloseDocument(self.h) };
     }
 }
@@ -294,7 +363,8 @@ impl<'d> Page<'d> {
     }
 
     /// Renders to RGBA at the given pixel size. `rotate` is extra quarter turns.
-    pub fn render_rgba(&self, width: i32, height: i32, rotate: i32) -> Result<Vec<u8>, String> {
+    /// `widgets` are form fields drawn on top.
+    pub fn render_rgba(&self, width: i32, height: i32, rotate: i32, widgets: Option<&Widgets>) -> Result<Vec<u8>, String> {
         let stride = width.checked_mul(4).ok_or("Render size too large")?;
         let len = (stride as usize)
             .checked_mul(height as usize)
@@ -323,6 +393,20 @@ impl<'d> Page<'d> {
                 rotate.rem_euclid(4),
                 FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER,
             );
+            if let Some(w) = widgets {
+                // Without FPDF_ANNOT: only the fields, not the comments a second time.
+                self.b().FPDF_FFLDraw(
+                    w.form,
+                    bmp,
+                    w.page,
+                    0,
+                    0,
+                    width,
+                    height,
+                    w.rotate.rem_euclid(4),
+                    FPDF_REVERSE_BYTE_ORDER,
+                );
+            }
             self.b().FPDFBitmap_Destroy(bmp);
         }
         Ok(buf)
@@ -332,7 +416,7 @@ impl<'d> Page<'d> {
     /// such as the ones the app creates. PDFium generates them while building the
     /// page's annotation list for rendering, so a 1×1 render is enough.
     pub fn generate_annot_appearances(&self) -> Result<(), String> {
-        self.render_rgba(1, 1, 0).map(|_| ())
+        self.render_rgba(1, 1, 0, None).map(|_| ())
     }
 
     pub fn generate_content(&self) -> Result<(), String> {

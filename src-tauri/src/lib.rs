@@ -227,6 +227,7 @@ pub fn run() {
             commands::extract_page,
             commands::find_watermarks,
             commands::list_annotations,
+            commands::list_fields,
             commands::text_chars,
             commands::get_outline,
             commands::layout_text,

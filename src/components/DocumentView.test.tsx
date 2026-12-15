@@ -6,18 +6,19 @@ import { FIND_DELAY_MS, DocumentView } from "./DocumentView";
 import { renderRatio } from "./PageSurface";
 import { CALLOUT_W } from "./Inspector";
 import { type Workspace, initialHistory, reducer } from "../state/workspace";
-import type { AnnotInfo, LooseText, NewAnnot, Outline, PageEdits, PageText, TextChars } from "../lib/types";
+import type { AnnotInfo, FieldInfo, LooseText, NewAnnot, Outline, PageEdits, PageText, TextChars } from "../lib/types";
 import { EMPTY_EDITS } from "../lib/types";
 import { DEFAULT_ANNOT_STYLE } from "./AnnotationLayer";
 import { estimateBlockBox } from "../lib/fontCss";
 import { type DocMode, type DocTool, MODE_TOOLS, modeFor } from "../lib/tools";
 import { clearAnnotCache, saveAuthor } from "../lib/annotations";
+import { clearFieldCache } from "../lib/forms";
 import { setInterfaceSize } from "../lib/interfaceSize";
 import { dismissToast } from "../lib/nova/toast";
 import { ToastHost } from "./nova/Toast";
 import { boxToRotated, clearCharCache } from "../lib/textSelect";
 import { tauriMock } from "../test/tauri";
-import { JPEG_BYTES, annotInfo, block, doc, newHighlight, newInk, newNote, outlineItem, page, pageText, paragraph } from "../test/fixtures";
+import { JPEG_BYTES, annotInfo, block, doc, fieldInfo, newHighlight, newInk, newNote, outlineItem, page, pageText, paragraph } from "../test/fixtures";
 
 // jsdom has no layout: give the scroll area a real size so pages get a sensible scale.
 const sizeProps = ["clientWidth", "clientHeight"] as const;
@@ -80,6 +81,8 @@ interface Opts {
   pages?: number;
   /** Comments in the file, per page index. */
   annots?: Record<number, AnnotInfo[]>;
+  /** Form fields in the file, per page index. */
+  fields?: Record<number, FieldInfo[]>;
   chars?: Record<number, TextChars>;
   tool?: DocTool;
   /** Edits the pages start with, per page index. */
@@ -104,6 +107,10 @@ function setup(opts: Opts = {}) {
       const pageIndex = (a.first as number) + i;
       return { pageIndex, annots: opts.annots?.[pageIndex] ?? [], more: 0 };
     }),
+  );
+  // Without `fields` the document has no form: the worker lists no pages at all.
+  tauriMock.handle("list_fields", (a) =>
+    opts.fields ? [{ pageIndex: a.first, fields: opts.fields[a.first as number] ?? [], more: 0 }] : [],
   );
   tauriMock.handle("text_chars", (a) => opts.chars?.[a.pageIndex as number] ?? { codes: [], boxes: [] });
   tauriMock.handle("get_outline", () => opts.outline ?? { items: [], truncated: false });
@@ -154,7 +161,7 @@ function setup(opts: Opts = {}) {
         fonts={["Helvetica", "Times"]}
         initialPageId="A"
         onCurrentPage={() => {}}
-        onChangeEdits={(updates, links) => dispatch({ type: "setEdits", updates, links })}
+        onChangeEdits={(updates, links, merge) => dispatch({ type: "setEdits", updates, links, merge })}
         onRemoveEverywhere={onRemoveEverywhere}
         onWatermark={onWatermark}
         findRequest={opts.find ? findRequest : 0}
@@ -1651,5 +1658,60 @@ describe("DocumentView: find in document", () => {
   it("works with every tool, Edit text included", () => {
     setup({ mode: "edit", find: true });
     expect(screen.getByRole("textbox", { name: "Find in document" })).toBeInTheDocument();
+  });
+});
+
+describe("DocumentView: form fields", () => {
+  afterEach(() => clearFieldCache());
+  const FIELDS = { 0: [fieldInfo(1, { name: "name", value: "Old" }), fieldInfo(2, { name: "agree", kind: "checkbox" })] };
+  const viewRenders = () =>
+    tauriMock.calls("render_page").map((c) => c.args as { pageIndex: number; priority: string; edits: PageEdits | null });
+
+  it("are filled in with the Pointer in Read; typing is one undo step and never re-renders the page", async () => {
+    const user = userEvent.setup();
+    const { edits } = setup({ mode: "read", fields: FIELDS });
+    const name = (await screen.findByLabelText("name")) as HTMLInputElement;
+    await waitFor(() => expect(viewRenders().some((r) => r.priority === "view" && r.pageIndex === 0)).toBe(true));
+    const pageViews = () => viewRenders().filter((r) => r.priority === "view" && r.pageIndex === 0);
+    const before = pageViews().length;
+    await user.clear(name);
+    await user.type(name, "Linh");
+    expect(edits(0).fields).toEqual([{ index: 1, text: "Linh" }]);
+    await user.click(screen.getByRole("checkbox", { name: "agree" }));
+    expect(edits(0).fields).toEqual([{ index: 1, text: "Linh" }, { index: 2, checked: true }]);
+    // The page view was not rendered again: the form layer draws what was filled in.
+    expect(pageViews()).toHaveLength(before);
+    expect(pageViews().every((r) => !r.edits?.fields)).toBe(true);
+    // The filmstrip's thumbnail does carry the values, as a save does.
+    await waitFor(() => expect(viewRenders().some((r) => r.priority === "thumb" && r.edits?.fields?.length === 2)).toBe(true));
+    // Undo: the tick, then everything typed.
+    await user.click(screen.getByRole("button", { name: /^Undo/ }));
+    expect(edits(0).fields).toEqual([{ index: 1, text: "Linh" }]);
+    await user.click(screen.getByRole("button", { name: /^Undo/ }));
+    expect(edits(0).fields).toBeUndefined();
+    expect((screen.getByLabelText("name") as HTMLInputElement).value).toBe("Old");
+  });
+
+  it("take presses with the Pointer only: a comment tool or Add text leaves them alone", async () => {
+    const { useTool } = setup({ mode: "read", fields: FIELDS });
+    await screen.findByLabelText("name");
+    const layer = () => surface(1).querySelector(".form-layer")!;
+    expect(layer().className).toContain("active");
+    useTool("highlight");
+    expect(layer().className).not.toContain("active");
+    useTool("pointer");
+    expect(layer().className).toContain("active");
+    useTool("text");
+    expect(layer().className).not.toContain("active");
+    // The Pointer in Edit fills them in too.
+    useTool("pointer");
+    expect(layer().className).toContain("active");
+  });
+
+  it("a document without a form is asked once and gets no layer", async () => {
+    setup({ mode: "read" });
+    await screen.findByAltText("Page 1");
+    await waitFor(() => expect(tauriMock.calls("list_fields").length).toBeGreaterThan(0));
+    expect(document.querySelector(".form-layer")).toBeNull();
   });
 });

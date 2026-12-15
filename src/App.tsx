@@ -925,8 +925,8 @@ export default function App() {
     navigate(v === "grid" ? "grid" : "doc");
   };
   const changeEdits = useCallback(
-    (updates: { id: string; edits: PageEdits }[], links?: ParagraphLink[]) =>
-      dispatch({ type: "setEdits", updates, links }),
+    (updates: { id: string; edits: PageEdits }[], links?: ParagraphLink[], merge?: string) =>
+      dispatch({ type: "setEdits", updates, links, merge }),
     [dispatch],
   );
 

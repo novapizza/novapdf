@@ -65,13 +65,13 @@ pub fn subtype_name(subtype: c_int) -> Option<&'static str> {
 }
 
 /// An open annotation handle, closed on drop.
-struct Annot<'p> {
-    page: &'p Page<'p>,
-    h: FPDF_ANNOTATION,
+pub(super) struct Annot<'p> {
+    pub(super) page: &'p Page<'p>,
+    pub(super) h: FPDF_ANNOTATION,
 }
 
 impl<'p> Annot<'p> {
-    fn get(page: &'p Page<'p>, index: c_int) -> Option<Self> {
+    pub(super) fn get(page: &'p Page<'p>, index: c_int) -> Option<Self> {
         let h = unsafe { page.b().FPDFPage_GetAnnot(page.h, index) };
         (!h.is_null()).then_some(Self { page, h })
     }
@@ -89,7 +89,7 @@ impl<'p> Annot<'p> {
         read_utf16(|buf, len| unsafe { b.FPDFAnnot_GetStringValue(self.h, key, buf, len) })
     }
 
-    fn set_string(&self, key: &str, value: &str) {
+    pub(super) fn set_string(&self, key: &str, value: &str) {
         let wide = to_wide(value);
         unsafe { self.page.b().FPDFAnnot_SetStringValue(self.h, key, wide.as_ptr()) };
     }

@@ -18,4 +18,5 @@ export const FIXTURES = {
   protected: join(FIXTURE_DIR, "protected.pdf"),
   photo: join(FIXTURE_DIR, "photo.pdf"),
   letter: join(FIXTURE_DIR, "letter.docx"),
+  form: join(FIXTURE_DIR, "form.pdf"),
 };

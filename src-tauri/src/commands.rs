@@ -22,7 +22,7 @@ use crate::home::{Home, HomeView, Listing, list_folder, stamped};
 use crate::recent::{Recent, RecentView, now_ms};
 use crate::host::{EXTRACT_TIMEOUT, Lane, NOT_HELD, Pool, RENDER_TIMEOUT, SAVE_TIMEOUT, SCAN_TIMEOUT};
 use crate::protocol::{
-    CompressLevel, Converted, DocId, Encrypt, ImageFormat, MAX_DOCX_BYTES, NEEDS_PASSWORD, WORD_COVER, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots,
+    CompressLevel, Converted, DocId, Encrypt, ImageFormat, MAX_DOCX_BYTES, NEEDS_PASSWORD, WORD_COVER, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots, PageFields,
     PageEdits, PageInfo, PageText, Request, TextChars, Watermark, WatermarkScan,
 };
 
@@ -1070,6 +1070,37 @@ pub async fn list_annotations(
         .call(lane, Request::Annotations { doc_id, first, count }, EXTRACT_TIMEOUT)
         .await?;
     check_annotations(v)
+}
+
+/// Form fields in the file, for a range of pages; empty when the file has no form.
+/// `background` sends the request to a thumbnail worker, as for comments.
+#[tauri::command]
+pub async fn list_fields(
+    state: State<'_, AppState>,
+    doc_id: DocId,
+    first: i32,
+    count: i32,
+    background: bool,
+) -> Result<Vec<PageFields>, String> {
+    page_range(first, count)?;
+    let lane = if background { Lane::Background } else { Lane::Interactive };
+    let (v, _) = state
+        .pool
+        .call(lane, Request::Fields { doc_id, first, count }, EXTRACT_TIMEOUT)
+        .await?;
+    check_fields(v)
+}
+
+/// Worker output is untrusted: decode it, then check the bounds of every page.
+pub fn check_fields(v: serde_json::Value) -> Result<Vec<PageFields>, String> {
+    let pages: Vec<PageFields> = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    if pages.len() > MAX_ANNOT_PAGES as usize {
+        return Err("The PDF engine returned invalid form fields.".into());
+    }
+    for p in &pages {
+        p.validate()?;
+    }
+    Ok(pages)
 }
 
 /// Worker output is untrusted: decode it, then check the bounds of every page.
