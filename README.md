@@ -114,7 +114,8 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
 * **No PDF JavaScript.** The bundled PDFium build has no V8/XFA. PDFium's form-fill
   environment is created only for a document that has a form, in the worker, with an empty
   callback table and no JavaScript platform: a field's scripts and actions have nothing to
-  run on. A save drops them (`/AA` on fields, JavaScript actions on buttons).
+  run on. A save drops them: every `/AA`, and every field action but a single GoTo or an
+  http(s)/mailto link (no `/Next` chains).
 * **Output.** Saving builds a new document page by page, so document-level JavaScript,
   OpenAction, embedded files and XFA are never copied. With *Sanitize* on (the default), link
   annotations with JavaScript, Launch or remote actions and non-http(s)/mailto URIs are

@@ -9,8 +9,9 @@
 //! behind: the field list (`/AcroForm`) is in the catalog, and a field's parents
 //! (which hold the name and value of a radio group, among others) are not copied.
 //! `restore` puts both back with lopdf, on the bytes PDFium wrote: it reads the field
-//! tree from the source file and rebuilds the part of it the saved pages use. XFA and
-//! scripts (a field's `/AA`, a button's JavaScript action) are not carried over.
+//! tree from the source file and rebuilds the part of it the saved pages use. XFA,
+//! scripts (`/AA`) and every action but a plain GoTo or web/mail link are not carried
+//! over (`safe_action`).
 
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -506,8 +507,28 @@ impl<'s> Copier<'s> {
     }
 }
 
-/// Keys of a field node that are rebuilt, or not carried over (scripts).
-const NODE_SKIP: &[&[u8]] = &[b"Kids", b"AA"];
+/// Keys of a field node that are rebuilt, or not carried over (scripts and actions).
+const NODE_SKIP: &[&[u8]] = &[b"Kids", b"AA", b"A"];
+
+/// Whether a widget's `/A` may stay in a save: only a single GoTo inside the file, or a
+/// URI to a web or mail address. Anything else (JavaScript, Launch, SubmitForm,
+/// ImportData, a `/Next` chain, a name that is not written out) is dropped.
+fn safe_action(doc: &Document, a: &Object) -> bool {
+    let Some(action) = doc.dereference(a).ok().and_then(|(_, o)| o.as_dict().ok()) else { return false };
+    if action.has(b"Next") {
+        return false;
+    }
+    let name = |key: &[u8]| action.get(key).and_then(Object::as_name).ok();
+    match name(b"S") {
+        Some(b"GoTo") => true,
+        Some(b"URI") => action
+            .get(b"URI")
+            .and_then(Object::as_str)
+            .map(|u| String::from_utf8_lossy(u).trim().to_ascii_lowercase())
+            .is_ok_and(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:")),
+        _ => false,
+    }
+}
 
 /// One source file being read for its field tree.
 struct SourceTree {
@@ -541,10 +562,8 @@ pub fn restore(pdf: &[u8], plan: &Plan) -> Result<Option<(Vec<u8>, bool)>, Strin
     }
     tags.sort_unstable();
     for &(_, _, widget) in &tags {
-        let script = dict_of(&out, widget)
-            .and_then(|d| d.get_deref(b"A", &out).ok()?.as_dict().ok())
-            .is_some_and(|action| name_is(action, b"S", b"JavaScript"));
-        if let (true, Ok(d)) = (script, out.get_dictionary_mut(widget)) {
+        let keep = dict_of(&out, widget).and_then(|d| d.get(b"A").ok()).is_none_or(|a| safe_action(&out, a));
+        if let (false, Ok(d)) = (keep, out.get_dictionary_mut(widget)) {
             d.remove(b"A");
         }
     }
@@ -678,6 +697,8 @@ pub fn restore(pdf: &[u8], plan: &Plan) -> Result<Option<(Vec<u8>, bool)>, Strin
     let acro = out.add_object(acro);
     out.catalog_mut().map_err(|e| e.to_string())?.set("AcroForm", Object::Reference(acro));
 
+    // What was taken out (actions, scripts) must not stay behind as loose objects.
+    out.prune_objects();
     let mut bytes = Vec::with_capacity(pdf.len() + 4096);
     out.save_to(&mut bytes).map_err(|e| e.to_string())?;
     Ok(Some((bytes, complete)))

@@ -54,14 +54,14 @@ fn tagged(extra: &str) -> Vec<u8> {
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         &annots,
-        "<< /Subtype /Widget /T (c) /FT /Tx /V (new) /Parent 99 0 R /Rect [0 0 10 10] /NQSrc (0:0) /AA << /K 3 0 R >> >>",
+        "<< /Subtype /Widget /T (c) /FT /Tx /V (new) /Parent 99 0 R /Rect [0 0 10 10] /NQSrc (0:0) /AA << /K 3 0 R >> /A << /S /URI /URI (https://u.example) >> >>",
         "<< /Subtype /Widget /T (sig) /FT /Sig /Rect [20 0 30 10] /NQSrc (0:1) >>",
         "<< /Subtype /Widget /FT /Tx /Rect [40 0 50 10] /NQSrc (0:2) >>",
         "<< /Subtype /Link /Rect [60 0 70 10] /NQSrc (0:3) >>",
         // 8
         "<< /Subtype /Widget /AS /On /Rect [80 0 90 10] /NQSrc (0:4) /A << /S /JavaScript /JS (x) >> >>",
         // Tags that lead nowhere: moved, no such annotation, no such page, not a tag.
-        "<< /Subtype /Widget /T (c) /FT /Tx /Rect [1 1 11 11] /NQSrc (0:0) /A << /S /URI /URI (u) >> >>",
+        "<< /Subtype /Widget /T (c) /FT /Tx /Rect [1 1 11 11] /NQSrc (0:0) >>",
         "<< /Subtype /Widget /Rect [0 0 1 1] /NQSrc (0:77) >>",
         "<< /Subtype /Widget /Rect [0 0 1 1] /NQSrc (9:0) >>",
         "<< /Subtype /Widget /Rect [0 0 1 1] /NQSrc (junk) >>",
@@ -257,4 +257,50 @@ fn encrypted_sources_need_their_password() {
     assert!(load(&locked, Some("pw")).is_ok());
     assert!(load(&locked, Some("wrong")).is_err());
     assert!(load(&locked, None).is_err());
+}
+
+#[test]
+fn only_plain_links_survive_as_widget_actions() {
+    let d = Document::load_mem(&pdf(&[
+        CATALOG,
+        PAGES,
+        "<< /S /GoTo /D [2 0 R /Fit] >>",
+        "<< /S /URI /URI (https://example.com) >>",
+        "<< /S /URI /URI (  MAILTO:a@b.c) >>",
+        // 6..: not allowed
+        "<< /S /URI /URI (file:///c:/x) >>",
+        "<< /S /JavaScript /JS (x) >>",
+        "<< /S /Launch /F (cmd.exe) >>",
+        "<< /S /SubmitForm /F (https://x) >>",
+        "<< /S /GoTo /D [2 0 R /Fit] /Next 7 0 R >>",
+        "<< /S 12 0 R >>",
+        "/JavaScript",
+        "<< /S /URI >>",
+        "(not a dict)",
+    ]))
+    .unwrap();
+    let ok = |n: u32| safe_action(&d, &Object::Reference((n, 0)));
+    assert!(ok(3) && ok(4) && ok(5));
+    for n in 6..=14 {
+        assert!(!ok(n), "object {n}");
+    }
+    assert!(!safe_action(&d, &Object::Reference((99, 0))));
+}
+
+#[test]
+fn restore_drops_every_unsafe_widget_action() {
+    let src = source();
+    let save = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R 5 0 R 6 0 R] >>",
+        "<< /Subtype /Widget /T (c) /FT /Tx /Rect [0 0 10 10] /NQSrc (0:0) /A 7 0 R >>",
+        "<< /Subtype /Widget /Rect [80 0 90 10] /NQSrc (0:4) /A << /S /Launch /F (x) >> >>",
+        "<< /Subtype /Widget /FT /Tx /Rect [40 0 50 10] /NQSrc (0:2) /A << /S /URI /URI (https://ok.example) >> >>",
+        "<< /S /GoTo /D [3 0 R /Fit] /Next << /S /JavaScript /JS (x) >> >>",
+    ]);
+    let (bytes, _) = restore(&save, &plan(&src)).unwrap().unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(!raw.contains("/Launch") && !raw.contains("JavaScript"), "{raw}");
+    assert!(raw.contains("https://ok.example"));
 }
