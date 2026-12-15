@@ -41,11 +41,12 @@ test("files opened in one session are listed in the next, and reopen from the Op
       await expect(homeCard(page, "sample.pdf")).toBeVisible();
       let menu = await openMenu(page);
       const entries = menu.getByRole("menuitem");
-      // Newest first (second.pdf was opened last), then Clear list.
-      await expect(entries).toHaveCount(3);
+      // Newest first (second.pdf was opened last), then Clear list, then Import Word file….
+      await expect(entries).toHaveCount(4);
       await expect(entries.nth(0)).toContainText("second.pdf");
       await expect(entries.nth(1)).toContainText("sample.pdf");
       await expect(entries.nth(2)).toHaveText("Clear list");
+      await expect(entries.nth(3)).toHaveText("Import Word file…");
 
       // No grant and no dialog: Rust opens it from its own list.
       await entries.nth(1).click();
@@ -75,7 +76,8 @@ test("files opened in one session are listed in the next, and reopen from the Op
       menu = await openMenu(page);
       await menu.getByRole("menuitem").nth(1).hover();
       await menu.getByRole("button", { name: "Remove sample.pdf from the list" }).click();
-      await expect(menu.getByRole("menuitem")).toHaveCount(2);
+      // second.pdf, Clear list, Import Word file….
+      await expect(menu.getByRole("menuitem")).toHaveCount(3);
       await menu.getByRole("menuitem", { name: "Clear list" }).click();
       menu = await openMenu(page);
       await expect(menu.getByRole("menuitem", { name: "No recent files" })).toBeDisabled();

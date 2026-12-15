@@ -95,10 +95,14 @@ test("Merge appends another file to the current tab", async ({ app }) => {
   await expect(page.locator(".doc-tab .count")).toHaveText("+1");
 });
 
-test("Merge PDFs from the library combines the picked files into one tab", async ({ app }) => {
+test("Merge PDFs with nothing open combines the picked files into one tab", async ({ app }) => {
   const { page } = app;
+  // The Library and its Merge PDFs button went with the restyle: Commands has it.
   app.pick([FIXTURES.sample, FIXTURES.second]);
-  await page.getByRole("button", { name: /Merge PDFs/ }).click();
+  await page.getByRole("button", { name: /Commands/ }).click();
+  const merge = page.getByRole("option", { name: /^Merge PDFs…/ });
+  await expect(merge).toHaveAttribute("aria-description", "Combine files into one new tab");
+  await merge.click();
   await expect(toast(page, "Merged 2 files (5 pages)")).toBeVisible();
   // Straight into the document workspace, one tab holding both files.
   await expect(docBar(page)).toBeVisible();

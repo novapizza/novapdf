@@ -48,7 +48,9 @@ test("Compress PDF saves a much smaller copy that still opens, with its text", a
     // The text is still text: the Pointer opens the heading as a paragraph.
     await showView(fresh.page, "Edit");
     await pickTool(fresh.page, "Pointer");
-    await fresh.page.locator('.page-surface[data-page="1"] .ov-para').first().click();
+    // The outline doesn't take presses: the click lands on the page's text, as a
+    // real one does (forced, or Playwright waits for the outline to take it).
+    await fresh.page.locator('.page-surface[data-page="1"] .ov-para').first().click({ force: true });
     await expect(fresh.page.locator("textarea.inline-editor")).toHaveValue(PHOTO.heading);
   } finally {
     await fresh.close();

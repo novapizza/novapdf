@@ -180,8 +180,16 @@ fn apply_to(window: &WebviewWindow, z: f64) -> tauri::Result<()> {
     window.set_zoom(z)?;
     let monitor = window.current_monitor()?;
     let min = min_size(z, monitor.as_ref());
+    // On Windows a new minimum size re-applies the window's size, and that
+    // un-maximizes it (tao's set_min_inner_size), also while it is still hidden
+    // at start-up. Put it back: on a hidden window this only sets the flag, so
+    // nothing flashes, and the window shows maximized.
+    let maximized = window.is_maximized()?;
     window.set_min_size(Some(min))?;
-    if window.is_fullscreen()? || window.is_maximized()? {
+    if maximized {
+        window.maximize()?;
+    }
+    if window.is_fullscreen()? || maximized {
         return Ok(());
     }
     let scale = window.scale_factor()?;

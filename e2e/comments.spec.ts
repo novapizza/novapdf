@@ -171,6 +171,11 @@ test.describe("drawings", () => {
       await page.mouse.move(p.x, p.y, { steps: 10 });
     }
     await page.mouse.up();
+    await expect(unsavedDot(page)).toHaveCount(1);
+
+    // With Draw on, drawings take no clicks, so another can be drawn over one; the
+    // Pointer picks them.
+    await tool(page, "Pointer").click();
     const drawing = page.getByTestId(/^annot-nova-ink-/);
     await expect(drawing).toHaveCount(1);
 
