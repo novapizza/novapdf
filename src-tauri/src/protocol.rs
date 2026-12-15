@@ -216,8 +216,18 @@ pub struct OutputPage {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PageInfo {
+    /// The page's size in the worker's display space, in points.
     pub width: f32,
     pub height: f32,
+    /// Clockwise degrees (0, 90, 180 or 270) the UI starts the page at: the part of the
+    /// page's /Rotate its display space leaves out (`Page::frame_turn`), so it shows as
+    /// in the file. Absent (0) unless the open asked for `turns`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation: i32,
+}
+
+fn is_zero(v: &i32) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -479,12 +489,17 @@ impl Outline {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Request {
-    /// Payload: the PDF bytes. `password` opens a file protected with one.
+    /// Payload: the PDF bytes. `password` opens a file protected with one. With
+    /// `turns`, the reply gives each page's size unturned and its /Rotate, which loads
+    /// every page (about 1 ms a page), so only the open the UI sees asks for it; without,
+    /// only the reply's page count is meant to be used.
     #[serde(rename_all = "camelCase")]
     Open {
         doc_id: DocId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        turns: bool,
     },
     /// No payload: the PDF bytes are in a read-only shared-memory section (Windows).
     /// `handle` is a section handle the host has already duplicated into the worker
@@ -496,6 +511,9 @@ pub enum Request {
         len: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
+        /// As for `Open`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        turns: bool,
     },
     #[serde(rename_all = "camelCase")]
     Close { doc_id: DocId },

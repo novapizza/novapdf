@@ -122,6 +122,9 @@ pub struct Pool {
     workers: Vec<Mutex<Slot>>,
     docs: RwLock<HashMap<DocId, Arc<DocBytes>>>,
     passwords: RwLock<HashMap<DocId, Password>>,
+    /// Each open document's page turns (/Rotate, degrees), from its open: the UI's
+    /// rotations include them, the worker's are on top of them (`extra_rotation`).
+    turns: RwLock<HashMap<DocId, Vec<i32>>>,
     next_doc: AtomicU32,
     next_bg: AtomicUsize,
     held: Mutex<Option<Held>>,
@@ -140,6 +143,7 @@ impl Pool {
             workers: (0..count).map(|_| Mutex::new(Slot::default())).collect(),
             docs: RwLock::new(HashMap::new()),
             passwords: RwLock::new(HashMap::new()),
+            turns: RwLock::new(HashMap::new()),
             next_doc: AtomicU32::new(1),
             next_bg: AtomicUsize::new(0),
             held: Mutex::new(None),
@@ -252,16 +256,19 @@ impl Pool {
 
     /// Loads one document into the slot's worker: by handing it the shared section
     /// where possible, otherwise by sending the bytes.
+    /// `turns`: the reply gives each page's /Rotate (see `Request::Open`); only the
+    /// open whose pages go to the UI asks, since it loads every page.
     async fn load(
         &self,
         slot: &mut Slot,
         id: DocId,
         bytes: &DocBytes,
+        turns: bool,
     ) -> Result<(serde_json::Value, Vec<u8>), String> {
         let password = self.password_of(id);
         match bytes {
             DocBytes::Owned(v) => {
-                self.exchange(slot, &Request::Open { doc_id: id, password }, v, OPEN_TIMEOUT).await
+                self.exchange(slot, &Request::Open { doc_id: id, password, turns }, v, OPEN_TIMEOUT).await
             }
             #[cfg(windows)]
             DocBytes::Shared(section) => {
@@ -272,7 +279,7 @@ impl Pool {
                     .and_then(|p| p.child.raw_handle())
                     .ok_or("PDF engine exited")?;
                 let handle = section.share_with(process as _)?;
-                let req = Request::OpenShared { doc_id: id, handle, len: section.len() as u64, password };
+                let req = Request::OpenShared { doc_id: id, handle, len: section.len() as u64, password, turns };
                 self.exchange(slot, &req, &[], OPEN_TIMEOUT).await
             }
         }
@@ -332,7 +339,7 @@ impl Pool {
                 .get(&id)
                 .cloned()
                 .ok_or("This document has been closed.")?;
-            self.load(slot, id, &bytes).await?;
+            self.load(slot, id, &bytes, false).await?;
             slot.loaded.insert(id);
         }
         Ok(())
@@ -372,7 +379,7 @@ impl Pool {
         let id = self.next_doc.fetch_add(1, Ordering::Relaxed);
         let mut slot = self.lock(Lane::Background).await;
         let opened = self
-            .exchange(&mut slot, &Request::Open { doc_id: id, password: None }, &bytes, OPEN_TIMEOUT)
+            .exchange(&mut slot, &Request::Open { doc_id: id, password: None, turns: false }, &bytes, OPEN_TIMEOUT)
             .await;
         drop(bytes);
         let (info, _) = opened?;
@@ -428,7 +435,7 @@ impl Pool {
         let worker = self.next_bg.fetch_add(1, Ordering::Relaxed) % (self.workers.len() - 1);
         let loaded = {
             let mut slot = self.lock(Lane::Thumb(worker)).await;
-            let result = self.load(&mut slot, id, &bytes).await;
+            let result = self.load(&mut slot, id, &bytes, false).await;
             if result.is_ok() {
                 slot.loaded.insert(id);
                 slot.last_used = Some(Instant::now());
@@ -578,6 +585,15 @@ impl Pool {
         self.passwords.read().unwrap().get(&id).map(|p| p.0.clone())
     }
 
+    /// The rotation to send the worker for a page the UI shows turned `shown`: the
+    /// worker turns pages on top of their own /Rotate, which the UI's rotation already
+    /// includes. A page the pool doesn't know keeps `shown`.
+    pub fn worker_rotation(&self, id: DocId, page_index: i32, shown: i32) -> i32 {
+        let turns = self.turns.read().unwrap();
+        let file = usize::try_from(page_index).ok().and_then(|i| turns.get(&id)?.get(i).copied()).unwrap_or(0);
+        extra_rotation(shown, file)
+    }
+
     /// Registers a document's bytes and parses it in the interactive worker.
     /// `password` opens a protected file; a file that needs one and did not get it (or
     /// got the wrong one) fails with `protocol::NEEDS_PASSWORD`.
@@ -594,11 +610,12 @@ impl Pool {
 
         let mut slot = self.lock(Lane::Interactive).await;
         let result = self
-            .load(&mut slot, id, &bytes)
+            .load(&mut slot, id, &bytes, true)
             .await
             .and_then(|(v, _)| serde_json::from_value::<Vec<PageInfo>>(v).map_err(|e| e.to_string()));
         match result {
             Ok(pages) => {
+                self.turns.write().unwrap().insert(id, pages.iter().map(|p| p.rotation).collect());
                 slot.loaded.insert(id);
                 slot.last_used = Some(Instant::now());
                 Ok((id, pages))
@@ -615,6 +632,7 @@ impl Pool {
     pub async fn close(&self, id: DocId) {
         self.docs.write().unwrap().remove(&id);
         self.passwords.write().unwrap().remove(&id);
+        self.turns.write().unwrap().remove(&id);
         for w in &self.workers {
             let mut slot = w.lock().await;
             Self::reap(&mut slot);
@@ -640,6 +658,12 @@ impl Drop for Password {
         // SAFETY: zero bytes are valid UTF-8, so the string stays well-formed.
         unsafe { self.0.as_mut_vec().fill(0) };
     }
+}
+
+/// A rotation as the UI shows a page (its file's /Rotate included) as the worker takes
+/// it: on top of the file's own. Both in clockwise degrees; the result is 0–270.
+pub fn extra_rotation(shown: i32, file: i32) -> i32 {
+    (shown - file).rem_euclid(360) / 90 * 90
 }
 
 #[cfg(test)]

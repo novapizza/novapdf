@@ -120,7 +120,7 @@ fn destination(
             let p = doc
                 .page(page)
                 .ok()
-                .map(|pg| (pg.display_matrix(), pg.display_size().1, pg.rotation() % 2 == 1));
+                .map(|pg| (pg.display_matrix(), pg.display_size().1, pg.frame_turn() % 2 == 1));
             pages.insert(page, p);
             p
         }
@@ -129,8 +129,8 @@ fn destination(
     let Some((m, height, sideways)) = placed else {
         return (Some(page), None);
     };
-    // On a page turned a quarter, display y comes from page x: without one, the
-    // destination does not say where on the page it is.
+    // When display space is turned a quarter, display y comes from page x: without
+    // one, the destination does not say where on the page it is.
     if sideways && has_x == 0 {
         return (Some(page), None);
     }

@@ -188,18 +188,13 @@ test.describe("editing a turned page", () => {
     await reopen(saved, async (fresh) => {
       await openInEditor(fresh, saved, 3);
       await expect(pageField(fresh.page)).toHaveAttribute("data-tip", /, Letter Landscape$/);
-      // The new text is in the file. (Editing it as a paragraph after reopening is the
-      // pinned bug below.)
-      await fresh.page.keyboard.press("Control+F");
-      await fresh.page.getByRole("textbox", { name: "Find in document" }).fill("Edited on a turned page.");
-      await expect(fresh.page.locator(".find-status")).toHaveText("1 of 1");
+      expect(await paragraphTexts(fresh.page, 1)).toContain("Edited on a turned page.");
     });
   });
 
-  // Known bug (TESTING.md): text on a page whose file has /Rotate is all read as loose
-  // text, because extract.rs judges "upright" in the turned display space. A page turned
-  // in NovaQuire is saved with /Rotate, so after reopening its paragraphs can't be edited.
-  test.fail("a page saved turned still has paragraphs to edit after reopening", async ({ app }) => {
+  // The save keeps the turn in the file's /Rotate; on reopening the page starts turned
+  // and its text is still paragraphs, edited on the turned page.
+  test("a page saved turned still has paragraphs to edit after reopening", async ({ app }) => {
     const { page } = app;
     await app.drop([FIXTURES.sample]);
     await expect(pageField(page)).toHaveAttribute("data-tip", / of 3\b/);
@@ -211,6 +206,11 @@ test.describe("editing a turned page", () => {
       await openInEditor(fresh, saved, 3);
       await expect(pageField(fresh.page)).toHaveAttribute("data-tip", /, Letter Landscape$/);
       await expect(surface(fresh.page, 1).locator(".ov-para").first()).toBeVisible();
+      await expect(surface(fresh.page, 1).locator(".edit-layer")).toHaveAttribute("style", /rotate\(90deg\)/);
+      // Opening turned is not a change: no unsaved dot, no Rotated tag in Organize.
+      await expect(unsavedDot(fresh.page)).toHaveCount(0);
+      await showView(fresh.page, "Organize");
+      await expect(fresh.page.getByRole("img", { name: /^Rotated/ })).toHaveCount(0);
     });
   });
 });
