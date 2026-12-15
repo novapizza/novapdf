@@ -32,7 +32,8 @@ test("asks for the password, opens the file, and a save keeps the password", asy
   await page.keyboard.press("Enter");
   await expect(prompt).toHaveCount(0);
   await expect(docTab(page, "protected.pdf")).toBeVisible();
-  await expect(page.getByRole("tab", { name: /protected\.pdf/ }).getByLabel("Protected")).toBeVisible();
+  // The lock mark (a label match would also find the tab's "Close protected.pdf" button).
+  await expect(page.getByRole("tab", { name: /protected\.pdf/ }).getByRole("img", { name: "Protected", exact: true })).toBeVisible();
   // Rendered and searchable: PDFium decrypted it.
   await expect.poll(() => page.getByAltText("Page 1").evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(100);
   await page.keyboard.press("Control+F");

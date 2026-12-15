@@ -151,7 +151,29 @@ test.describe("editing a turned page", () => {
     await reopen(saved, async (fresh) => {
       await openInEditor(fresh, saved, 3);
       await expect(pageField(fresh.page)).toHaveAttribute("data-tip", /, Letter Landscape$/);
-      expect(await paragraphTexts(fresh.page, 1)).toContain("Edited on a turned page.");
+      // The new text is in the file. (Editing it as a paragraph after reopening is the
+      // pinned bug below.)
+      await fresh.page.keyboard.press("Control+F");
+      await fresh.page.getByRole("textbox", { name: "Find in document" }).fill("Edited on a turned page.");
+      await expect(fresh.page.locator(".find-status")).toHaveText("1 of 1");
+    });
+  });
+
+  // Known bug (TESTING.md): text on a page whose file has /Rotate is all read as loose
+  // text, because extract.rs judges "upright" in the turned display space. A page turned
+  // in NovaQuire is saved with /Rotate, so after reopening its paragraphs can't be edited.
+  test.fail("a page saved turned still has paragraphs to edit after reopening", async ({ app }) => {
+    const { page } = app;
+    await app.drop([FIXTURES.sample]);
+    await expect(pageField(page)).toHaveAttribute("data-tip", / of 3\b/);
+    await showView(page, "Organize");
+    await page.getByLabel("Page 1", { exact: true }).click();
+    await page.keyboard.press("r");
+    await saveAs(app, saved);
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 3);
+      await expect(pageField(fresh.page)).toHaveAttribute("data-tip", /, Letter Landscape$/);
+      await expect(surface(fresh.page, 1).locator(".ov-para").first()).toBeVisible();
     });
   });
 });

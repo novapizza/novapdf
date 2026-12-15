@@ -209,4 +209,6 @@ starts, shows the new name in the menu bar and Dock, keeps its settings, and upd
 These tests are marked `it.fails` or `test.fail`. They pass while the bug exists and fail
 once someone fixes it. When that happens, change the marker to `it` or `test`.
 
-None at the moment.
+| Test | Bug |
+|---|---|
+| `e2e/edit.spec.ts` › editing a turned page › a page saved turned still has paragraphs to edit after reopening | On a page whose file has `/Rotate`, `extract.rs` reads all text as loose: it judges "upright" in the turned display space. NovaQuire saves a page turned in Organize with `/Rotate`, so after reopening its paragraphs can't be edited. |

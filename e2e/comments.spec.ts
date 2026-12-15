@@ -171,12 +171,14 @@ test.describe("drawings", () => {
       await page.mouse.move(p.x, p.y, { steps: 10 });
     }
     await page.mouse.up();
+    await expect(unsavedDot(page)).toHaveCount(1);
+
+    // With Draw on, drawings take no clicks, so another can be drawn over one; the
+    // Pointer picks them. With it, the drawing's strokes sit above the watermark's
+    // box; between the strokes the watermark is still what is under the pointer.
+    await tool(page, "Pointer").click();
     const drawing = page.getByTestId(/^annot-nova-ink-/);
     await expect(drawing).toHaveCount(1);
-
-    // With the Pointer, the drawing's strokes sit above the watermark's box; between
-    // the strokes the watermark is still what is under the pointer.
-    await tool(page, "Pointer").click();
     const topAt = async (x: number, y: number) => {
       const p = await at(page, 1, x, y);
       return page.evaluate(({ x, y }) => {
