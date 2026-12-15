@@ -31,7 +31,7 @@ import { cachedOutline } from "../lib/outline";
 import { useInterfaceSize } from "../lib/interfaceSize";
 import { dismissToast, toast, toastError, useToast } from "../lib/nova/toast";
 import { boxToRotated, toUnrotated } from "../lib/textSelect";
-import { type DocTool, commentsOn, editsOn } from "../lib/tools";
+import { type DocMode, type DocTool, commentsAddable, commentsOn, editsOn } from "../lib/tools";
 import type { NewAnnot, PageEdits, PageInfo, Paragraph, Point, Rect, TextBlock, Watermark } from "../lib/types";
 import { EMPTY_EDITS, editsAreEmpty } from "../lib/types";
 import { type DocInfo, type PageItem, type ParagraphLink, displaySize } from "../state/workspace";
@@ -105,7 +105,9 @@ export interface DocumentViewProps extends HistoryProps {
   /** Find in document: 0 while closed; a new number each time it is asked for. */
   findRequest: number;
   onFindClose: () => void;
-  /** The tool in use (its family decides what a click does) and the comment colours. */
+  /** Read or Edit, the tool in use (with the mode, it decides what a click does)
+   *  and the comment colours. */
+  mode: DocMode;
   tool: DocTool;
   onTool: (tool: DocTool) => void;
   annotStyle: AnnotStyle;
@@ -152,11 +154,12 @@ const FALLBACK_SIZE: PageInfo = { width: 612, height: 792 };
 
 export function DocumentView(props: DocumentViewProps) {
   const { pages, docs, links } = props;
-  // What the tool allows: the Pointer edits text and works with comments; Add
-  // text only edits; Highlight, Note and Draw only comment.
-  const editMode = editsOn(props.tool);
-  const comments = commentsOn(props.tool);
-  const mode = editMode ? "edit" : "read";
+  // What the mode allows: Read comments and never changes the page; Edit
+  // changes the page, and its Pointer still opens comments.
+  const editMode = editsOn(props.mode);
+  const comments = commentsOn(props.mode, props.tool);
+  const addable = commentsAddable(props.mode);
+  const mode = props.mode;
   /** What the page surfaces call the edit tools, and the comment tool they get. */
   const tool: "select" | "text" = props.tool === "text" ? "text" : "select";
   const readTool: ReadTool = props.tool === "text" ? "pointer" : props.tool;
@@ -797,6 +800,10 @@ export function DocumentView(props: DocumentViewProps) {
     setNoteDraft(null);
     setTextSel(null);
   }, [comments]);
+  // Edit adds no comments: a note being written saves as its card closes.
+  useEffect(() => {
+    if (!addable) setNoteDraft(null);
+  }, [addable]);
 
   // ---------- comments (read view) ----------
 
@@ -1369,6 +1376,7 @@ export function DocumentView(props: DocumentViewProps) {
                   scale={geo.scale}
                   mode={mode}
                   comments={comments}
+                  addable={addable}
                   tool={tool}
                   watermark={props.watermark}
                   edits={preview?.get(page.id) ?? page.edits}
@@ -1445,6 +1453,7 @@ export function DocumentView(props: DocumentViewProps) {
         </div>
         <div className="absolute left-2.5 right-2.5 bottom-5 z-10">
           <DocumentBar
+            mode={props.mode}
             tool={props.tool}
             onTool={props.onTool}
             style={props.annotStyle}

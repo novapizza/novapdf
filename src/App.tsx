@@ -18,7 +18,7 @@ import { type Tab, activeTab, initialTabs, isDirty, neighbourTab, referencedDocs
 import { PageGrid } from "./components/PageGrid";
 import { DocumentView, type ViewAction, type ViewRequest, type ViewState } from "./components/DocumentView";
 import { type AnnotStyle, DEFAULT_ANNOT_STYLE } from "./components/AnnotationLayer";
-import type { DocTool } from "./lib/tools";
+import { type DocMode, type DocTool, modeFor } from "./lib/tools";
 import { WatermarkDialog } from "./components/WatermarkDialog";
 import {
   WM_SCAN_DELAY,
@@ -36,7 +36,7 @@ import {
 import { PasswordDialog } from "./components/PasswordDialog";
 import { type Command, CommandPalette } from "./components/CommandPalette";
 import { SETTINGS_PAGES, Settings, type SettingsPage, type UpdateView } from "./components/Settings";
-import { DropOverlay, Placeholder, type Section } from "./components/Shell";
+import { DropOverlay, Placeholder, type Section, type View } from "./components/Shell";
 import { Home } from "./components/Home";
 import { TopBar } from "./components/TopBar";
 import { MAX_RECENT_SHOWN } from "./components/RecentFiles";
@@ -161,9 +161,19 @@ export default function App() {
   const [viewRequest, setViewRequest] = useState<ViewRequest | null>(null);
   const [viewState, setViewState] = useState<ViewState>({ atFit: true, atActual: false, pageField: true });
   const interfaceSize = useInterfaceSize();
-  const [tool, setTool] = useState<DocTool>("pointer");
+  /** The document view's mode: Read until Edit is picked, kept across tabs and views. */
+  const [docMode, setDocMode] = useState<DocMode>("read");
+  /** Each mode's tool, so going back to a mode picks up where it was left. */
+  const [modeTools, setModeTools] = useState<Record<DocMode, DocTool>>({ read: "pointer", edit: "pointer" });
+  const tool = modeTools[docMode];
+  /** A tool from the bar or a key: Add text goes to Edit, the comment tools to Read. */
+  const pickTool = (t: DocTool) => {
+    const m = modeFor(t, docMode);
+    setModeTools((x) => (x[m] === t ? x : { ...x, [m]: t }));
+    setDocMode(m);
+  };
   const [annotStyle, setAnnotStyle] = useState<AnnotStyle>(DEFAULT_ANNOT_STYLE);
-  const docMode = section === "doc";
+  const inDoc = section === "doc";
   const [thumbWidth, setThumbWidth] = useState(170);
   /** Settings › General and Documents (lib/prefs.ts); stored on every change. */
   const [prefs, setPrefs] = usePrefs();
@@ -400,7 +410,11 @@ export default function App() {
       setHomeOpen(false);
       const { tabs, tabId: front } = stateRef.current;
       // The first file opened shows in the view Settings › Documents names.
-      if (tabs.length === 0) setSection(prefsRef.current.openView);
+      if (tabs.length === 0) {
+        const start = prefsRef.current.openView;
+        if (start !== "grid") setDocMode(start);
+        setSection(start === "grid" ? "grid" : "doc");
+      }
       const count = (docs: DocInfo[]) => {
         const pages = docs.reduce((n, d) => n + d.pages.length, 0);
         return `${docs.length === 1 ? docs[0].fileName : plural(docs.length, "file")} (${plural(pages, "page")})`;
@@ -905,6 +919,11 @@ export default function App() {
     if (target === "doc" && section === "grid") return openInDocument(selectedIds[0] ?? currentPageId);
     setSection(target);
   };
+  /** The top bar's Read | Edit | Organize, the View menu and Commands. */
+  const showView = (v: View) => {
+    if (v !== "grid") setDocMode(v);
+    navigate(v === "grid" ? "grid" : "doc");
+  };
   const changeEdits = useCallback(
     (updates: { id: string; edits: PageEdits }[], links?: ParagraphLink[]) =>
       dispatch({ type: "setEdits", updates, links }),
@@ -1041,9 +1060,10 @@ export default function App() {
         return recentActions.onClearRecent();
       case "showHome":
         return showHome();
-      case "showDoc":
+      case "showRead":
+      case "showEdit":
       case "showGrid":
-        if (hasDoc) navigate(a.action === "showDoc" ? "doc" : "grid");
+        if (hasDoc) showView(a.action === "showRead" ? "read" : a.action === "showEdit" ? "edit" : "grid");
     }
   };
   useEffect(() => {
@@ -1055,7 +1075,8 @@ export default function App() {
   // Rust draws the items on or off from this (a no-op without a menu bar).
   const hasTab = !!tab;
   const canSave = hasDoc && !busy;
-  const menuView = settingsOpen ? null : homeShown ? "home" : hasTab ? section : null;
+  const view: View = section === "grid" ? "grid" : docMode;
+  const menuView = settingsOpen ? null : homeShown ? "home" : hasTab ? view : null;
   useEffect(() => {
     api.setMenuState({ hasTab, canSave, modal, view: menuView }).catch(() => {});
   }, [hasTab, canSave, modal, menuView]);
@@ -1064,7 +1085,7 @@ export default function App() {
 
   const currentIndex = currentPageId ? ws.pages.findIndex((p) => p.id === currentPageId) : -1;
   const previewPage =
-    (docMode ? ws.pages[currentIndex] : ws.pages.find((p) => selection.has(p.id))) ?? ws.pages[0] ?? null;
+    (inDoc ? ws.pages[currentIndex] : ws.pages.find((p) => selection.has(p.id))) ?? ws.pages[0] ?? null;
   const docsInUse = useMemo(() => {
     const ids = new Set(ws.pages.map((p) => p.docId));
     return [...docs.values()].filter((d) => ids.has(d.docId));
@@ -1094,7 +1115,7 @@ export default function App() {
   const inGrid = section === "grid" && hasDoc && !homeShown;
   const ifDoc = (f: () => void) => (hasDoc ? f : undefined);
   /** The document view is on screen: zoom and Go to page can run. */
-  const inView = docMode && hasDoc && !settingsOpen && !homeShown;
+  const inView = inDoc && hasDoc && !settingsOpen && !homeShown;
   const ifView = (on: boolean, action: ViewAction) =>
     inView && on ? () => setViewRequest((r) => ({ action, n: (r?.n ?? 0) + 1 })) : undefined;
   const openSettings = (page: SettingsPage | null) => {
@@ -1132,8 +1153,9 @@ export default function App() {
     { id: "wm", title: ws.watermark ? "Change watermark…" : "Add watermark…", description: "Text on every page", icon: "stamp", run: ifDoc(openWatermark) },
     { id: "clean", title: "Remove watermarks…", description: "Find watermarks other apps left in the file", icon: "eraser", run: ifDoc(openWatermark) },
     { id: "home", title: "Show Home", description: homeFolder ? `The PDFs in ${homeFolder}` : "Your recent files as covers", icon: homeSource === "folder" ? "home_folder" : "home_recent", run: homeShown ? undefined : showHome },
-    { id: "v-doc", title: "Edit document", description: "Change text, add comments and text boxes", icon: "edit", run: ifDoc(() => navigate("doc")) },
-    { id: "v-grid", title: "Organize pages", description: "Reorder, rotate and delete pages", icon: "grid", run: ifDoc(() => navigate("grid")) },
+    { id: "v-read", title: "Read document", description: "Select text and add comments", icon: "read", run: ifDoc(() => showView("read")) },
+    { id: "v-edit", title: "Edit document", description: "Change text and add text boxes", icon: "edit", run: ifDoc(() => showView("edit")) },
+    { id: "v-grid", title: "Organize pages", description: "Reorder, rotate and delete pages", icon: "grid", run: ifDoc(() => showView("grid")) },
     { id: "rot-r", title: "Rotate selected pages right", description: "In Organize", icon: "rotate_right", shortcut: "R", run: inGrid && selectedIds.length ? () => rotateSelected(90) : undefined },
     { id: "rot-l", title: "Rotate selected pages left", description: "In Organize", icon: "rotate_left", shortcut: "Shift+R", run: inGrid && selectedIds.length ? () => rotateSelected(-90) : undefined },
     { id: "del", title: "Delete selected pages", description: "In Organize", icon: "trash", shortcut: "Delete", run: inGrid && selectedIds.length ? deleteSelected : undefined },
@@ -1192,10 +1214,10 @@ export default function App() {
   return (
     <div className="app h-screen flex flex-col bg-background">
       <TopBar
-        section={section}
+        view={view}
         hasTab={!!tab}
         viewsHidden={homeShown}
-        onNavigate={navigate}
+        onNavigate={showView}
         onOpen={() => openFiles("tabs")}
         onImportWord={wordImport ? () => void importWord() : undefined}
         recent={recent}
@@ -1259,11 +1281,12 @@ export default function App() {
           <Home view={homeShownView} width={thumbWidth} onOpen={openHome} onChooseFolder={chooseHomeFolder} />
         ) : !hasDoc ? (
           <Placeholder onOpen={() => openFiles("tabs")} />
-        ) : docMode ? (
+        ) : inDoc ? (
           <DocumentView
             key={tabId}
+            mode={docMode}
             tool={tool}
-            onTool={setTool}
+            onTool={pickTool}
             annotStyle={annotStyle}
             onAnnotStyle={setAnnotStyle}
             onFind={openFind}

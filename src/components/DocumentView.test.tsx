@@ -10,7 +10,7 @@ import type { AnnotInfo, LooseText, NewAnnot, Outline, PageEdits, PageText, Text
 import { EMPTY_EDITS } from "../lib/types";
 import { DEFAULT_ANNOT_STYLE } from "./AnnotationLayer";
 import { estimateBlockBox } from "../lib/fontCss";
-import type { DocTool } from "../lib/tools";
+import { type DocMode, type DocTool, MODE_TOOLS, modeFor } from "../lib/tools";
 import { clearAnnotCache, saveAuthor } from "../lib/annotations";
 import { setInterfaceSize } from "../lib/interfaceSize";
 import { dismissToast } from "../lib/nova/toast";
@@ -71,8 +71,8 @@ const TEXT: PageText[] = [
 
 let docCounter = 1000; // page text is cached per doc id: a fresh id per test
 interface Opts {
-  /** Both start with the Pointer (it reads and edits); kept for the tests' wording. */
-  mode?: "read" | "edit";
+  /** Read or Edit; without it, the tool's own mode, and Edit for the Pointer. */
+  mode?: DocMode;
   text?: PageText[];
   layoutLines?: (args: { text: string; hScale?: number }) => number;
   extract?: (args: Record<string, unknown>) => unknown;
@@ -109,6 +109,8 @@ function setup(opts: Opts = {}) {
   tauriMock.handle("get_outline", () => opts.outline ?? { items: [], truncated: false });
   const startTool: DocTool = opts.tool ?? "pointer";
   const tool: { current: DocTool } = { current: startTool };
+  const startMode: DocMode = opts.mode ?? modeFor(startTool, "edit");
+  const mode: { current: DocMode } = { current: startMode };
   tauriMock.handle("extract_page", opts.extract ?? ((a) => (opts.text ?? TEXT)[a.pageIndex as number]));
   tauriMock.handle("layout_text", (a) => {
     const args = a.args as { text: string; hScale?: number };
@@ -128,8 +130,18 @@ function setup(opts: Opts = {}) {
     );
     state.ws = h.present;
     const [current, setCurrent] = useState<DocTool>(startTool);
+    const [docMode, setDocMode] = useState<DocMode>(startMode);
     tool.current = current;
-    setTool = setCurrent;
+    mode.current = docMode;
+    // As App: a tool picks its mode; the Pointer keeps the mode it is in.
+    setTool = (t) => {
+      setDocMode((m) => modeFor(t, m));
+      setCurrent(t);
+    };
+    setMode = (m) => {
+      setDocMode(m);
+      setCurrent((t) => (MODE_TOOLS[m].some((x) => x.key === t) ? t : "pointer"));
+    };
     const docs = useMemo(() => new Map([[docId, doc(docId, opts.pages ?? 2)]]), []);
     return (
       <>
@@ -147,8 +159,9 @@ function setup(opts: Opts = {}) {
         onWatermark={onWatermark}
         findRequest={opts.find ? findRequest : 0}
         onFindClose={onFindClose}
+        mode={docMode}
         tool={current}
-        onTool={setCurrent}
+        onTool={setTool}
         annotStyle={DEFAULT_ANNOT_STYLE}
         onAnnotStyle={() => {}}
         watermarksFound={0}
@@ -162,11 +175,12 @@ function setup(opts: Opts = {}) {
     );
   }
   let setTool: (t: DocTool) => void = () => {};
+  let setMode: (m: DocMode) => void = () => {};
   const utils = render(<Harness />);
   const edits = (i: number) => state.ws.pages[i].edits;
   const useTool = (t: DocTool) => act(() => setTool(t));
-  const switchMode = (m: "read" | "edit") => act(async () => setTool(m === "read" ? "ink" : "pointer"));
-  return { ...utils, docId, onFind, onRemoveEverywhere, onWatermark, onFindClose, state, edits, tool, useTool, switchMode };
+  const switchMode = (m: DocMode) => act(async () => setMode(m));
+  return { ...utils, docId, onFind, onRemoveEverywhere, onWatermark, onFindClose, state, edits, tool, mode, useTool, switchMode };
 }
 
 const surface = (n: number) => document.querySelector<HTMLElement>(`.page-surface[data-page="${n}"]`)!;
@@ -439,7 +453,7 @@ describe("DocumentView: reading", () => {
   });
 });
 
-describe("DocumentView: one view, the tool decides", () => {
+describe("DocumentView: Read and Edit", () => {
   it("switching from the Pointer to a drawing tool commits the open typing box", async () => {
     const { edits, useTool } = setup();
     fireEvent.click(await paraOverlay(1));
@@ -449,12 +463,26 @@ describe("DocumentView: one view, the tool decides", () => {
     expect(document.querySelector(".ov-para")).toBeNull();
   });
 
-  it("V picks the Pointer and T Add text, from a drawing tool too", () => {
-    const { tool } = setup({ tool: "ink" });
-    press({ key: "T" });
-    expect(tool.current).toBe("text");
+  it("T goes to Edit with Add text, from a Read tool too; V picks the Pointer and keeps the mode", () => {
+    const { tool, mode } = setup({ tool: "ink" });
+    expect(mode.current).toBe("read");
     press({ key: "v" });
-    expect(tool.current).toBe("pointer");
+    expect([mode.current, tool.current]).toEqual(["read", "pointer"]);
+    press({ key: "T" });
+    expect([mode.current, tool.current]).toEqual(["edit", "text"]);
+    press({ key: "v" });
+    expect([mode.current, tool.current]).toEqual(["edit", "pointer"]);
+  });
+
+  it("switching from Edit to Read saves the text being typed and closes the typing box", async () => {
+    const s = setup();
+    fireEvent.click(await paraOverlay(1));
+    await userEvent.type(editor(), " (kept)");
+    await s.switchMode("read");
+    expect(s.edits(0).blocks).toEqual([expect.objectContaining({ text: "Bottom of page one (kept)" })]);
+    expect(screen.queryByRole("textbox", { name: "" })).not.toBeInTheDocument();
+    expect(document.querySelector(".ov-para")).toBeNull();
+    expect([s.mode.current, s.tool.current]).toEqual(["read", "pointer"]);
   });
 
   it("Pointer: one click on a paragraph opens it for typing; a click on no text does nothing", async () => {
@@ -1355,7 +1383,7 @@ describe("DocumentView: comments in read view", () => {
   });
 
   it("a press anywhere lets go of selected text, and the press still does its own thing", async () => {
-    setup({ mode: "read", pages: 1, tool: "pointer", chars: { 0: HELLO } });
+    setup({ mode: "edit", pages: 1, tool: "pointer", chars: { 0: HELLO } });
     await paraOverlay(1);
     await charsLoaded();
     const bar = () => screen.queryByRole("toolbar", { name: "Selected text" });
@@ -1383,7 +1411,7 @@ describe("DocumentView: comments in read view", () => {
   });
 
   it("a press in the document off the typing box ends the typing and saves it; the press still picks what it hits", async () => {
-    const s = setup({ mode: "read", pages: 1, tool: "pointer", edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 200 })] } } });
+    const s = setup({ mode: "edit", pages: 1, tool: "pointer", edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 200 })] } } });
     await paraOverlay(1);
     await charsLoaded();
     const open = () => {
@@ -1416,7 +1444,7 @@ describe("DocumentView: comments in read view", () => {
 
   it("one thing is picked at a time: a press elsewhere lets go of a comment or a text box", async () => {
     setup({
-      mode: "read",
+      mode: "edit",
       pages: 1,
       tool: "pointer",
       edits: { 0: { ...EMPTY_EDITS, annotations: [newNote("n1")], blocks: [block("b1", { x: 100, baseline: 200 })] } },
@@ -1500,6 +1528,43 @@ describe("DocumentView: comments in read view", () => {
     await userEvent.click(await screen.findByRole("button", { name: /Half-written/ }));
     expect(s.tool.current).toBe("text");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("Read's Pointer selects text and opens comments; it never loads page text, and a click on a paragraph opens nothing", async () => {
+    setup({ mode: "read", pages: 1, tool: "pointer", chars: { 0: HELLO }, edits: { 0: { ...EMPTY_EDITS, annotations: [newNote("n1")] } } });
+    await charsLoaded();
+    expect(tauriMock.calls("extract_page")).toHaveLength(0);
+    expect(document.querySelector(".ov-para, .edit-layer")).toBeNull();
+    // Where page one's last paragraph is (Edit would open it): nothing opens.
+    fireEvent.pointerDown(capture(), { button: 0, ...pointAt(200, 705) });
+    fireEvent.pointerUp(capture(), { pointerId: 1 });
+    expect(screen.queryByRole("textbox", { name: "" })).not.toBeInTheDocument();
+    // A drag selects text; its bar copies and highlights.
+    drag([75, 105], [115, 105]);
+    const bar = screen.getByRole("toolbar", { name: "Selected text" });
+    expect(within(bar).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Copy", "Highlight"]);
+    await userEvent.click(screen.getByTestId("annot-n1"));
+    expect(screen.getByRole("dialog", { name: "Note" })).toBeInTheDocument();
+    expect(tauriMock.calls("extract_page")).toHaveLength(0);
+  });
+
+  it("Edit's Pointer selects text, but its bar only copies: Edit adds no comments", async () => {
+    setup({ mode: "edit", pages: 1, tool: "pointer", chars: { 0: HELLO } });
+    await paraOverlay(1);
+    await charsLoaded();
+    drag([75, 105], [115, 105]);
+    const bar = screen.getByRole("toolbar", { name: "Selected text" });
+    expect(within(bar).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Copy"]);
+  });
+
+  it("switching to Edit saves a note being written", async () => {
+    const s = setup({ mode: "read", pages: 1, tool: "note" });
+    fireEvent.pointerDown(capture(), { button: 0, ...pointAt(100, 100) });
+    await userEvent.type(screen.getByRole("textbox", { name: "Comment text" }), "Half-written");
+    await s.switchMode("edit");
+    expect(s.edits(0).annotations).toEqual([expect.objectContaining({ kind: "note", contents: "Half-written" })]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect([s.mode.current, s.tool.current]).toEqual(["edit", "pointer"]);
   });
 
   it("warns when an edited paragraph sits under a highlight", async () => {

@@ -4,7 +4,8 @@ import { ACCENT_BUTTON } from "./nova/button-classes";
 
 /** Which view of the document in front shows: the document, or Organize (the page grid). */
 export type Section = "doc" | "grid";
-export type DocMode = Section;
+/** The top bar's switch: the document in Read or Edit, or Organize. */
+export type View = "read" | "edit" | "grid";
 
 /** Nova's empty state (Nova › Cards, lists and empty states): a bare 24px icon in
  *  fg-tertiary, 8px above the message at the Caption rank, an optional line under it. */

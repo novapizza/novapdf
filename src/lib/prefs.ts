@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 
 /** How the document view sizes its pages when it opens. */
 export type ZoomPref = "width" | "page" | "actual";
-/** The view a newly opened file shows in: the document, or Organize. */
-export type OpenView = "doc" | "grid";
+/** The view a newly opened file shows in: the document in Read or Edit, or Organize. */
+export type OpenView = "read" | "edit" | "grid";
 
 /** Preferences set on the Settings page. Theme, automatic updates, the comment
  *  author, the interface size and Home's source keep their own storage. */
@@ -23,7 +23,7 @@ export const DEFAULT_PREFS: Prefs = {
   startup: "home",
   openIn: "tab",
   zoom: "width",
-  openView: "doc",
+  openView: "read",
 };
 
 /** The same key upstream's Settings dialog stored under, so a setting made before
@@ -35,8 +35,8 @@ const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fallback: T)
 const bool = (v: unknown, fallback: boolean) => (typeof v === "boolean" ? v : fallback);
 
 /** The stored preferences. Anything missing or not understood takes its default.
- *  Values from before the restyle map onto its screens: the Library is Home now,
- *  and Read and Edit are the one document view. */
+ *  Values from before the restyle map onto its screens: the Library is Home now.
+ *  "doc" was the merged Read and Edit view (0.5.x), which opened files ready to read. */
 export function loadPrefs(): Prefs {
   let raw: Record<string, unknown> = {};
   try {
@@ -46,13 +46,13 @@ export function loadPrefs(): Prefs {
     /* unreadable or blocked storage: defaults */
   }
   const d = DEFAULT_PREFS;
-  const view = raw.openView === "read" || raw.openView === "edit" ? "doc" : raw.openView;
+  const view = raw.openView === "doc" ? "read" : raw.openView;
   return {
     sanitize: bool(raw.sanitize, d.sanitize),
     startup: oneOf(raw.startup === "library" ? "home" : raw.startup, ["home", "last"], d.startup),
     openIn: oneOf(raw.openIn, ["tab", "replace"], d.openIn),
     zoom: oneOf(raw.zoom, ["width", "page", "actual"], d.zoom),
-    openView: oneOf(view, ["doc", "grid"], d.openView),
+    openView: oneOf(view, ["read", "edit", "grid"], d.openView),
   };
 }
 
