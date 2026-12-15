@@ -981,7 +981,7 @@ pub async fn render_page(state: State<'_, AppState>, args: RenderArgs) -> Result
         page_index: args.page_index,
         width: args.width,
         format: args.format,
-        rotation: args.rotation,
+        rotation: state.pool.worker_rotation(args.doc_id, args.page_index, args.rotation),
         edits: args.edits,
         watermark: args.watermark,
     };
@@ -1272,8 +1272,14 @@ pub async fn save_with_dialog(
     let (encrypt, mixed) = save_encryption(&args.pages, |id| state.pool.password_of(id), random_key)?;
     let protected = encrypt.is_some();
     let original_size = args.compress.and_then(|_| source_size(&args.pages, |id| state.pool.size_of(id)));
+    // The UI's rotations include each page's own /Rotate; the worker's go on top of it.
+    let pages = args
+        .pages
+        .into_iter()
+        .map(|p| OutputPage { rotation: state.pool.worker_rotation(p.doc_id, p.page_index, p.rotation), ..p })
+        .collect();
     let req = Request::Save {
-        pages: args.pages,
+        pages,
         watermark: args.watermark,
         sanitize: args.sanitize,
         encrypt,

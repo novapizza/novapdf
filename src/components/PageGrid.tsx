@@ -24,7 +24,7 @@ import { requestRender, cached } from "../lib/renderCache";
 import type { RenderRequest } from "../lib/api";
 import type { Watermark } from "../lib/types";
 import { editsAreEmpty } from "../lib/types";
-import { type DocInfo, type PageItem, displaySize } from "../state/workspace";
+import { type DocInfo, type PageItem, displaySize, turnedInApp } from "../state/workspace";
 import { paperName } from "./Shell";
 import { Icon } from "./nova/Icon";
 
@@ -233,6 +233,8 @@ const Thumb = memo(function Thumb(p: ThumbProps) {
   const { size, height } = pageHeight(p.page, p.doc, p.width);
   const { url, error } = useThumbnail(thumbRequest(p.page, p.width, p.watermark), visible);
   const edited = !editsAreEmpty(p.page.edits);
+  // Only turns made here: a page the file already turns opens at that rotation.
+  const turned = turnedInApp(p.page.rotation, p.doc?.pages[p.page.pageIndex]);
 
   return (
     <div
@@ -275,7 +277,7 @@ const Thumb = memo(function Thumb(p: ThumbProps) {
       >
         {p.selected && <Icon name="check" className="text-[14px]" />}
       </span>
-      {(edited || p.page.rotation !== 0) && (
+      {(edited || turned !== 0) && (
         // Status tags on a small pill: bare icons would vanish on the white page.
         <span className="absolute top-2 right-2 z-[2] h-5 px-1 rounded-full bg-toolbar border border-line-strong flex items-center gap-1">
           {edited && (
@@ -283,8 +285,8 @@ const Thumb = memo(function Thumb(p: ThumbProps) {
               <Icon name="edit" className="text-[14px] text-accent-text" />
             </span>
           )}
-          {p.page.rotation !== 0 && (
-            <span role="img" aria-label={`Rotated ${p.page.rotation}°`} data-tip={`${p.page.rotation}°`} className="inline-flex">
+          {turned !== 0 && (
+            <span role="img" aria-label={`Rotated ${turned}°`} data-tip={`${turned}°`} className="inline-flex">
               <Icon name="rotate_right" className="text-[14px] text-fg-secondary" />
             </span>
           )}
