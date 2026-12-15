@@ -124,6 +124,43 @@ test.describe("text editing", () => {
   });
 });
 
+test.describe("read and edit", () => {
+  test.use({ appOptions: { grants: [FIXTURES.sample] } });
+
+  test("Read never opens a paragraph; going back to Read keeps what was typed in Edit", async ({ app }) => {
+    const { page } = app;
+    await app.drop([FIXTURES.sample]);
+    await expect(pageField(page)).toHaveAttribute("data-tip", / of 3\b/);
+    const read = page.getByRole("group", { name: "View" }).getByRole("button", { name: "Read", exact: true });
+    await expect(read).toHaveAttribute("aria-pressed", "true");
+    await expect(docBar(page).getByRole("button", { name: "Add text", exact: true })).toHaveCount(0);
+
+    // Edit first, so the page's paragraphs are known; then Read takes the edit layer away.
+    await showView(page, "Edit");
+    const para = surface(page, 1).locator(".ov-para").first();
+    await expect(para).toBeVisible();
+    const box = (await para.boundingBox())!;
+    await showView(page, "Read");
+    await expect(surface(page, 1).locator(".edit-layer")).toHaveCount(0);
+    // A click on that paragraph's text in Read opens nothing.
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(inlineEditor(page)).toHaveCount(0);
+    await expect(unsavedDot(page)).toHaveCount(0);
+
+    // Typing in Edit, then Read: the text is kept, the typing box closes.
+    await showView(page, "Edit");
+    await editParagraph(page, 1, "The survey team");
+    await inlineEditor(page).press("Control+End");
+    await inlineEditor(page).pressSequentially(" (kept)");
+    await showView(page, "Read");
+    await expect(inlineEditor(page)).toHaveCount(0);
+    await expect(unsavedDot(page)).toHaveCount(1);
+    await showView(page, "Edit");
+    await surface(page, 1).locator(".ov-block").first().dblclick();
+    await expect(inlineEditor(page)).toHaveValue(/\(kept\)$/);
+  });
+});
+
 test.describe("editing a turned page", () => {
   const saved = outPath("turned-page");
   test.use({ appOptions: { grants: [FIXTURES.sample], saveTo: saved } });

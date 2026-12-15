@@ -82,6 +82,8 @@ interface Props {
   mode: "read" | "edit";
   /** Comments can be opened and added (every tool but Add text). */
   comments: boolean;
+  /** New comments can be added (Read only). */
+  addable: boolean;
   tool: "select" | "text";
   watermark: Watermark | null;
   edits: PageEdits;
@@ -262,6 +264,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
         rotation={rotation}
         edits={edits}
         interactive={p.comments}
+        addable={p.addable}
         tool={p.readTool}
         isText={editMode ? (pt) => paragraphs.some((para) => inside(para.bounds, pt)) : undefined}
         onTextClick={

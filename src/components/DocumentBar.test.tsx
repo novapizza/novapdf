@@ -3,10 +3,12 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { DocumentBar, type DocumentBarProps } from "./DocumentBar";
 import { DEFAULT_ANNOT_STYLE } from "./AnnotationLayer";
-import type { DocTool } from "../lib/tools";
+import { type DocTool, modeFor } from "../lib/tools";
 
 function setup(over: Partial<DocumentBarProps> = {}) {
   const props: DocumentBarProps = {
+    // The tool's own mode (Read for the Pointer) unless the test names one.
+    mode: modeFor(over.tool ?? "pointer", "read"),
     tool: "pointer",
     onTool: vi.fn(),
     style: DEFAULT_ANNOT_STYLE,
@@ -37,11 +39,22 @@ function setup(over: Partial<DocumentBarProps> = {}) {
 }
 
 describe("DocumentBar", () => {
-  it("the five tools in one switch, the current one pressed", async () => {
+  it("Read: the Pointer and the comment tools in one switch, the current one pressed; no Add text", async () => {
     const { props, bar } = setup({ tool: "note" });
-    const names = ["Pointer", "Add text", "Highlight", "Note", "Draw"];
-    for (const n of names) expect(within(bar).getByRole("button", { name: n })).toBeInTheDocument();
+    const tools = within(bar).getByRole("button", { name: "Pointer" }).parentElement!;
+    expect(within(tools).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Pointer", "Note", "Highlight", "Draw"]);
     expect(within(bar).getByRole("button", { name: "Note" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(bar).queryByRole("button", { name: "Add text" })).not.toBeInTheDocument();
+    await userEvent.click(within(bar).getByRole("button", { name: "Highlight" }));
+    expect(props.onTool).toHaveBeenCalledWith("highlight");
+  });
+
+  it("Edit: the Pointer and Add text; no comment tools", async () => {
+    const { props, bar } = setup({ mode: "edit", tool: "pointer" });
+    const tools = within(bar).getByRole("button", { name: "Pointer" }).parentElement!;
+    expect(within(tools).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Pointer", "Add text"]);
+    expect(within(bar).getByRole("button", { name: "Pointer" })).toHaveAttribute("aria-pressed", "true");
+    for (const n of ["Note", "Highlight", "Draw"]) expect(within(bar).queryByRole("button", { name: n })).not.toBeInTheDocument();
     await userEvent.click(within(bar).getByRole("button", { name: "Add text" }));
     expect(props.onTool).toHaveBeenCalledWith("text");
   });

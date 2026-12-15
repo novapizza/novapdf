@@ -176,6 +176,7 @@ describe("Settings", () => {
     const picks: [string, Partial<Prefs>][] = [
       ["Replace tab", { openIn: "replace" }],
       ["Organize", { openView: "grid" }],
+      ["Edit", { openView: "edit" }],
       ["Fit page", { zoom: "page" }],
       ["100%", { zoom: "actual" }],
     ];

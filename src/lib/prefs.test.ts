@@ -15,11 +15,14 @@ describe("prefs", () => {
     expect(loadPrefs()).toEqual({ sanitize: false, startup: "last", openIn: "replace", zoom: "page", openView: "grid" });
     localStorage.setItem(KEY, JSON.stringify({ sanitize: "no", startup: "never", zoom: 3, openView: "library", showStrip: null }));
     expect(loadPrefs()).toEqual(DEFAULT_PREFS);
-    // Stored before the restyle: the Library is Home, Read and Edit the document view.
+    // Stored before the restyle: the Library is Home; Read and Edit stay as they were.
     localStorage.setItem(KEY, JSON.stringify({ startup: "library", openView: "read" }));
-    expect(loadPrefs()).toMatchObject({ startup: "home", openView: "doc" });
+    expect(loadPrefs()).toMatchObject({ startup: "home", openView: "read" });
     localStorage.setItem(KEY, JSON.stringify({ openView: "edit" }));
-    expect(loadPrefs().openView).toBe("doc");
+    expect(loadPrefs().openView).toBe("edit");
+    // Stored by 0.5.x's merged view: it opened files ready to read.
+    localStorage.setItem(KEY, JSON.stringify({ openView: "doc" }));
+    expect(loadPrefs().openView).toBe("read");
     for (const bad of ["not json", "[]", "null", "7"]) {
       localStorage.setItem(KEY, bad);
       expect(loadPrefs()).toEqual(DEFAULT_PREFS);

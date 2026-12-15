@@ -63,8 +63,8 @@ const selectedCount = () => {
 const unsavedDot = () => within(within(tabList()!).getByRole("tab", { selected: true })).queryByRole("img", { name: "Unsaved" });
 /** A key press as the browser delivers it: on the focused element, bubbling to window. */
 const press = (init: KeyboardEventInit) => fireEvent.keyDown(document.activeElement ?? document.body, init);
-/** Switches the view with the Edit | Organize control in the top bar. */
-const nav = (name: "Edit" | "Organize") =>
+/** Switches the view with the Read | Edit | Organize control in the top bar. */
+const nav = (name: "Read" | "Edit" | "Organize") =>
   userEvent.click(within(screen.getByRole("group", { name: "View" })).getByRole("button", { name }));
 /** Home's empty state with no recent files. */
 const homeEmpty = () => screen.queryByText("No recent files");
@@ -605,12 +605,42 @@ describe("App: views and find", () => {
     render(<App />);
     expect(view()).not.toBeInTheDocument();
     await openDoc(2);
-    expect(checked()).toHaveAccessibleName("Edit");
+    // A file opens in Read.
+    expect(checked()).toHaveAccessibleName("Read");
     await nav("Organize");
     expect(checked()).toHaveAccessibleName("Organize");
     await nav("Edit");
     expect(await screen.findByRole("toolbar", { name: "Document tools" })).toBeInTheDocument();
     expect(checked()).toHaveAccessibleName("Edit");
+    // Edit is kept through Organize and back.
+    await nav("Organize");
+    fireEvent.doubleClick(screen.getByLabelText("Page 2"));
+    expect(checked()).toHaveAccessibleName("Edit");
+    await nav("Read");
+    expect(checked()).toHaveAccessibleName("Read");
+  });
+
+  it("each mode keeps its own tool; T goes to Edit with Add text", async () => {
+    render(<App />);
+    await openDoc(2);
+    const bar = () => screen.getByRole("toolbar", { name: "Document tools" });
+    const pressed = () => within(bar()).getAllByRole("button", { pressed: true }).map((b) => b.getAttribute("aria-label"));
+    await userEvent.click(within(bar()).getByRole("button", { name: "Highlight" }));
+    expect(pressed()).toContain("Highlight");
+    await nav("Edit");
+    expect(within(bar()).queryByRole("button", { name: "Highlight" })).not.toBeInTheDocument();
+    expect(pressed()).toContain("Pointer");
+    await userEvent.click(within(bar()).getByRole("button", { name: "Add text" }));
+    await nav("Read");
+    expect(pressed()).toContain("Highlight");
+    await nav("Edit");
+    expect(pressed()).toContain("Add text");
+    // From Read, T picks Add text and goes to Edit.
+    await nav("Read");
+    await userEvent.click(within(bar()).getByRole("button", { name: "Pointer" }));
+    press({ key: "t" });
+    expect(checked()).toHaveAccessibleName("Edit");
+    expect(pressed()).toContain("Add text");
   });
 
   it("Ctrl+F opens find in the document view, from any view, and Esc closes it", async () => {
@@ -622,7 +652,7 @@ describe("App: views and find", () => {
     await openDoc(2);
     await nav("Organize");
     press({ key: "f", ctrlKey: true });
-    expect(checked()).toHaveAccessibleName("Edit");
+    expect(checked()).toHaveAccessibleName("Read");
     expect(findBox()).toHaveFocus();
     expect(screen.getByRole("button", { name: "Find" })).toHaveAttribute("aria-pressed", "true");
 
@@ -759,7 +789,9 @@ describe("App: macOS menu bar", () => {
     // No tab: Home shows.
     await waitFor(() => expect(lastState()).toEqual({ hasTab: false, canSave: false, modal: false, view: "home" }));
     await openDoc(2);
-    await waitFor(() => expect(lastState()).toEqual({ hasTab: true, canSave: true, modal: false, view: "doc" }));
+    await waitFor(() => expect(lastState()).toEqual({ hasTab: true, canSave: true, modal: false, view: "read" }));
+    await nav("Edit");
+    await waitFor(() => expect(lastState()).toMatchObject({ view: "edit" }));
     await nav("Organize");
     await waitFor(() => expect(lastState()).toMatchObject({ view: "grid" }));
     // A dialog has the keyboard: every item goes off.
@@ -784,11 +816,14 @@ describe("App: macOS menu bar", () => {
     menuClick({ action: "merge" });
     expect(await screen.findByText("Merged extra.pdf (1 page)")).toBeInTheDocument();
     expect(tabNames()).toEqual(["a.pdf"]);
-    // View › Organize Pages, View › Edit Document.
+    // View › Organize Pages, View › Edit Document, View › Read Document.
     menuClick({ action: "showGrid" });
     expect(screen.getByRole("toolbar", { name: "Page tools" })).toBeInTheDocument();
-    menuClick({ action: "showDoc" });
+    menuClick({ action: "showEdit" });
     expect(screen.getByRole("toolbar", { name: "Document tools" })).toBeInTheDocument();
+    expect(within(screen.getByRole("group", { name: "View" })).getByRole("button", { pressed: true })).toHaveAccessibleName("Edit");
+    menuClick({ action: "showRead" });
+    expect(within(screen.getByRole("group", { name: "View" })).getByRole("button", { pressed: true })).toHaveAccessibleName("Read");
     // File › Save As…
     tauriMock.handle("save_with_dialog", () => null);
     menuClick({ action: "save" });
@@ -940,7 +975,7 @@ describe("App: Home", () => {
     await userEvent.click(docTab(/report\.pdf/));
     expect(docTools()).toBeInTheDocument();
     expect(homeList()).not.toBeInTheDocument();
-    await waitFor(() => expect(lastState()).toMatchObject({ view: "doc" }));
+    await waitFor(() => expect(lastState()).toMatchObject({ view: "read" }));
     // Ctrl+Tab leaves Home too.
     await userEvent.click(homeButton());
     press({ key: "Tab", ctrlKey: true });
@@ -981,7 +1016,7 @@ describe("App: Home", () => {
     const names = optionNames();
     for (const off of ["Undo", "Redo", "Find in document", "Zoom in", "Go to page…", "Rotate selected pages right", "Delete selected pages", "Show Home"])
       expect(names).not.toContain(off);
-    for (const on of ["Save as…", "Close tab", "Add watermark…", "Edit document", "Organize pages"]) expect(names).toContain(on);
+    for (const on of ["Save as…", "Close tab", "Add watermark…", "Read document", "Edit document", "Organize pages"]) expect(names).toContain(on);
     tauriMock.handle("save_with_dialog", () => null);
     await userEvent.click(option("Save as…")!);
     await waitFor(() => expect(tauriMock.calls("save_with_dialog")).toHaveLength(1));
@@ -1036,8 +1071,8 @@ describe("App: Home", () => {
     menuClick({ action: "showHome" });
     expect(await screen.findByRole("list", { name: "Home" })).toBeInTheDocument();
     await waitFor(() => expect(lastState()).toMatchObject({ view: "home" }));
-    // View › Edit Document goes back to the tab.
-    menuClick({ action: "showDoc" });
+    // View › Read Document goes back to the tab.
+    menuClick({ action: "showRead" });
     expect(docTools()).toBeInTheDocument();
     await palette();
     expect(option("Show Home")).toHaveAttribute("aria-description", "Your recent files as covers");
@@ -1674,14 +1709,17 @@ describe("App: navigation and command palette", () => {
     expect(screen.queryByRole("dialog", { name: "Command palette" })).not.toBeInTheDocument();
     expect(screen.getByRole("toolbar", { name: "Page tools" })).toBeInTheDocument();
 
-    // One command for the document view: "Edit document"; Read is gone.
+    // One command for each mode of the document view.
+    const viewNow = () => within(screen.getByRole("group", { name: "View" })).getByRole("button", { pressed: true });
     press({ key: "k", ctrlKey: true });
-    await userEvent.type(await screen.findByRole("textbox", { name: "Search commands" }), "read");
-    expect(screen.queryByRole("option", { name: /^Read/ })).not.toBeInTheDocument();
-    await userEvent.clear(screen.getByRole("textbox", { name: "Search commands" }));
-    await userEvent.type(screen.getByRole("textbox", { name: "Search commands" }), "edit document");
+    await userEvent.type(await screen.findByRole("textbox", { name: "Search commands" }), "edit document");
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Search commands" }), { key: "Enter" });
     expect(screen.getByRole("toolbar", { name: "Document tools" })).toBeInTheDocument();
+    expect(viewNow()).toHaveAccessibleName("Edit");
+    press({ key: "k", ctrlKey: true });
+    await userEvent.type(await screen.findByRole("textbox", { name: "Search commands" }), "read document");
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Search commands" }), { key: "Enter" });
+    expect(viewNow()).toHaveAccessibleName("Read");
     await nav("Organize");
 
     // Palette commands that act on the selection.
@@ -2281,6 +2319,14 @@ describe("App: settings from v0.4.0", () => {
     render(<App />);
     await openDoc(2);
     expect(screen.getByRole("toolbar", { name: "Page tools" })).toBeInTheDocument();
+  });
+
+  it("the first file opens in Edit when Settings says Edit", async () => {
+    setPrefs({ openView: "edit" });
+    render(<App />);
+    await openDoc(2);
+    expect(within(screen.getByRole("group", { name: "View" })).getByRole("button", { pressed: true })).toHaveAccessibleName("Edit");
+    expect(screen.getByRole("button", { name: "Add text" })).toBeInTheDocument();
   });
 
   it("Replace tab: a new file takes the place of a clean front tab, never one with unsaved changes", async () => {

@@ -1,23 +1,38 @@
 import { describe, expect, it } from "vitest";
-import { DOC_TOOLS, type DocTool, commentsOn, editsOn } from "./tools";
+import { type DocMode, type DocTool, MODE_TOOLS, commentsAddable, commentsOn, editsOn, modeFor } from "./tools";
 
 describe("document tools", () => {
-  it("lists the five tools in the bar's order: one Pointer instead of Hand, Select text and Edit text", () => {
-    // Jasper, 2026-12-11: Pointer, Add text, Note, Highlight, Draw.
-    expect(DOC_TOOLS.map((t) => t.key)).toEqual(["pointer", "text", "note", "highlight", "ink"]);
-    expect(DOC_TOOLS.map((t) => t.label)).toEqual(["Pointer", "Add text", "Note", "Highlight", "Draw"]);
+  it("Read has the Pointer and the comment tools; Edit has the Pointer and Add text", () => {
+    expect(MODE_TOOLS.read.map((t) => t.key)).toEqual(["pointer", "note", "highlight", "ink"]);
+    expect(MODE_TOOLS.read.map((t) => t.label)).toEqual(["Pointer", "Note", "Highlight", "Draw"]);
+    expect(MODE_TOOLS.edit.map((t) => t.key)).toEqual(["pointer", "text"]);
+    expect(MODE_TOOLS.edit.map((t) => t.label)).toEqual(["Pointer", "Add text"]);
   });
 
-  it("the Pointer edits and comments; Add text only edits; the drawing tools only comment", () => {
+  it("a tool picks its mode; the Pointer keeps the mode it is picked in", () => {
+    expect(modeFor("text", "read")).toBe("edit");
+    for (const t of ["highlight", "note", "ink"] as DocTool[]) expect(modeFor(t, "edit")).toBe("read");
+    expect(modeFor("pointer", "read")).toBe("read");
+    expect(modeFor("pointer", "edit")).toBe("edit");
+  });
+
+  it("only Edit edits the page", () => {
+    expect(editsOn("edit")).toBe(true);
+    expect(editsOn("read")).toBe(false);
+  });
+
+  it("comments open with every Read tool and with Edit's Pointer; only Read adds them", () => {
     const all: DocTool[] = ["pointer", "text", "highlight", "note", "ink"];
-    expect(all.filter(editsOn)).toEqual(["pointer", "text"]);
-    expect(all.filter(commentsOn)).toEqual(["pointer", "highlight", "note", "ink"]);
+    expect(all.filter((t) => commentsOn("read", t))).toEqual(all);
+    expect(all.filter((t) => commentsOn("edit", t))).toEqual(["pointer"]);
+    expect((["read", "edit"] as DocMode[]).filter(commentsAddable)).toEqual(["read"]);
   });
 
   it("tooltips name the keys: V for the Pointer, T for Add text", () => {
-    const tip = (k: DocTool) => DOC_TOOLS.find((t) => t.key === k)!.tip;
-    expect(tip("pointer")).toMatch(/Pointer.*V/);
-    expect(tip("text")).toMatch(/Add text.*T/);
-    expect(tip("note")).toBe("Note");
+    const tip = (m: DocMode, k: DocTool) => MODE_TOOLS[m].find((t) => t.key === k)!.tip;
+    expect(tip("read", "pointer")).toMatch(/Pointer.*V/);
+    expect(tip("edit", "pointer")).toMatch(/Pointer.*V/);
+    expect(tip("edit", "text")).toMatch(/Add text.*T/);
+    expect(tip("read", "note")).toBe("Note");
   });
 });

@@ -1,6 +1,6 @@
 import type { ComponentType, CSSProperties, ReactNode, SVGProps } from "react";
 import {
-  AlignCenter, AlignJustify, AlignLeft, AlignRight, ArrowRight, Bold, Bookmark, Check, ChevronDown, ChevronLeft,
+  AlignCenter, AlignJustify, AlignLeft, AlignRight, ArrowRight, Bold, BookOpen, Bookmark, Check, ChevronDown, ChevronLeft,
   ChevronRight, ChevronUp, CircleAlert, CircleCheck, Clock, Command, Copy, CornerDownLeft, Download, Ellipsis, Eraser,
   ExternalLink, Eye, EyeOff, File, FileInput, FilePlus, FileText, FileX, Folder, FolderOpen, Hand, Highlighter, Info, Italic,
   Keyboard, ListChevronsUpDown, Minimize2, Printer, ListIndentIncrease, TextWrap, UnfoldHorizontal, LayoutGrid, Link, ListClock, ListTree, ListX, LoaderCircle, Lock, Merge, MessageSquare, MessageSquareText, Minus,
@@ -85,6 +85,7 @@ const ICONS = {
   select: MousePointer2,
   text_box: Type,
   text_cursor: TextCursor,
+  read: BookOpen,
   edit: SquarePen,
   stamp: Stamp,
   eraser: Eraser,

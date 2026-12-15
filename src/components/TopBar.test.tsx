@@ -5,7 +5,7 @@ import { TopBar, fitCommands } from "./TopBar";
 import { APP_NAME } from "../lib/brand";
 
 const props = () => ({
-  section: "doc" as const,
+  view: "read" as "read" | "edit" | "grid",
   hasTab: true,
   onNavigate: vi.fn(),
   onOpen: vi.fn(),
@@ -35,10 +35,12 @@ describe("TopBar", () => {
     await userEvent.click(screen.getByRole("button", { name: "Commands" }));
     expect(p.onCommands).toHaveBeenCalled();
     const view = screen.getByRole("group", { name: "View" });
-    // Two icon segments: the document (Edit) and Organize; no Read.
-    expect(within(view).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Edit", "Organize"]);
-    expect(within(view).getByRole("button", { name: "Edit" })).toHaveAttribute("aria-pressed", "true");
+    // Three icon segments: the document in Read or Edit, and Organize.
+    expect(within(view).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Read", "Edit", "Organize"]);
+    expect(within(view).getByRole("button", { name: "Read" })).toHaveAttribute("aria-pressed", "true");
     expect(view).not.toHaveTextContent(/\w/);
+    await userEvent.click(within(view).getByRole("button", { name: "Edit" }));
+    expect(p.onNavigate).toHaveBeenCalledWith("edit");
     await userEvent.click(within(view).getByRole("button", { name: "Organize" }));
     expect(p.onNavigate).toHaveBeenCalledWith("grid");
     // Undo and Redo live in the floating bars now.

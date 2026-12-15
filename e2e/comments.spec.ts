@@ -4,7 +4,7 @@ import type { Page } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { FIXTURES, WORK_DIR } from "./paths";
-import { type App, docBar, expect, launchApp, pageField, sidebar, test, toast, unsavedDot } from "./app";
+import { type App, docBar, expect, launchApp, pageField, showView, sidebar, test, toast, unsavedDot } from "./app";
 
 function outPath(name: string) {
   mkdirSync(join(WORK_DIR, "saved"), { recursive: true });
@@ -174,11 +174,15 @@ test.describe("drawings", () => {
     await expect(unsavedDot(page)).toHaveCount(1);
 
     // With Draw on, drawings take no clicks, so another can be drawn over one; the
-    // Pointer picks them. With it, the drawing's strokes sit above the watermark's
-    // box; between the strokes the watermark is still what is under the pointer.
+    // Pointer picks them.
     await tool(page, "Pointer").click();
     const drawing = page.getByTestId(/^annot-nova-ink-/);
     await expect(drawing).toHaveCount(1);
+
+    // With Edit's Pointer, the drawing's strokes sit above the watermark's box;
+    // between the strokes the watermark is still what is under the pointer.
+    await showView(page, "Edit");
+    await expect(tool(page, "Pointer")).toHaveAttribute("aria-pressed", "true");
     const topAt = async (x: number, y: number) => {
       const p = await at(page, 1, x, y);
       return page.evaluate(({ x, y }) => {
