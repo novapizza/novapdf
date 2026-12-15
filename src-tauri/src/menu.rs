@@ -41,7 +41,8 @@ const PRINT: &str = "file.print";
 const CLEAR_RECENT: &str = "file.recent.clear";
 const RECENT_PREFIX: &str = "file.recent.";
 const SHOW_HOME: &str = "view.home";
-const SHOW_DOC: &str = "view.doc";
+const SHOW_READ: &str = "view.read";
+const SHOW_EDIT: &str = "view.edit";
 const SHOW_GRID: &str = "view.grid";
 
 /// The view in front, for View's check marks.
@@ -49,7 +50,8 @@ const SHOW_GRID: &str = "view.grid";
 #[serde(rename_all = "lowercase")]
 pub enum View {
     Home,
-    Doc,
+    Read,
+    Edit,
     Grid,
 }
 
@@ -92,7 +94,8 @@ pub enum MenuAction {
     OpenRecent { id: u32 },
     ClearRecent,
     ShowHome,
-    ShowDoc,
+    ShowRead,
+    ShowEdit,
     ShowGrid,
 }
 
@@ -109,7 +112,8 @@ pub fn action_for(id: &str) -> Option<MenuAction> {
         PRINT => MenuAction::Print,
         CLEAR_RECENT => MenuAction::ClearRecent,
         SHOW_HOME => MenuAction::ShowHome,
-        SHOW_DOC => MenuAction::ShowDoc,
+        SHOW_READ => MenuAction::ShowRead,
+        SHOW_EDIT => MenuAction::ShowEdit,
         SHOW_GRID => MenuAction::ShowGrid,
         _ => MenuAction::OpenRecent { id: id.strip_prefix(RECENT_PREFIX)?.parse().ok()? },
     })
@@ -171,12 +175,12 @@ pub fn file_menu(state: &MenuState, recent: &RecentView) -> Vec<Entry> {
         item(SAVE, "Save As…", on && state.can_save, Some("CmdOrCtrl+S")),
         item(COMPRESS, "Compress PDF…", on && state.can_save, None),
         Entry::Separator,
-        item(PRINT, "Print…", on && state.can_save && matches!(state.view, Some(View::Doc | View::Grid)), Some("CmdOrCtrl+P")),
+        item(PRINT, "Print…", on && state.can_save && matches!(state.view, Some(View::Read | View::Edit | View::Grid)), Some("CmdOrCtrl+P")),
     ]);
     menu
 }
 
-/// View: Home, then the two views of the document in front (the one on screen
+/// View: Home, then the three views of the document in front (the one on screen
 /// checked), then Full Screen. Home needs no tab.
 pub fn view_menu(state: &MenuState) -> Vec<Entry> {
     let on = !state.modal && state.has_tab;
@@ -184,7 +188,8 @@ pub fn view_menu(state: &MenuState) -> Vec<Entry> {
     vec![
         Entry::Check { id: SHOW_HOME.into(), text: "Home".into(), enabled: !state.modal, checked: state.view == Some(View::Home) },
         Entry::Separator,
-        check(SHOW_DOC, "Edit Document", View::Doc),
+        check(SHOW_READ, "Read Document", View::Read),
+        check(SHOW_EDIT, "Edit Document", View::Edit),
         check(SHOW_GRID, "Organize Pages", View::Grid),
         Entry::Separator,
         Entry::FullScreen,

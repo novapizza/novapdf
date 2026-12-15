@@ -133,6 +133,8 @@ interface Props {
   edits: PageEdits;
   /** Tools, click targets and the card. Off (Add text) it only shows new comments, dimmed. */
   interactive: boolean;
+  /** New comments can be added (Read). Off (Edit), the selected text's bar only copies. */
+  addable?: boolean;
   tool: ReadTool;
   /** Pointer: whether a point is on the page's text (a paragraph), for the I-beam. */
   isText?: (pt: Point) => boolean;
@@ -658,7 +660,7 @@ export function AnnotationLayer(p: Props) {
           scale={scale}
           shown={shown}
           onCopy={actions.copySelection}
-          onHighlight={actions.highlightSelection}
+          onHighlight={p.addable === false ? undefined : actions.highlightSelection}
         />
       )}
     </>
@@ -995,6 +997,8 @@ function AnnotCard(props: {
 /** The selection bar's size: MENU_BOX's 4px around two 28px buttons 4px apart. */
 const SEL_BAR_W = 68;
 const SEL_BAR_H = 36;
+/** One button and the gap before it. */
+const SEL_BUTTON = 32;
 
 function SelectionBar(props: {
   anchor: Rect;
@@ -1002,10 +1006,12 @@ function SelectionBar(props: {
   /** Page size as shown, in points. */
   shown: { width: number; height: number };
   onCopy: () => void;
-  onHighlight: () => void;
+  /** Absent where comments can't be added (Edit): the bar only copies. */
+  onHighlight?: () => void;
 }) {
   // Above the selection; below it when there's no room.
-  const pos = placeCallout(props.anchor, props.scale, props.shown, SEL_BAR_W, SEL_BAR_H, "above");
+  const w = props.onHighlight ? SEL_BAR_W : SEL_BAR_W - SEL_BUTTON;
+  const pos = placeCallout(props.anchor, props.scale, props.shown, w, SEL_BAR_H, "above");
   return (
     <div
       className={`text-sel-bar absolute z-[6] flex items-center gap-1 ${MENU_BOX}`}
@@ -1019,9 +1025,11 @@ function SelectionBar(props: {
       <button className={TOOL_BUTTON} onClick={props.onCopy} data-tip={withKey("Copy", "Mod+C")} aria-label="Copy">
         <Icon name="copy" className="text-[14px]" />
       </button>
-      <button className={TOOL_BUTTON} onClick={props.onHighlight} data-tip="Highlight" aria-label="Highlight">
-        <Icon name="highlight" className="text-[14px]" />
-      </button>
+      {props.onHighlight && (
+        <button className={TOOL_BUTTON} onClick={props.onHighlight} data-tip="Highlight" aria-label="Highlight">
+          <Icon name="highlight" className="text-[14px]" />
+        </button>
+      )}
     </div>
   );
 }

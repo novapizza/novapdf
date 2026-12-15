@@ -294,7 +294,8 @@ function DocumentsSection({ prefs, onPrefs }: Pick<SettingsProps, "prefs" | "onP
           onChange={(openView) => onPrefs({ openView })}
           equal
           options={[
-            { key: "doc", label: "Edit" },
+            { key: "read", label: "Read" },
+            { key: "edit", label: "Edit" },
             { key: "grid", label: "Organize" },
           ]}
         />

@@ -6,7 +6,7 @@ import { Segmented } from "./nova/Segmented";
 import { ACCENT_ICON_BUTTON, ICON_BUTTON } from "./nova/button-classes";
 import { isMac, withKey } from "../lib/keys";
 import { APP_NAME } from "../lib/brand";
-import type { DocMode, Section } from "./Shell";
+import type { View } from "./Shell";
 import { OpenButton, type RecentActions } from "./RecentFiles";
 import type { RecentView } from "../lib/types";
 
@@ -16,9 +16,10 @@ import type { RecentView } from "../lib/types";
    buttons. On macOS the window has an overlay title bar with the traffic
    lights at (20, 19), so the content starts at x 96. */
 
-/** The document and its pages, as icons (Lumia's Grid / List switch). */
-const VIEWS: { key: DocMode; icon: IconName; title: string }[] = [
-  { key: "doc", icon: "edit", title: "Edit" },
+/** The document in Read or Edit, and its pages, as icons (Lumia's Grid / List switch). */
+const VIEWS: { key: View; icon: IconName; title: string }[] = [
+  { key: "read", icon: "read", title: "Read" },
+  { key: "edit", icon: "edit", title: "Edit" },
   { key: "grid", icon: "grid", title: "Organize" },
 ];
 
@@ -46,12 +47,13 @@ export function fitCommands(m: { barLeft: number; barWidth: number; midLeft: num
 }
 
 export function TopBar(props: {
-  section: Section;
+  /** The view on screen: the document's mode, or Organize. */
+  view: View;
   /** A document is open in a tab: show the view switch. */
   hasTab: boolean;
   /** Home shows: the view switch is hidden (Jasper, 2026-12-14). */
   viewsHidden?: boolean;
-  onNavigate: (s: Section) => void;
+  onNavigate: (v: View) => void;
   onOpen: () => void;
   /** The recent files for the Open button's menu; `null` until loaded. */
   recent: RecentView | null;
@@ -153,8 +155,8 @@ export function TopBar(props: {
         <div className="flex items-center gap-3">
           {views && (
             <div role="group" aria-label="View">
-              <Segmented<Section>
-                value={props.section}
+              <Segmented<View>
+                value={props.view}
                 onChange={(k) => props.onNavigate(k)}
                 options={VIEWS}
               />

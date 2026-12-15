@@ -181,8 +181,12 @@ export const homeCard = (page: Page, name: string) =>
 export const toast = (page: Page, text: string | RegExp) => page.locator(".toast", { hasText: text });
 
 /** Switches the view with the Edit | Organize control in the top bar. */
-export const showView = (page: Page, name: "Edit" | "Organize") =>
-  page.getByRole("group", { name: "View" }).getByRole("button", { name }).click();
+/** Switches the top bar's Read | Edit | Organize, and waits until it shows the switch. */
+export async function showView(page: Page, name: "Read" | "Edit" | "Organize") {
+  const button = page.getByRole("group", { name: "View" }).getByRole("button", { name, exact: true });
+  await button.click();
+  await expect(button).toHaveAttribute("aria-pressed", "true");
+}
 
 /** The document's floating bar. */
 export const docBar = (page: Page) => page.getByRole("toolbar", { name: "Document tools" });
@@ -209,5 +213,10 @@ export const deleteSelected = (page: Page) =>
 /** The unsaved dot on the tab in front. */
 export const unsavedDot = (page: Page) =>
   page.getByRole("tablist", { name: "Open documents" }).getByRole("tab", { selected: true }).getByRole("img", { name: "Unsaved" });
-/** Picks a tool in the document bar ("Pointer", "Add text", "Highlight", "Note", "Draw"). */
-export const pickTool = (page: Page, name: string) => docBar(page).getByRole("button", { name, exact: true }).click();
+/** Picks a tool in the document bar and waits until it is on: in Read "Pointer",
+ *  "Note", "Highlight", "Draw"; in Edit "Pointer", "Add text". */
+export async function pickTool(page: Page, name: string) {
+  const button = docBar(page).getByRole("button", { name, exact: true });
+  await button.click();
+  await expect(button).toHaveAttribute("aria-pressed", "true");
+}

@@ -130,8 +130,11 @@ test("the view switch moves between the document and Organize", async ({ app }) 
   await app.drop([FIXTURES.sample]);
   await expect(page.getByAltText("Page 1")).toBeVisible();
   const view = page.getByRole("group", { name: "View" });
-  await expect(view.getByRole("button", { name: "Edit" })).toHaveAttribute("aria-pressed", "true");
-  await expect(view.getByRole("button", { name: "Read" })).toHaveCount(0);
+  // A file opens in Read; Edit and Organize are one click away.
+  await expect(view.getByRole("button")).toHaveCount(3);
+  await expect(view.getByRole("button", { name: "Read" })).toHaveAttribute("aria-pressed", "true");
+  await showView(page, "Edit");
+  await expect(docBar(page).getByRole("button", { name: "Add text", exact: true })).toBeVisible();
 
   await showView(page, "Organize");
   await expect(pageBar(page)).toBeVisible();

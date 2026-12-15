@@ -7,7 +7,7 @@ import { OnStrip } from "./nova/OnStrip";
 import { Segmented } from "./nova/Segmented";
 import { GROUP, GROUP_DIVIDER, GROUP_PART, ICON_BUTTON } from "./nova/button-classes";
 import { type AnnotStyle, SWATCHES, styleSlot } from "./AnnotationLayer";
-import { DOC_TOOLS, type DocTool } from "../lib/tools";
+import { type DocMode, type DocTool, MODE_TOOLS } from "../lib/tools";
 import { withKey } from "../lib/keys";
 
 /* The document's floating bar (design/STYLEGUIDE.md › Document bar; Lumia's
@@ -18,6 +18,8 @@ import { withKey } from "../lib/keys";
    button. Watermark never folds: a More button would be as wide. */
 
 export interface DocumentBarProps extends HistoryProps {
+  /** Read or Edit: which tools the bar offers. */
+  mode: DocMode;
   tool: DocTool;
   onTool: (t: DocTool) => void;
   style: AnnotStyle;
@@ -101,10 +103,10 @@ export function DocumentBar(p: DocumentBarProps) {
     <Segmented<DocTool>
       value={p.tool}
       onChange={p.onTool}
-      options={DOC_TOOLS.map((t) => ({ key: t.key, icon: t.icon, title: t.label, tip: t.tip }))}
+      options={MODE_TOOLS[p.mode].map((t) => ({ key: t.key, icon: t.icon, title: t.label, tip: t.tip }))}
     />
   );
-  const current = DOC_TOOLS.find((t) => t.key === p.tool)!;
+  const current = MODE_TOOLS[p.mode].find((t) => t.key === p.tool)!;
 
   const coloured = p.tool === "highlight" || p.tool === "note" || p.tool === "ink";
   const slot = coloured ? styleSlot(p.tool as "highlight" | "note" | "ink") : null;

@@ -291,12 +291,12 @@ export interface MenuState {
   /** A dialog has the keyboard: every item is off. */
   modal: boolean;
   /** The view on screen; null with no tab or in Settings. */
-  view: "home" | "doc" | "grid" | null;
+  view: "home" | "read" | "edit" | "grid" | null;
 }
 
 /** A click in the native menu bar ("menu" event). */
 export type MenuAction =
-  | { action: "open" | "importWord" | "merge" | "close" | "save" | "print" | "compress" | "clearRecent" | "showHome" | "showDoc" | "showGrid" }
+  | { action: "open" | "importWord" | "merge" | "close" | "save" | "print" | "compress" | "clearRecent" | "showHome" | "showRead" | "showEdit" | "showGrid" }
   | { action: "openRecent"; id: number };
 
 export interface LayoutResult {
