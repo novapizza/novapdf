@@ -101,6 +101,7 @@ fn open<'l>(
     doc_id: DocId,
     bytes: Backing,
     password: Option<&str>,
+    turns: bool,
 ) -> Reply {
     if docs.len() >= MAX_OPEN_DOCS && !docs.contains_key(&doc_id) {
         return Err("Too many open documents".into());
@@ -113,14 +114,24 @@ fn open<'l>(
     if count <= 0 {
         return Err("This PDF has no pages.".into());
     }
-    let pages: Vec<PageInfo> = (0..count)
-        .map(|i| {
-            let (width, height) = doc.page_size(i).unwrap_or((612.0, 792.0));
-            PageInfo { width, height }
-        })
-        .collect();
+    let pages: Vec<PageInfo> = (0..count).map(|i| page_info(&doc, i, turns)).collect();
     docs.insert(doc_id, doc);
     json(pages)
+}
+
+/// A page's size and, with `turns`, the rotation the UI starts it at: the part of its
+/// /Rotate that its display space (`Page::frame_turn`) leaves out. PDFium gives the size
+/// as shown; it is given back in display space. Reading the turn loads the page, so only
+/// the open the UI sees asks for it.
+fn page_info(doc: &Doc, i: i32, turns: bool) -> PageInfo {
+    let (width, height) = doc.page_size(i).unwrap_or((612.0, 792.0));
+    let quarter = if turns {
+        doc.page(i).map(|p| (p.rotation() - p.frame_turn()).rem_euclid(4)).unwrap_or(0)
+    } else {
+        0
+    };
+    let (width, height) = if quarter % 2 == 1 { (height, width) } else { (width, height) };
+    PageInfo { width, height, rotation: quarter * 90 }
 }
 
 fn json<T: serde::Serialize>(v: T) -> Reply {
@@ -137,18 +148,20 @@ fn handle<'l>(
     payload: Vec<u8>,
 ) -> Reply {
     match req {
-        Request::Open { doc_id, password } => open(lib, docs, doc_id, Backing::Owned(payload), password.as_deref()),
-        Request::OpenShared { doc_id, handle, len, password } => {
+        Request::Open { doc_id, password, turns } => {
+            open(lib, docs, doc_id, Backing::Owned(payload), password.as_deref(), turns)
+        }
+        Request::OpenShared { doc_id, handle, len, password, turns } => {
             #[cfg(windows)]
             {
                 // SAFETY: the host duplicated this section handle into our process for
                 // this request; `View::open` closes it.
                 let view = unsafe { crate::shared::win::View::open(handle, len) }?;
-                open(lib, docs, doc_id, Backing::Mapped(view), password.as_deref())
+                open(lib, docs, doc_id, Backing::Mapped(view), password.as_deref(), turns)
             }
             #[cfg(not(windows))]
             {
-                let _ = (doc_id, handle, len, password);
+                let _ = (doc_id, handle, len, password, turns);
                 Err("Shared documents are not supported on this platform".into())
             }
         }

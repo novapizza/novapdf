@@ -8,7 +8,7 @@ use super::edit::Writer;
 use super::fonts::{Fonts, guess_from_pdf};
 use super::pdf::{
     Doc, FPDF_ANNOT_WATERMARK, FPDF_OBJECT_NAME, FPDF_PAGEOBJ_TEXT, FPDF_TEXTRENDERMODE_INVISIBLE, Page, TextPage,
-    obj_bounds, obj_fill, obj_matrix, read_cstr, read_utf16, read_utf16_out,
+    obj_bounds, obj_fill, obj_matrix, read_cstr, read_utf16, read_utf16_out, upright,
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
@@ -153,10 +153,7 @@ pub(crate) fn read_text_obj(
         return None;
     }
     let (dm, size) = text_geometry(b, obj, display)?;
-    let upright = dm.a > 0.0
-        && dm.b.abs() <= 0.02 * dm.a.abs()
-        && dm.d < 0.0
-        && dm.c.abs() <= 0.35 * dm.d.abs();
+    let upright = upright(&dm);
 
     let [l, bt, r, t] = obj_bounds(b, obj)?;
     let (x0, y0, x1, y1) = display.apply_rect(l, bt, r, t);
