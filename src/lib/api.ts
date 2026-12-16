@@ -10,6 +10,7 @@ import type {
   MenuState,
   RecentView,
   PageAnnots,
+  PageFields,
   PageEdits,
   PageText,
   Rotation,
@@ -114,6 +115,11 @@ export const api = {
    *  fewer pages than asked when the text is large: ask again from the next page. */
   listAnnotations: (docId: DocId, first: number, count: number, background: boolean) =>
     invoke<PageAnnots[]>("list_annotations", { docId, first, count, background }),
+
+  /** Form fields on pages `first .. first + count` (at most 50); empty when the file
+   *  has no form. May return fewer pages than asked: ask again from the next page. */
+  listFields: (docId: DocId, first: number, count: number, background: boolean) =>
+    invoke<PageFields[]>("list_fields", { docId, first, count, background }),
 
   textChars: (docId: DocId, pageIndex: number) => invoke<TextChars>("text_chars", { docId, pageIndex }),
 

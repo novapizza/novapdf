@@ -98,7 +98,7 @@ export interface DocumentViewProps extends HistoryProps {
   /** Page to show first. */
   initialPageId: string | null;
   onCurrentPage: (id: string) => void;
-  onChangeEdits: (updates: { id: string; edits: PageEdits }[], links?: ParagraphLink[]) => void;
+  onChangeEdits: (updates: { id: string; edits: PageEdits }[], links?: ParagraphLink[], merge?: string) => void;
   onRemoveEverywhere: (text: string, docId: number, at: { pageId: string; objectIndex: number }) => void;
   /** Opens the watermark dialog. */
   onWatermark: () => void;
@@ -1075,6 +1075,9 @@ export function DocumentView(props: DocumentViewProps) {
     fitDraft() {
       void fitDraft();
     },
+    fillField(pageId: string, edits: PageEdits, merge: string) {
+      props.onChangeEdits([{ id: pageId, edits }], undefined, merge);
+    },
     error(message: string, reason?: string) {
       toastError(message, reason);
     },
@@ -1179,6 +1182,7 @@ export function DocumentView(props: DocumentViewProps) {
       changeDraft: (d) => handlers.current.changeDraft(d),
       finishEditing: (c) => handlers.current.finishEditing(c),
       fitDraft: () => handlers.current.fitDraft(),
+      fillField: (a, b, c) => handlers.current.fillField(a, b, c),
       error: (m, r) => handlers.current.error(m, r),
     }),
     [],

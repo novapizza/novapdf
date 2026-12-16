@@ -75,6 +75,56 @@ export interface PageEdits {
   changedAnnots?: AnnotChange[];
   /** Comments created in the app. */
   annotations?: NewAnnot[];
+  /** Values filled into form fields already in the file. */
+  fields?: FieldEdit[];
+}
+
+/** A value filled into a form field: exactly one of `text`, `checked` and `selected`. */
+export interface FieldEdit {
+  /** Index of the field's widget among the annotations of the original page. */
+  index: number;
+  /** New text of a text field. */
+  text?: string;
+  /** New state of a check box; a radio button can only be turned on. */
+  checked?: boolean;
+  /** Index of the option picked in a dropdown or list. */
+  selected?: number;
+}
+
+export type FieldKind = "text" | "checkbox" | "radio" | "combo" | "list";
+
+/** A form field's widget on a page. Geometry is in display space. */
+export interface FieldInfo {
+  /** Index on the page, as used by `FieldEdit`. */
+  index: number;
+  kind: FieldKind;
+  /** Full field name. Radio buttons of one group share it. */
+  name: string;
+  rect: Rect;
+  /** Text of a text field. */
+  value: string;
+  /** State of a check box or radio button. */
+  checked: boolean;
+  /** Labels of a dropdown's or list's options. */
+  options: string[];
+  /** Index of the option picked. */
+  selected: number | null;
+  /** The file forbids changes, or the app cannot change it safely. */
+  readOnly: boolean;
+  multiline: boolean;
+  password: boolean;
+  maxLen: number | null;
+  /** Font size in points; 0 when the field sizes its text to fit. */
+  fontSize: number;
+  /** 0 left, 1 centred, 2 right. */
+  align: number;
+}
+
+export interface PageFields {
+  pageIndex: number;
+  fields: FieldInfo[];
+  /** Fields beyond the per-page cap, not listed. */
+  more: number;
 }
 
 /** How hard *Compress* shrinks a save (see `worker/compress.rs`). */
@@ -327,7 +377,8 @@ export function editsAreEmpty(e: PageEdits): boolean {
     e.removedAnnots.length === 0 &&
     e.blocks.length === 0 &&
     !e.changedAnnots?.length &&
-    !e.annotations?.length
+    !e.annotations?.length &&
+    !e.fields?.length
   );
 }
 
@@ -335,11 +386,12 @@ export function editsAreEmpty(e: PageEdits): boolean {
  * Edits for a page-view render. Comments created or changed in the app are drawn by
  * the overlay, not by PDFium, so adding or typing into one never re-renders the page.
  * A note or drawing in the file that was moved is left out of the render (the overlay
- * draws it where it now is), so moving one re-renders the page once. (Thumbnails and saves use
- * the full edits.)
+ * draws it where it now is), so moving one re-renders the page once. Form fields that
+ * were filled in are drawn by the form layer, so typing into one never re-renders the
+ * page either. (Thumbnails, prints and saves use the full edits.)
  */
 export function viewEdits(e: PageEdits): PageEdits {
-  if (!e.changedAnnots?.length && !e.annotations?.length) return e;
+  if (!e.changedAnnots?.length && !e.annotations?.length && !e.fields?.length) return e;
   const moved = (e.changedAnnots ?? []).filter((c) => c.at).map((c) => c.index);
   const removedAnnots = moved.length ? [...new Set([...e.removedAnnots, ...moved])] : e.removedAnnots;
   return { removedObjects: e.removedObjects, removedAnnots, blocks: e.blocks };

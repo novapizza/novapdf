@@ -17,6 +17,7 @@ import {
   type ReadTool,
   type TextSel,
 } from "./AnnotationLayer";
+import { FormLayer } from "./FormLayer";
 import { thumbRequest } from "./PageGrid";
 import { Icon } from "./nova/Icon";
 import { MessageBox } from "./nova/MessageBox";
@@ -66,6 +67,9 @@ export interface SurfaceActions {
   finishEditing(cancel: boolean): void;
   /** Narrow the glyphs slightly so the edited text fits its line budget. */
   fitDraft(): void;
+  /** A form field was filled in: the page's new edits. Changes with the same
+   *  `merge` key are one undo step. */
+  fillField(pageId: string, edits: PageEdits, merge: string): void;
   /** A failure: "Couldn't …", and the raw reason. */
   error(message: string, reason?: string): void;
 }
@@ -227,6 +231,8 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   const px = (n: number) => `${n * scale}px`;
   const sel = p.selection;
   const interactive = editMode && !p.locked;
+  // Form fields are filled in with the Pointer, in either mode.
+  const fillable = !p.locked && !p.editing && (editMode ? p.tool === "select" : p.readTool === "pointer");
   const showParas = editMode && (p.tool === "select" || p.pickTarget);
 
   return (
@@ -286,6 +292,17 @@ export const PageSurface = memo(function PageSurface(p: Props) {
         rank={p.rank}
         under={!!p.editing}
         actions={p.annotActions}
+      />
+
+      <FormLayer
+        page={page}
+        width={uw}
+        height={uh}
+        scale={scale}
+        rotation={rotation}
+        edits={edits}
+        active={fillable}
+        onFill={actions.fillField}
       />
 
       {editMode && (

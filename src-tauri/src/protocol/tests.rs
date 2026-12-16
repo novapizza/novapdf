@@ -222,6 +222,7 @@ fn doc_ids_per_request() {
     assert_eq!(Request::Extract { doc_id: 5, page_index: 1 }.doc_ids(), [5]);
     assert_eq!(Request::FindWatermarks { doc_id: 6, text: None, first: 0, count: 1 }.doc_ids(), [6]);
     assert_eq!(Request::Annotations { doc_id: 7, first: 0, count: 1 }.doc_ids(), [7]);
+    assert_eq!(Request::Fields { doc_id: 7, first: 0, count: 1 }.doc_ids(), [7]);
     assert_eq!(Request::TextChars { doc_id: 8, page_index: 0 }.doc_ids(), [8]);
     assert_eq!(Request::Outline { doc_id: 9 }.doc_ids(), [9]);
 }
@@ -897,4 +898,98 @@ fn converted_checks_the_reply_and_the_pdf() {
     assert!(long.validate(b"%PDF-").is_err());
     let at_limit = Converted { missing_fonts: vec!["é".repeat(MAX_FONT_NAME); MAX_MISSING_FONTS] };
     assert!(at_limit.validate(b"%PDF-").is_ok());
+}
+
+// ---------- form fields ----------
+
+fn field_edit() -> FieldEdit {
+    FieldEdit { index: 1, text: Some("a".into()), checked: None, selected: None }
+}
+
+#[test]
+fn field_edits_take_exactly_one_value() {
+    field_edit().validate().unwrap();
+    FieldEdit { text: None, checked: Some(false), ..field_edit() }.validate().unwrap();
+    FieldEdit { text: None, selected: Some(3), ..field_edit() }.validate().unwrap();
+    assert!(FieldEdit { text: None, ..field_edit() }.validate().is_err());
+    assert!(FieldEdit { checked: Some(true), ..field_edit() }.validate().is_err());
+    assert!(FieldEdit { text: Some("a\0b".into()), ..field_edit() }.validate().is_err());
+    assert!(FieldEdit { text: Some("é".repeat(MAX_FIELD_TEXT + 1)), ..field_edit() }.validate().is_err());
+    FieldEdit { text: Some("é".repeat(MAX_FIELD_TEXT)), ..field_edit() }.validate().unwrap();
+    let far = FieldEdit { text: None, selected: Some(MAX_FIELD_OPTIONS as u32), ..field_edit() };
+    assert!(far.validate().is_err());
+}
+
+#[test]
+fn page_edits_check_their_fields() {
+    let with = |fields: Vec<FieldEdit>| PageEdits { fields, ..Default::default() };
+    let one = with(vec![field_edit()]);
+    assert!(!one.is_empty() && one.page_is_unchanged());
+    one.validate().unwrap();
+    assert!(with(vec![FieldEdit { text: None, ..field_edit() }]).validate().is_err());
+    assert!(with(vec![field_edit(); MAX_FIELDS_PER_PAGE + 1]).validate().is_err());
+    assert!(!edits_with(block()).page_is_unchanged());
+}
+
+#[test]
+fn field_edits_use_the_ui_json_shape() {
+    let e: PageEdits = serde_json::from_value(json!({
+        "removedObjects": [], "removedAnnots": [], "blocks": [],
+        "fields": [{"index": 2, "text": "Linh"}, {"index": 3, "checked": true}, {"index": 4, "selected": 1}],
+    }))
+    .unwrap();
+    assert_eq!(e.fields[0], FieldEdit { index: 2, text: Some("Linh".into()), checked: None, selected: None });
+    assert_eq!((e.fields[1].checked, e.fields[2].selected), (Some(true), Some(1)));
+    assert_eq!(serde_json::to_value(&e.fields[1]).unwrap(), json!({"index": 3, "checked": true}));
+    let req = Request::Fields { doc_id: 1, first: 2, count: 3 };
+    assert_eq!(serde_json::to_value(req).unwrap(), json!({"op": "fields", "docId": 1, "first": 2, "count": 3}));
+}
+
+fn listed_field() -> FieldInfo {
+    FieldInfo {
+        index: 0,
+        kind: FieldKind::Combo,
+        name: "country".into(),
+        rect: rect(1.0, 2.0, 30.0, 12.0),
+        value: String::new(),
+        checked: false,
+        options: vec!["a".into(), "b".into()],
+        selected: Some(1),
+        read_only: false,
+        multiline: false,
+        password: false,
+        max_len: None,
+        font_size: 0.0,
+        align: 0,
+    }
+}
+
+#[test]
+fn listed_fields_are_checked() {
+    let page = |f: FieldInfo| PageFields { page_index: 0, fields: vec![f], more: 0 };
+    page(listed_field()).validate().unwrap();
+    assert_eq!(
+        serde_json::to_value(listed_field()).unwrap(),
+        json!({"index": 0, "kind": "combo", "name": "country", "rect": {"x": 1.0, "y": 2.0, "width": 30.0, "height": 12.0},
+               "value": "", "checked": false, "options": ["a", "b"], "selected": 1, "readOnly": false,
+               "multiline": false, "password": false, "maxLen": null, "fontSize": 0.0, "align": 0})
+    );
+    let bad = [
+        FieldInfo { name: "n".repeat(MAX_FIELD_NAME + 1), ..listed_field() },
+        FieldInfo { value: "v".repeat(MAX_FIELD_TEXT + 1), ..listed_field() },
+        FieldInfo { options: vec![String::new(); MAX_FIELD_OPTIONS + 1], ..listed_field() },
+        FieldInfo { options: vec!["o".repeat(MAX_FIELD_NAME + 1)], selected: None, ..listed_field() },
+        FieldInfo { selected: Some(2), ..listed_field() },
+        FieldInfo { rect: rect(f32::NAN, 0.0, 1.0, 1.0), ..listed_field() },
+        FieldInfo { rect: rect(0.0, 1e9, 1.0, 1.0), ..listed_field() },
+        FieldInfo { rect: rect(0.0, 0.0, -1.0, 1.0), ..listed_field() },
+        FieldInfo { rect: rect(0.0, 0.0, 1.0, f32::INFINITY), ..listed_field() },
+        FieldInfo { font_size: -1.0, ..listed_field() },
+        FieldInfo { align: 3, ..listed_field() },
+    ];
+    for f in bad {
+        assert!(page(f.clone()).validate().is_err(), "{f:?}");
+    }
+    let many = PageFields { page_index: 0, fields: vec![listed_field(); MAX_FIELDS_PER_PAGE + 1], more: 0 };
+    assert!(many.validate().is_err());
 }

@@ -6,11 +6,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use novapdf_lib::protocol::{
-    Align, AnnotChange, AnnotShape, CompressLevel, FontSpec, ImageFormat, NewAnnot, OutputPage, PageEdits, Point,
-    Rect, TextBlock, Watermark,
+    Align, AnnotChange, AnnotShape, CompressLevel, FieldEdit, FieldInfo, FontSpec, ImageFormat, NewAnnot,
+    OutputPage, PageEdits, Point, Rect, TextBlock, Watermark,
 };
+use novapdf_lib::shared::Backing;
 use novapdf_lib::worker::annots;
 use novapdf_lib::worker::compress;
+use novapdf_lib::worker::encrypt;
+use novapdf_lib::worker::forms;
 use novapdf_lib::worker::edit::{self, Writer};
 use novapdf_lib::worker::extract;
 use novapdf_lib::worker::fonts::Fonts;
@@ -846,6 +849,196 @@ not really".to_vec();
     assert_eq!((w, h), (792, 612));
     let blank = turned.page(1).unwrap();
     assert_eq!((blank.rotation(), blank.frame_turn()), (3, 3));
+
+    // ---- 24. Form fields: listed with their values, drawn in renders, filled in on a
+    // second copy of the document, and still a working form after a save.
+    let form_bytes = form_pdf();
+    let mut docs = HashMap::new();
+    docs.insert(11, Doc::load(&lib, form_bytes.clone()).unwrap());
+    docs.insert(13, Doc::load(&lib, outline_pdf()).unwrap());
+    let src = &docs[&11];
+    let listed = forms::list(src, 0, 5).unwrap();
+    assert_eq!(listed.len(), 1);
+    let summary = |fields: &[FieldInfo]| -> Vec<String> {
+        fields
+            .iter()
+            .map(|f| format!("{} {:?} {} [{}] {} {:?}", f.index, f.kind, f.name, f.value, f.checked, f.selected))
+            .collect()
+    };
+    assert_eq!(
+        summary(&listed[0].fields),
+        [
+            "1 Text form.name [Old] false None",
+            "2 Text city [Hanoi] false None",
+            "3 Radio sex [] false None",
+            "4 Radio sex [] false None",
+            "5 Checkbox agree [] false None",
+            "6 Combo country [] false Some(0)",
+        ]
+    );
+    let name = &listed[0].fields[0];
+    assert_eq!((name.rect.x, name.rect.y, name.rect.width, name.rect.height), (100.0, 72.0, 200.0, 20.0));
+    assert_eq!((name.max_len, name.font_size, name.read_only), (Some(40), 12.0, false));
+    assert_eq!(listed[0].fields[5].options, ["Vietnam", "Japan", "Denmark"]);
+    listed[0].validate().unwrap();
+    assert!(forms::list(src, 1, 1).is_err());
+    // A document without a form lists nothing, and is not asked page by page.
+    assert!(forms::list(&Doc::load(&lib, outline_pdf()).unwrap(), 0, 3).unwrap().is_empty());
+
+    // Renders draw the fields: the text in the file shows, and a ticked box is dark.
+    let dark = |png: &[u8], (x0, y0, x1, y1): (u32, u32, u32, u32)| -> usize {
+        let img = image::load_from_memory(png).unwrap().to_luma8();
+        (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| img.get_pixel(x, y).0[0] < 128).count()
+    };
+    const NAME: (u32, u32, u32, u32) = (100, 72, 300, 92);
+    const CITY: (u32, u32, u32, u32) = (100, 112, 300, 132);
+    const RADIO_M: (u32, u32, u32, u32) = (100, 158, 114, 172);
+    const RADIO_F: (u32, u32, u32, u32) = (130, 158, 144, 172);
+    const AGREE: (u32, u32, u32, u32) = (100, 198, 114, 212);
+    let plain = edit::render(&lib, src, 0, 612, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    assert!(dark(&plain, NAME) > 20 && dark(&plain, CITY) > 20, "field text is drawn");
+    assert_eq!((dark(&plain, AGREE), dark(&plain, RADIO_F)), (0, 0));
+
+    let text = |index: u32, t: &str| FieldEdit { index, text: Some(t.into()), checked: None, selected: None };
+    let check = |index: u32, on: bool| FieldEdit { index, text: None, checked: Some(on), selected: None };
+    let pick = |index: u32, i: u32| FieldEdit { index, text: None, checked: None, selected: Some(i) };
+    let fill = PageEdits {
+        fields: vec![text(1, "Linh Nguyen"), text(2, ""), check(4, true), check(5, true), pick(6, 1)],
+        ..Default::default()
+    };
+    assert!(!fill.is_empty() && fill.page_is_unchanged());
+    fill.validate().unwrap();
+    // Fields only: drawn from a filled copy. With a text box too: the page comes from a
+    // scratch copy and the fields are drawn over it, also when the page is turned.
+    let filled = edit::render(&lib, src, 0, 612, ImageFormat::Png, 0, Some(&fill), None, &mut fonts).unwrap();
+    assert!(dark(&filled, AGREE) > 100 && dark(&filled, RADIO_F) > 100, "ticked boxes are drawn");
+    assert_eq!((dark(&filled, RADIO_M), dark(&filled, CITY)), (0, 0), "an emptied field is blank");
+    assert_ne!(dark(&filled, NAME), dark(&plain, NAME));
+    let mixed = PageEdits { blocks: vec![block("f", 72.0, 400.0, None, "Stamp")], ..fill.clone() };
+    let over = edit::render(&lib, src, 0, 612, ImageFormat::Png, 0, Some(&mixed), None, &mut fonts).unwrap();
+    assert!(dark(&over, AGREE) > 100 && dark(&over, (70, 385, 120, 402)) > 20);
+    let turned = edit::render(&lib, src, 0, 792, ImageFormat::Png, 90, Some(&mixed), None, &mut fonts).unwrap();
+    // Turned 90° clockwise, the point (x, y) of a 792-high page shows at (792 - y, x).
+    assert!(dark(&turned, (792 - 212, 100, 792 - 198, 114)) > 100, "fields turn with the page");
+    // A value of the wrong kind, or an option the field does not have, is refused.
+    for bad in [check(1, true), text(5, "x"), pick(6, 9), check(3, false)] {
+        let e = PageEdits { fields: vec![bad], ..Default::default() };
+        assert!(edit::render(&lib, src, 0, 100, ImageFormat::Png, 0, Some(&e), None, &mut fonts).is_err());
+    }
+    // An edit for something that is not a field (the comment at index 0) is skipped.
+    let stray = PageEdits { fields: vec![text(0, "x"), text(99, "x")], ..Default::default() };
+    edit::render(&lib, src, 0, 100, ImageFormat::Png, 0, Some(&stray), None, &mut fonts).unwrap();
+    // The source document is as it was.
+    assert_eq!(summary(&forms::list(src, 0, 1).unwrap()[0].fields)[0], "1 Text form.name [Old] false None");
+
+    // Saved with the comment removed (so every annotation index shifts), a new comment
+    // and a text box: the result is a form again, with names, values and defaults.
+    let save_edits = PageEdits {
+        removed_annots: vec![0],
+        annotations: vec![NewAnnot {
+            id: "n1".into(),
+            shape: AnnotShape::Note { x: 400.0, y: 300.0 },
+            color: [255, 200, 0],
+            opacity: 1.0,
+            contents: "note".into(),
+            author: "a".into(),
+            date: "D:20261215120000Z".into(),
+        }],
+        ..mixed.clone()
+    };
+    let page = OutputPage { doc_id: 11, page_index: 0, rotation: 0, edits: Some(save_edits) };
+    let saved = edit::save(&lib, &docs, &[page], None, false, &mut fonts).unwrap();
+    assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+    let after = [
+        "0 Text form.name [Linh Nguyen] false None",
+        "1 Text city [] false None",
+        "2 Radio sex [] false None",
+        "3 Radio sex [] true None",
+        "4 Checkbox agree [] true None",
+        "5 Combo country [] false Some(1)",
+    ];
+    let reopened = Doc::load(&lib, saved.bytes.clone()).unwrap();
+    assert_eq!(summary(&forms::list(&reopened, 0, 1).unwrap()[0].fields), after);
+    let again = edit::render(&lib, &reopened, 0, 612, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    assert!(dark(&again, AGREE) > 100 && dark(&again, RADIO_F) > 100 && dark(&again, RADIO_M) == 0);
+    let d = lopdf::Document::load_mem(&saved.bytes).unwrap();
+    let acro = d.catalog().unwrap().get_deref(b"AcroForm", &d).unwrap().as_dict().unwrap();
+    let roots = acro.get(b"Fields").unwrap().as_array().unwrap();
+    let mut names: Vec<String> = roots
+        .iter()
+        .map(|r| {
+            let f = d.get_dictionary(r.as_reference().unwrap()).unwrap();
+            let v = f.get(b"V").map(|v| format!("{v:?}")).unwrap_or_default();
+            format!("{} {v}", String::from_utf8_lossy(f.get(b"T").unwrap().as_str().unwrap()))
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 5, "{names:?}");
+    assert!(names[1].starts_with("city ") && !names[1].contains("Hanoi"), "{names:?}");
+    assert!(names[4].starts_with("sex /F"), "{names:?}");
+    assert_eq!(acro.get(b"DA").unwrap().as_str().unwrap(), b"/Helv 12 Tf 0 g");
+    let dr_fonts = acro.get_deref(b"DR", &d).unwrap().as_dict().unwrap().get_deref(b"Font", &d).unwrap().as_dict().unwrap();
+    assert!(dr_fonts.has(b"Helv"));
+    // The tag that tied copies to their source is gone, and so are scripts.
+    let raw = String::from_utf8_lossy(&saved.bytes);
+    assert!(!raw.contains("NQSrc"), "the tag is left in the save");
+    assert!(!raw.contains("app.alert") && !raw.contains("/AA"), "a script is left in the save");
+
+    // The saved file can be filled in and saved again.
+    let mut docs2 = HashMap::new();
+    docs2.insert(12, reopened);
+    let second = PageEdits { fields: vec![text(1, "Da Nang"), check(2, true), check(4, false)], ..Default::default() };
+    let page = OutputPage { doc_id: 12, page_index: 0, rotation: 0, edits: Some(second) };
+    let saved2 = edit::save(&lib, &docs2, &[page], None, false, &mut fonts).unwrap();
+    assert!(saved2.warnings.is_empty());
+    let twice = Doc::load(&lib, saved2.bytes).unwrap();
+    assert_eq!(
+        summary(&forms::list(&twice, 0, 1).unwrap()[0].fields),
+        [after[0], "1 Text city [Da Nang] false None", "2 Radio sex [] true None", "3 Radio sex [] false None", "4 Checkbox agree [] false None", after[5]]
+    );
+
+    // A page saved twice, next to a page from a file without a form: one form, and
+    // the plain file's page is untouched.
+    let pages = [
+        OutputPage { doc_id: 13, page_index: 0, rotation: 0, edits: None },
+        OutputPage { doc_id: 11, page_index: 0, rotation: 0, edits: None },
+        OutputPage { doc_id: 11, page_index: 0, rotation: 90, edits: Some(fill.clone()) },
+    ];
+    let merged = edit::save(&lib, &docs, &pages, None, true, &mut fonts).unwrap();
+    assert!(merged.warnings.is_empty());
+    let merged = Doc::load(&lib, merged.bytes).unwrap();
+    let both = forms::list(&merged, 0, 3).unwrap();
+    assert_eq!((both[0].fields.len(), both[1].fields.len(), both[2].fields.len()), (0, 6, 6));
+
+    // A protected file: the copy that is filled in, and the field tree, open with its password.
+    let locked = encrypt::encrypt(&form_bytes, "pw", &[7u8; 32]).unwrap();
+    let mut docs3 = HashMap::new();
+    docs3.insert(14, Doc::load_from(&lib, Backing::Owned(locked), Some("pw")).unwrap());
+    let page = OutputPage { doc_id: 14, page_index: 0, rotation: 0, edits: Some(fill.clone()) };
+    let unlocked = edit::save(&lib, &docs3, &[page], None, false, &mut fonts).unwrap();
+    assert!(unlocked.warnings.is_empty(), "{:?}", unlocked.warnings);
+    let unlocked = Doc::load(&lib, unlocked.bytes).unwrap();
+    assert_eq!(summary(&forms::list(&unlocked, 0, 1).unwrap()[0].fields)[0], "1 Text form.name [Linh Nguyen] false None");
+
+    // A save whose field tree cannot be read keeps PDFium's bytes and says so.
+    let plan = forms::Plan {
+        pages: vec![(11, 0)],
+        sources: HashMap::from([(11, forms::Source { bytes: b"not a pdf", password: None })]),
+        values: Vec::new(),
+    };
+    let tagged = {
+        let out = Doc::new_empty(&lib).unwrap();
+        out.import_pages(src, &[0]).unwrap();
+        forms::tag_widgets(&out.page(0).unwrap(), 0);
+        out.save().unwrap()
+    };
+    let (kept, warning) = forms::restore_checked(&lib, tagged.clone(), &plan, 1);
+    assert_eq!(warning.as_deref(), Some(forms::RESTORE_FAILED));
+    assert!(!String::from_utf8_lossy(&kept).contains("NQSrc"), "the tag is taken out all the same");
+    let (kept, warning) = forms::restore_checked(&lib, b"junk".to_vec(), &plan, 1);
+    assert_eq!((kept.as_slice(), warning.as_deref()), (b"junk".as_slice(), Some(forms::RESTORE_FAILED)));
+    let (kept, warning) = forms::restore_checked(&lib, tagged, &plan, 2);
+    assert!(String::from_utf8_lossy(&kept).contains("NQSrc") && warning.is_some(), "a failed check keeps the save");
 }
 
 
@@ -1244,5 +1437,66 @@ startxref
 {xref}
 %%EOF
 ", objects.len() + 1).into_bytes());
+    pdf
+}
+
+/// One Letter page with a comment and a form: a text field under a parent (`form.name`,
+/// with a script on it), a text field whose widget is a separate object (`city`), a
+/// radio group (`sex`: M, F), a check box (`agree`) and a dropdown (`country`).
+/// Annotation 0 is the comment, so no field index is its place among the fields.
+fn form_pdf() -> Vec<u8> {
+    let on = "0 0 14 14 re f";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Fields [5 0 R 6 0 R 9 0 R 12 0 R 13 0 R] /DA (/Helv 12 Tf 0 g) \
+         /DR << /Font << /Helv 14 0 R >> >> >>"
+            .to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Annots [17 0 R 7 0 R 8 0 R 10 0 R 11 0 R 12 0 R 13 0 R] >>"
+            .to_string(),
+        // 5
+        "<< /T (form) /Kids [7 0 R] >>".to_string(),
+        "<< /T (city) /FT /Tx /V (Hanoi) /DA (/Helv 12 Tf 0 g) /Kids [8 0 R] >>".to_string(),
+        // 7
+        "<< /Type /Annot /Subtype /Widget /Parent 5 0 R /T (name) /FT /Tx /V (Old) /MaxLen 40 \
+         /DA (/Helv 12 Tf 0 g) /Rect [100 700 300 720] /P 4 0 R \
+         /AA << /K << /S /JavaScript /JS (app.alert\\(1\\)) >> >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /Rect [100 660 300 680] /P 4 0 R >>".to_string(),
+        // 9
+        "<< /T (sex) /FT /Btn /Ff 32768 /V /Off /Kids [10 0 R 11 0 R] >>".to_string(),
+        "<< /Type /Annot /Subtype /Widget /Parent 9 0 R /Rect [100 620 114 634] /AS /Off \
+         /AP << /N << /M 15 0 R /Off 16 0 R >> >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Widget /Parent 9 0 R /Rect [130 620 144 634] /AS /Off \
+         /AP << /N << /F 15 0 R /Off 16 0 R >> >> >>"
+            .to_string(),
+        // 12
+        "<< /Type /Annot /Subtype /Widget /T (agree) /FT /Btn /V /Off /AS /Off /Rect [100 580 114 594] \
+         /AP << /N << /Yes 15 0 R /Off 16 0 R >> >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Widget /T (country) /FT /Ch /Ff 131072 /Opt [(Vietnam) (Japan) (Denmark)] \
+         /V (Vietnam) /DA (/Helv 12 Tf 0 g) /Rect [100 540 300 560] >>"
+            .to_string(),
+        // 14
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length {} >>\nstream\n{on}\nendstream", on.len()),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length 0 >>\nstream\n\nendstream".to_string(),
+        // 17
+        "<< /Type /Annot /Subtype /Text /Rect [500 700 520 720] /Contents (hi) >>".to_string(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).into_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for off in offsets {
+        pdf.extend(format!("{off:010} 00000 n \n").into_bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).into_bytes());
     pdf
 }

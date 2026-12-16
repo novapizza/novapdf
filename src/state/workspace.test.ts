@@ -175,6 +175,38 @@ describe("reducer: edits, watermark, links", () => {
     expect(h.present.links).toEqual([l]);
   });
 
+  it("setEdits with the same merge key in a row is one undo step", () => {
+    const typed = (text: string) => ({ ...EMPTY_EDITS, fields: [{ index: 1, text }] });
+    const type = (h: History, text: string, merge?: string) =>
+      reducer(h, { type: "setEdits", updates: [{ id: "p1", edits: typed(text) }], merge });
+    let h = type(type(type(start(1), "a", "k1"), "ab", "k1"), "abc", "k1");
+    expect(h.past).toHaveLength(1);
+    expect(h.present.pages[0].edits).toEqual(typed("abc"));
+    // Another key, or no key, starts a new step.
+    h = type(h, "abcd", "k2");
+    h = type(h, "abcde");
+    h = type(h, "abcdef");
+    expect(h.past).toHaveLength(4);
+    // One undo takes back everything typed under a key.
+    h = type(type(start(1), "a", "k1"), "ab", "k1");
+    h = reducer(h, { type: "undo" });
+    expect(h.present.pages[0].edits).toBe(EMPTY_EDITS);
+    // After an undo, a redo or a save, the same key no longer merges.
+    h = type(h, "x", "k1");
+    expect(h.past).toHaveLength(1);
+    h = reducer(reducer(h, { type: "undo" }), { type: "redo" });
+    h = type(h, "xy", "k1");
+    expect(h.past).toHaveLength(2);
+    h = reducer(h, { type: "markSaved" });
+    const saved = h.saved;
+    h = type(h, "xyz", "k1");
+    expect(h.past).toHaveLength(3);
+    expect(reducer(h, { type: "undo" }).present).toBe(saved);
+    // A merged change still clears what could be redone.
+    h = type(type(start(1), "a", "k1"), "ab", "k1");
+    expect(h.future).toEqual([]);
+  });
+
   it("setWatermark sets and clears", () => {
     let h = reducer(start(1), { type: "setWatermark", watermark: WM });
     expect(h.present.watermark).toBe(WM);

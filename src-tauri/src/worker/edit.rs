@@ -15,12 +15,13 @@ use pdfium_render::prelude::{FPDF_FONT, FPDF_PAGEOBJECT, FS_MATRIX};
 
 use super::annots;
 use super::content;
+use super::forms;
 use super::subset;
 use super::fonts::{FontSource, Fonts};
 use super::pdf::{
     Doc, FPDF_ANNOT_FILEATTACHMENT, FPDF_ANNOT_LINK, FPDF_ANNOT_MOVIE, FPDF_ANNOT_RICHMEDIA,
     FPDF_ANNOT_SCREEN, FPDF_ANNOT_SOUND, FPDF_ANNOT_THREED, FPDF_FONT_TRUETYPE, FontCache, Lib,
-    PDFACTION_GOTO, PDFACTION_URI, Page, to_wide,
+    PDFACTION_GOTO, PDFACTION_URI, Page, Widgets, to_wide,
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
@@ -494,13 +495,19 @@ fn encode(rgba: Vec<u8>, w: i32, h: i32, format: ImageFormat) -> Result<Vec<u8>,
     Ok(out.into_inner())
 }
 
-fn render_loaded(page: &Page, width: i32, extra_quarter_turns: i32, format: ImageFormat) -> Result<Vec<u8>, String> {
+fn render_loaded(
+    page: &Page,
+    width: i32,
+    extra_quarter_turns: i32,
+    format: ImageFormat,
+    widgets: Option<&Widgets>,
+) -> Result<Vec<u8>, String> {
     let (mut pw, mut ph) = page.size();
     if extra_quarter_turns.rem_euclid(2) == 1 {
         std::mem::swap(&mut pw, &mut ph);
     }
     let (w, h) = render_size(pw, ph, width);
-    let rgba = page.render_rgba(w, h, extra_quarter_turns)?;
+    let rgba = page.render_rgba(w, h, extra_quarter_turns, widgets)?;
     encode(rgba, w, h, format)
 }
 
@@ -517,10 +524,22 @@ pub fn render(
     fonts: &mut Fonts,
 ) -> Result<Vec<u8>, String> {
     let quarter = rotation.rem_euclid(360) / 90;
-    let edits = edits.filter(|e| !e.is_empty());
+    // Form fields are drawn from the source, or from a copy of it with the new values
+    // filled in: PDFium's page render leaves fields out, and a scratch copy of the
+    // page has lost its form.
+    let filled = match edits.filter(|e| !e.fields.is_empty()) {
+        Some(e) => {
+            let filled = forms::Filled::new(src)?;
+            filled.apply(page_index, &e.fields)?;
+            Some(filled)
+        }
+        None => None,
+    };
+    let form_src = filled.as_ref().map_or(src, |f| f.doc());
+    let edits = edits.filter(|e| !e.page_is_unchanged());
     if edits.is_none() && watermark.is_none() {
-        let page = src.page(page_index)?;
-        return render_loaded(&page, width, quarter, format);
+        let fp = forms::FormPage::open(form_src, page_index)?;
+        return render_loaded(&fp.page, width, quarter, format, fp.widgets(quarter).as_ref());
     }
 
     let scratch = Doc::new_empty(lib)?;
@@ -538,7 +557,13 @@ pub fn render(
             writer.draw_watermark(&page, wm)?;
         }
     }
-    render_loaded(&page, width, 0, format)
+    let fp = match form_src.form() {
+        Some(_) => Some(forms::FormPage::open(form_src, page_index)?),
+        None => None,
+    };
+    // The scratch page is already turned; the fields' page is turned to match.
+    let widgets = fp.as_ref().and_then(|fp| fp.widgets(quarter));
+    render_loaded(&page, width, 0, format, widgets.as_ref())
 }
 
 // ---------- saving ----------
@@ -572,15 +597,19 @@ pub fn save(
     // safely fall back to PDFium removing them, which may disturb the page's layout.
     let mut fallback: HashSet<usize> = HashSet::new();
     // Fonts embedded whole for new text are cut down to the glyphs used (`subset.rs`).
-    let finish = |bytes: Vec<u8>, embedded: &[std::sync::Arc<Vec<u8>>], fallback: &HashSet<usize>| {
+    // Last, the form is put back (`forms.rs`): PDFium's page copy leaves it behind.
+    let finish = |bytes: Vec<u8>, embedded: &[std::sync::Arc<Vec<u8>>], fallback: &HashSet<usize>, form: &forms::Plan| {
         let files: Vec<&[u8]> = embedded.iter().map(|d| d.as_slice()).collect();
         let bytes = if files.is_empty() { bytes } else { subset::subset_checked(lib, bytes, &files, pages.len()) };
-        Saved { bytes, warnings: fallback_warnings(fallback) }
+        let (bytes, form_warning) = forms::restore_checked(lib, bytes, form, pages.len());
+        let mut warnings = fallback_warnings(fallback);
+        warnings.extend(form_warning);
+        Saved { bytes, warnings }
     };
     for _ in 0..2 {
-        let Built { bytes, removals, embedded } = build(lib, docs, pages, watermark, sanitize, fonts, &fallback)?;
+        let Built { bytes, removals, embedded, form } = build(lib, docs, pages, watermark, sanitize, fonts, &fallback)?;
         if removals.is_empty() {
-            return Ok(finish(bytes, &embedded, &fallback));
+            return Ok(finish(bytes, &embedded, &fallback, &form));
         }
         match content::apply_removals(&bytes, &removals) {
             Ok(bytes) => {
@@ -589,7 +618,7 @@ pub fn save(
                 if check.page_count() as usize != pages.len() {
                     return Err("The edited file failed a check: page count changed.".into());
                 }
-                return Ok(finish(bytes, &embedded, &fallback));
+                return Ok(finish(bytes, &embedded, &fallback, &form));
             }
             Err(content::RemovalError::Pages(failed)) => fallback.extend(failed),
             Err(content::RemovalError::Document(_)) => fallback.extend(removals.iter().map(|r| r.page)),
@@ -612,15 +641,36 @@ fn fallback_warnings(pages: &HashSet<usize>) -> Vec<String> {
 /// Builds the output with PDFium. Objects to remove stay in place (except on
 /// `pdfium_removal` pages); they are returned for `content::apply_removals`.
 #[allow(clippy::too_many_arguments)]
-fn build(
+fn build<'d>(
     lib: &Lib,
-    docs: &HashMap<DocId, Doc>,
+    docs: &'d HashMap<DocId, Doc>,
     pages: &[OutputPage],
     watermark: Option<&Watermark>,
     sanitize: bool,
     fonts: &mut Fonts,
     pdfium_removal: &HashSet<usize>,
-) -> Result<Built, String> {
+) -> Result<Built<'d>, String> {
+    // Form values are filled into a second copy of each source, and its pages are
+    // the ones copied: PDFium has then written each value and redrawn its field.
+    let mut form = forms::Plan::default();
+    let mut filled: HashMap<DocId, forms::Filled> = HashMap::new();
+    for (k, p) in pages.iter().enumerate() {
+        let src = docs.get(&p.doc_id).ok_or("A source document is no longer open")?;
+        form.pages.push((p.doc_id, p.page_index));
+        if src.form().is_none() {
+            continue;
+        }
+        if let Some(bytes) = src.bytes() {
+            form.sources.entry(p.doc_id).or_insert(forms::Source { bytes, password: src.password() });
+        }
+        let Some(e) = p.edits.as_ref().filter(|e| !e.fields.is_empty()) else { continue };
+        let copy = match filled.entry(p.doc_id) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => v.insert(forms::Filled::new(src)?),
+        };
+        form.values.extend(copy.apply(p.page_index, &e.fields)?.into_iter().map(|v| (k, v)));
+    }
+
     // Only catalog-free page copies end up in `out`: document-level JavaScript,
     // OpenAction, embedded files and XFA from the sources are never carried over.
     let out = Doc::new_empty(lib)?;
@@ -630,12 +680,20 @@ fn build(
         while j + 1 < pages.len() && pages[j + 1].doc_id == pages[i].doc_id {
             j += 1;
         }
-        let src = docs
-            .get(&pages[i].doc_id)
-            .ok_or("A source document is no longer open")?;
+        let src = match filled.get(&pages[i].doc_id) {
+            Some(copy) => copy.doc(),
+            None => docs.get(&pages[i].doc_id).ok_or("A source document is no longer open")?,
+        };
         let indices: Vec<i32> = pages[i..=j].iter().map(|p| p.page_index).collect();
         out.import_pages(src, &indices)?;
         i = j + 1;
+    }
+
+    // Before any annotation moves: mark each copied field with where it came from.
+    for (k, p) in pages.iter().enumerate() {
+        if form.sources.contains_key(&p.doc_id) {
+            forms::tag_widgets(&out.page(k as i32)?, k);
+        }
     }
 
     let mut removals = Vec::new();
@@ -643,7 +701,7 @@ fn build(
     {
         let mut writer = Writer::new(&out, fonts);
         for (k, p) in pages.iter().enumerate() {
-            let edits = p.edits.as_ref().filter(|e| !e.is_empty());
+            let edits = p.edits.as_ref().filter(|e| !e.page_is_unchanged());
             let quarter = p.rotation.rem_euclid(360) / 90;
             if edits.is_none() && quarter == 0 && watermark.is_none() && !sanitize {
                 continue;
@@ -681,11 +739,13 @@ fn build(
         }
         embedded = writer.embedded_fonts();
     }
-    Ok(Built { bytes: out.save()?, removals, embedded })
+    Ok(Built { bytes: out.save()?, removals, embedded, form })
 }
 
 /// A save built by PDFium, before removals are applied and fonts subset.
-struct Built {
+struct Built<'d> {
+    /// What `forms::restore` needs to put the form back.
+    form: forms::Plan<'d>,
     bytes: Vec<u8>,
     removals: Vec<content::PageRemoval>,
     /// TrueType files embedded whole for new text (see `subset.rs`).

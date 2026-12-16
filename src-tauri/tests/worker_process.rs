@@ -143,6 +143,85 @@ fn comment_listing_is_capped_on_a_hostile_file() {
     assert_eq!(rest[0]["pageIndex"], 3);
 }
 
+/// A one-page PDF with a form of the given fields (each a merged field and widget;
+/// `/Type`, `/Subtype` and `/Rect` are added).
+fn pdf_with_fields(fields: &[String]) -> Vec<u8> {
+    let refs: Vec<String> = (0..fields.len()).map(|i| format!("{} 0 R", i + 5)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [{}] >>", refs.join(" ")),
+        format!("<< /Fields [{}] /DA (/Helv 10 Tf 0 g) >>", refs.join(" ")),
+    ];
+    objects.extend(fields.iter().map(|f| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 110 30] {f} >>")));
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).into_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for off in offsets {
+        pdf.extend(format!("{off:010} 00000 n \n").into_bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).into_bytes());
+    pdf
+}
+
+/// A hostile form cannot make the field list huge: fields per page, text per field
+/// and options per field are capped, and what was cut cannot be written back.
+#[test]
+fn form_listing_is_capped_on_a_hostile_file() {
+    let options: Vec<String> = (0..1500).map(|i| format!("(o{i})")).collect();
+    let mut fields = vec![
+        format!("/T (long) /FT /Tx /V ({})", "y".repeat(30_000)),
+        format!("/T (pick) /FT /Ch /Ff 131072 /Opt [{}]", options.join(" ")),
+        "/T (locked) /FT /Tx /Ff 1 /V (fixed)".to_string(),
+        "/T (sign) /FT /Sig".to_string(),
+        "/T (hidden) /FT /Tx /F 2".to_string(),
+    ];
+    fields.extend((0..2500).map(|i| format!("/T (f{i}) /FT /Tx")));
+    let pdf = pdf_with_fields(&fields);
+
+    let mut w = Worker::start();
+    w.ok(json!({"op": "open", "docId": 1}), &pdf);
+    let (list, _) = w.ok(json!({"op": "fields", "docId": 1, "first": 0, "count": 1}), &[]);
+    let page = &list[0];
+    let listed = page["fields"].as_array().unwrap();
+    assert_eq!(listed.len(), 2000, "at most 2000 listed per page");
+    // 2503 fields can be filled in (not the signature, not the hidden one).
+    assert_eq!(page["more"], 503, "the rest are counted, not listed");
+    assert_eq!(listed[0]["value"].as_str().unwrap().len(), 20_000);
+    assert_eq!(listed[0]["readOnly"], true, "cut text is never written back");
+    assert_eq!(listed[1]["options"].as_array().unwrap().len(), 1000);
+    assert_eq!(listed[1]["readOnly"], true, "a cut option list cannot be picked from");
+    assert_eq!((&listed[2]["name"], &listed[2]["readOnly"]), (&json!("locked"), &json!(true)));
+    assert_eq!(listed[3]["name"], "f0", "signatures and hidden fields are not listed");
+    assert_eq!(listed[3]["index"], 5);
+
+    // Filling in goes through the same request as any other edit; a read-only
+    // field keeps its value, and a bad value is refused.
+    let render = |fields: Value| json!({"op": "render", "docId": 1, "pageIndex": 0, "width": 200, "format": "png",
+        "edits": {"fields": fields}, "watermark": null});
+    let (_, png) = w.ok(render(json!([{"index": 5, "text": "hello"}, {"index": 2, "text": "changed"}])), &[]);
+    assert!(png.starts_with(b"\x89PNG"));
+    assert!(!w.err(render(json!([{"index": 5, "checked": true}])), &[]).is_empty());
+    assert!(!w.err(render(json!([{"index": 5}])), &[]).is_empty());
+    let pages = json!([{"docId": 1, "pageIndex": 0, "edits": {"fields": [{"index": 5, "text": "hello"}, {"index": 2, "text": "changed"}]}}]);
+    let (result, saved) = w.ok(json!({"op": "save", "pages": pages, "watermark": null, "sanitize": true}), &[]);
+    assert_eq!(result["warnings"], json!([]));
+    w.ok(json!({"op": "open", "docId": 2}), &saved);
+    let (again, _) = w.ok(json!({"op": "fields", "docId": 2, "first": 0, "count": 1}), &[]);
+    let again = again[0]["fields"].as_array().unwrap();
+    assert_eq!((&again[2]["value"], &again[3]["value"]), (&json!("fixed"), &json!("hello")));
+
+    // A file without a form answers with no pages at all.
+    w.ok(json!({"op": "open", "docId": 3}), &sample_pdf());
+    let (none, _) = w.ok(json!({"op": "fields", "docId": 3, "first": 0, "count": 1}), &[]);
+    assert_eq!(none, json!([]));
+}
+
 /// A one-page PDF whose outline root is object 4 and whose bookmark dictionaries
 /// follow as objects 5, 6, …
 fn pdf_with_outline(bookmarks: &[String]) -> Vec<u8> {

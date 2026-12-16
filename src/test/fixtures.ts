@@ -1,5 +1,5 @@
 // Builders for test data. Keep shapes in sync with src/lib/types.ts.
-import type { AnnotInfo, NewAnnot, OpenOutcome, OutlineItem, PageText, Paragraph, TextBlock } from "../lib/types";
+import type { AnnotInfo, FieldInfo, NewAnnot, OpenOutcome, OutlineItem, PageText, Paragraph, TextBlock } from "../lib/types";
 import { EMPTY_EDITS } from "../lib/types";
 import type { DocInfo, PageItem } from "../state/workspace";
 
@@ -80,6 +80,27 @@ export function annotInfo(index: number, extra: Partial<AnnotInfo> = {}): AnnotI
     color: null,
     popup: null,
     inReplyTo: null,
+    ...extra,
+  };
+}
+
+/** A form field in the file: a one-line text field unless `extra` says otherwise. */
+export function fieldInfo(index: number, extra: Partial<FieldInfo> = {}): FieldInfo {
+  return {
+    index,
+    kind: "text",
+    name: `field${index}`,
+    rect: { x: 100, y: 200, width: 120, height: 16 },
+    value: "",
+    checked: false,
+    options: [],
+    selected: null,
+    readOnly: false,
+    multiline: false,
+    password: false,
+    maxLen: null,
+    fontSize: 0,
+    align: 0,
     ...extra,
   };
 }

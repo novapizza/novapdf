@@ -16,6 +16,7 @@ pub mod edit;
 pub mod encrypt;
 pub mod extract;
 pub mod fonts;
+pub mod forms;
 pub mod outline;
 pub mod pdf;
 pub mod subset;
@@ -195,6 +196,10 @@ fn handle<'l>(
         Request::Annotations { doc_id, first, count } => {
             let doc = docs.get(&doc_id).ok_or("Document is not open")?;
             json(annots::list(doc, first, count)?)
+        }
+        Request::Fields { doc_id, first, count } => {
+            let doc = docs.get(&doc_id).ok_or("Document is not open")?;
+            json(forms::list(doc, first, count)?)
         }
         Request::TextChars { doc_id, page_index } => {
             let doc = docs.get(&doc_id).ok_or("Document is not open")?;

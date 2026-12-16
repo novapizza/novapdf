@@ -36,6 +36,7 @@ a bump also updates the hashes.
 | Edit text | In *Edit* (the top bar's Read \| Edit \| Organize switch; files open in Read), with the *Pointer* (V) a paragraph shows the text cursor; click it to edit it inline, also on a page you turned. Drag over text to select it. Lines are grouped into paragraphs (columns and tables are kept apart). The edited paragraph is re-typeset with wrapping and alignment |
 | Add text | *Add text* (T) places text boxes with font, size, colour, bold/italic, alignment, line height and wrap width. Drag to move |
 | Comments | In *Read*, with the comment tools: highlight text, add sticky notes, draw with a pen 1, 2 or 4 pt wide at 30, 60 or 100% opacity; with the Pointer, select and copy text and open comments. Notes and drawings can be dragged, or nudged with the arrow keys (Shift for 10 pt), also when they sit on a text object such as a watermark; Tab reaches every comment and Enter opens it. A highlight that carries a comment shows a small badge. Comments already in the file open in a card where their text can be edited in place or deleted (with their popup and replies). The *Marks* tab lists every comment in the document. Written as real PDF annotations (`/Annots`), never into the page content. In Edit, the Pointer still opens and moves comments but adds none; while Add text is picked, comments show dimmed |
+| Forms | A PDF form (AcroForm) shows its fields with their values, in renders, thumbnails and prints. With the Pointer, in Read or Edit, click a field to fill it in: text (one line or several), check boxes, radio buttons, dropdowns and lists. Tab moves between fields; typing into a field is one undo step. A save writes the values and keeps the file a form, so it can be filled in again here or in another app |
 | Outline | The *Outline* tab shows the file's bookmarks as a tree, collapsed where the file says. Clicking one goes to its page and the spot on it; the entry for the section being read is marked. Bookmarks follow pages that were moved, and are greyed out for pages that were removed. With merged files, each file's outline is listed under its name |
 | Password-protected files | Opening one asks for its password; a wrong one can be retried. The tab shows a lock. A save keeps the password: the saved file is encrypted with AES-256 and opens with the same password |
 | Import Word files | *Import Word file…* (the Open button's menu, File › Import Word File… on macOS, or Commands) converts a .docx to PDF in the sandboxed worker and opens it in its own tab; dropped .docx files are imported too. A progress toast names the file being converted. Open and Merge take PDFs only. You save the converted document as a new PDF; the app never changes the .docx. Up to 25 MB; the app refuses password-protected and old .doc files. A Word file on the recent list is converted again when you open it, and Home shows it with a Word icon in place of a cover |
@@ -110,8 +111,11 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
   per picture and 32 MB per other part), and checks that the zip reader the converter uses
   sees the same directory. Each conversion runs in a fresh worker that is stopped
   afterwards, with a 30 s timeout. The file type is told from its bytes, never its name.
-* **No PDF JavaScript.** The bundled PDFium build has no V8/XFA, and no form-fill environment
-  is created.
+* **No PDF JavaScript.** The bundled PDFium build has no V8/XFA. PDFium's form-fill
+  environment is created only for a document that has a form, in the worker, with an empty
+  callback table and no JavaScript platform: a field's scripts and actions have nothing to
+  run on. A save drops them: every `/AA`, and every field action but a single GoTo or an
+  http(s)/mailto link (no `/Next` chains).
 * **Output.** Saving builds a new document page by page, so document-level JavaScript,
   OpenAction, embedded files and XFA are never copied. With *Sanitize* on (the default), link
   annotations with JavaScript, Launch or remote actions and non-http(s)/mailto URIs are
@@ -147,8 +151,16 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
 * Watermarks added by NovaQuire are tagged `/Artifact` with `/Subtype (Watermark)`, a
   string: PDFium cannot write the name `/Watermark` that the PDF spec uses. NovaQuire
   finds both, but other tools may not recognise its watermarks as tagged.
-* Page-level `/AA` actions cannot be removed through PDFium's API. Copied form widgets keep
-  their appearance but lose the AcroForm dictionary.
+* Page-level `/AA` actions cannot be removed through PDFium's API.
+* Forms: XFA-only (dynamic) forms are not supported; a form that also has AcroForm fields is
+  filled in through those, and a save drops its XFA part. Calculated and formatted fields do
+  not update (no scripts run). Lists that take several picks, signature fields and push
+  buttons are shown but cannot be changed, and a dropdown takes one of its options, not typed
+  text. Text PDFium cannot draw with the field's own font is drawn with a system font that is
+  not embedded. A filled-in check box shows a tick on screen; the saved file uses the form's
+  own mark. Merging two files whose fields share names gives fields with the same name. The
+  field tree is rebuilt from source files up to 128 MB; past that, or when it cannot be read,
+  the save warns and its fields can no longer be filled in.
 * Password-protected PDFs: a save keeps the open password (AES-256), but not the
   original's restrictions (printing, copying, editing): the saved file grants every
   permission. Files with only restrictions and no open password already opened without a
