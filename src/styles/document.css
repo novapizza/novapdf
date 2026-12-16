@@ -163,7 +163,9 @@
 .form-layer.active .form-field {
   pointer-events: auto;
 }
-.form-layer.active .form-field:hover {
+/* Only a see-through field takes the hover tint: on one that is filled in or being
+   typed in, the tint would let the page image's old text show under the new. */
+.form-layer.active .form-field:not(.edited):not(:focus):hover {
   background: color-mix(in srgb, var(--color-accent) 10%, transparent);
 }
 .form-field.edited,

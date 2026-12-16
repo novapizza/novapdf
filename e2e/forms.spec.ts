@@ -39,6 +39,10 @@ test.describe("forms", () => {
     await expect(unsavedDot(page)).toHaveCount(0);
 
     await f.name.fill("Linh Nguyen");
+    // A filled-in field under the pointer stays on white, so the file's old text
+    // never shows through under the new.
+    await f.name.hover();
+    await expect(f.name).toHaveCSS("background-color", "rgb(255, 255, 255)");
     await f.agree.click();
     await f.sex.last().click();
     await expect(f.sex.first()).toHaveAttribute("aria-checked", "false");
