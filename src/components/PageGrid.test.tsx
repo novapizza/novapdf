@@ -46,6 +46,18 @@ describe("PageGrid", () => {
     expect(tauriMock.calls("render_page")).toHaveLength(3);
   });
 
+  it("tags only turns made in the app, not the turn a page opened with", () => {
+    const one = doc(1, 2, "one.pdf");
+    one.pages[1] = { ...one.pages[1], rotation: 90 };
+    const docs = new Map([[1, one], [2, doc(2, 1, "two.pdf")]]);
+    // Page b opened turned 90° by its file and is still at 90°: no tag.
+    const { rerender } = render(<PageGrid {...props({ docs })} />);
+    expect(screen.queryByRole("img", { name: /^Rotated/ })).toBeNull();
+    // Turned once more in the app: the tag says by how much.
+    rerender(<PageGrid {...props({ docs, pages: [page("a", 1, 0), page("b", 1, 1, { rotation: 180 }), page("c", 2, 0)] })} />);
+    expect(screen.getByRole("img", { name: "Rotated 90°" })).toHaveAttribute("data-tip", "90°");
+  });
+
   it("gives every card's well A4's portrait shape, landscape pages included", () => {
     const { container } = render(<PageGrid {...props()} />);
     const wells = [...container.querySelectorAll<HTMLElement>(".thumb-img")];

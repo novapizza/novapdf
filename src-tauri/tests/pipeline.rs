@@ -565,8 +565,11 @@ fn full_pipeline() {
     let turned = Doc::load(&lib, edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).unwrap().bytes).unwrap();
     let turned_note = annots::list(&turned, 0, 1).unwrap().remove(0).annots;
     let turned_note = turned_note.iter().find(|a| a.contents == "A new note").unwrap();
-    // Display space of the turned page is 692 × 412: (60, 100) maps to (692 - 100 - 20, 60).
-    assert!((turned_note.rect.x - 572.0).abs() < 0.5 && (turned_note.rect.y - 60.0).abs() < 0.5, "{:?}", turned_note.rect);
+    // Saved with /Rotate 90 over upright content: display space stays unturned (its text
+    // reads upright there; the UI starts the page at 90°), so the note is where it was put.
+    let turned_page = turned.page(0).unwrap();
+    assert_eq!((turned_page.rotation(), turned_page.frame_turn()), (1, 0));
+    assert!((turned_note.rect.x - 60.0).abs() < 0.5 && (turned_note.rect.y - 100.0).abs() < 0.5, "{:?}", turned_note.rect);
 
     // ---- 17. Drawings in the file: listed with their strokes in display space, and
     // moved in place (Rect and InkList), drawn at the new place after a save. First the
@@ -803,7 +806,51 @@ not really".to_vec();
     assert!(found.iter().all(|(name, mapped)| *mapped && name.as_bytes()[6] == b'+'), "{found:?}");
     assert!(saved.len() * 4 < full.len(), "{} -> {}", full.len(), saved.len());
 
-    // ---- 23. Form fields: listed with their values, drawn in renders, filled in on a
+    // ---- 23. Pages whose file has /Rotate. Display space is turned to the frame in
+    // which the page's text reads upright. A page drawn turned to read upright as shown
+    // (section 1's second page, as landscape exports do) keeps its /Rotate as the frame.
+    // A page whose upright content the /Rotate turns, as NovaQuire saves a page turned in
+    // Organize, is read unturned, so its lines group into paragraphs again. A page with
+    // no text keeps its /Rotate.
+    let first = Doc::load(&lib, source_bytes.clone()).unwrap();
+    let drawn = first.page(1).unwrap();
+    assert_eq!((drawn.rotation(), drawn.frame_turn(), drawn.display_size()), (1, 1, (792.0, 612.0)));
+    let turned_bytes = {
+        let doc = Doc::new_empty(&lib).unwrap();
+        {
+            let page = doc.new_page(612.0, 792.0).unwrap();
+            let mut w = Writer::new(&doc, &mut fonts);
+            let edits = PageEdits {
+                blocks: vec![block("t", 72.0, 100.0, Some(300.0),
+                    "Upright content on a page the file turns, long enough to wrap onto a second line.")],
+                ..Default::default()
+            };
+            w.apply_edits(&page, &edits).unwrap();
+            page.generate_content().unwrap();
+            page.set_rotation(1);
+        }
+        {
+            let page = doc.new_page(612.0, 792.0).unwrap();
+            page.set_rotation(3);
+            page.generate_content().unwrap();
+        }
+        doc.save().unwrap()
+    };
+    let turned = Doc::load(&lib, turned_bytes).unwrap();
+    let up = turned.page(0).unwrap();
+    assert_eq!((up.rotation(), up.frame_turn(), up.display_size()), (1, 0, (612.0, 792.0)));
+    let up_text = extract::extract_page(&turned, 0, &mut fonts).unwrap();
+    let texts: Vec<&str> = up_text.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert!(up_text.paragraphs.iter().any(|p| p.text.starts_with("Upright content") && p.wrap), "{texts:?}");
+    assert!(up_text.loose.is_empty(), "{:?}", up_text.loose.iter().map(|l| &l.text).collect::<Vec<_>>());
+    // Still shown turned, as the file says: PDFium renders its /Rotate.
+    let up_png = edit::render(&lib, &turned, 0, 792, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let (_, _, _, _, w, h) = ink_box(&up_png);
+    assert_eq!((w, h), (792, 612));
+    let blank = turned.page(1).unwrap();
+    assert_eq!((blank.rotation(), blank.frame_turn()), (3, 3));
+
+    // ---- 24. Form fields: listed with their values, drawn in renders, filled in on a
     // second copy of the document, and still a working form after a save.
     let form_bytes = form_pdf();
     let mut docs = HashMap::new();

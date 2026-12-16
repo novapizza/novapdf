@@ -89,14 +89,21 @@ export function newPageId(): string {
   return `p${Date.now().toString(36)}-${counter}`;
 }
 
+/** A tab's pages for an opened file, each turned as the file shows it (a page turned
+ *  in the file starts turned, edited the way a page rotated in the app is). */
 export function pagesFromDoc(doc: DocInfo): PageItem[] {
-  return doc.pages.map((_, i) => ({
+  return doc.pages.map((info, i) => ({
     id: newPageId(),
     docId: doc.docId,
     pageIndex: i,
-    rotation: 0,
+    rotation: info.rotation ?? 0,
     edits: EMPTY_EDITS,
   }));
+}
+
+/** How far a page has been turned in the app, past the turn it opened with. */
+export function turnedInApp(rotation: Rotation, info: PageInfo | undefined): Rotation {
+  return ((((rotation - (info?.rotation ?? 0)) % 360) + 360) % 360) as Rotation;
 }
 
 const EMPTY: Workspace = { pages: [], watermark: null, links: [] };

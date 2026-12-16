@@ -373,7 +373,8 @@ impl<'a, 'l> Writer<'a, 'l> {
     pub fn draw_watermark(&mut self, page: &Page, wm: &Watermark) -> Result<(), String> {
         wm.validate()?;
         let b = self.doc.lib.b();
-        let display = page.display_matrix();
+        // Upright on the page as shown (`page.size()` is that size too).
+        let display = page.shown_matrix();
         let inv = display.invert().ok_or("Page has an invalid size")?;
         let (pw, ph) = page.size();
         let text = wm.text.replace(['\r', '\n'], " ");

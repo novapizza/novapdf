@@ -95,6 +95,47 @@ fn protected() -> Vec<u8> {
     out
 }
 
+/// `three_pages()` with page 2 turned /Rotate 90 and page 3 /Rotate 180.
+fn turned() -> Vec<u8> {
+    let mut doc = lopdf::Document::load_mem(&three_pages()).unwrap();
+    let pages = doc.get_pages();
+    for (n, turn) in [(2, 90), (3, 180)] {
+        let id = pages[&n];
+        doc.get_object_mut(id).unwrap().as_dict_mut().unwrap().set("Rotate", turn);
+    }
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[tokio::test]
+async fn open_gives_each_page_its_turn_and_its_size_unturned() {
+    let pool = pool();
+    let (id, pages) = pool.open(turned(), None).await.unwrap();
+    let got: Vec<(f32, f32, i32)> = pages.iter().map(|p| (p.width, p.height, p.rotation)).collect();
+    assert_eq!(got, [(612.0, 792.0, 0), (612.0, 792.0, 90), (612.0, 792.0, 180)]);
+    // The UI's rotation includes the file's turn; the worker's goes on top of it.
+    assert_eq!(pool.worker_rotation(id, 1, 90), 0);
+    assert_eq!(pool.worker_rotation(id, 1, 180), 90);
+    assert_eq!(pool.worker_rotation(id, 1, 0), 270);
+    assert_eq!(pool.worker_rotation(id, 2, 180), 0);
+    assert_eq!(pool.worker_rotation(id, 0, 90), 90);
+    assert_eq!(pool.worker_rotation(id, 9, 90), 90); // a page it doesn't know
+    assert_eq!(pool.worker_rotation(id, -1, 90), 90);
+    pool.close(id).await;
+    assert_eq!(pool.worker_rotation(id, 1, 90), 90); // forgotten with the document
+}
+
+#[test]
+fn extra_rotation_is_the_turn_on_top_of_the_files() {
+    assert_eq!(extra_rotation(90, 0), 90);
+    assert_eq!(extra_rotation(90, 90), 0);
+    assert_eq!(extra_rotation(0, 90), 270);
+    assert_eq!(extra_rotation(270, 180), 90);
+    assert_eq!(extra_rotation(450, 0), 90);
+    assert_eq!(extra_rotation(-90, 0), 270);
+}
+
 #[tokio::test]
 async fn a_cover_renders_one_page_and_leaves_nothing_loaded() {
     let pool = pool();

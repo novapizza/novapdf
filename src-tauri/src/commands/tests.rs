@@ -597,7 +597,7 @@ fn outcomes_serialize_as_the_ui_expects() {
         document: Some(OpenedDocument {
             doc_id: 4,
             file_name: "a.pdf".into(),
-            pages: vec![PageInfo { width: 612.0, height: 792.0 }],
+            pages: vec![PageInfo { width: 612.0, height: 792.0, rotation: 0 }],
             protected: false,
             converted: None,
         }),

@@ -205,8 +205,8 @@ fn page(doc_id: DocId) -> OutputPage {
 
 #[test]
 fn doc_ids_per_request() {
-    assert!(Request::Open { doc_id: 3, password: None }.doc_ids().is_empty());
-    assert!(Request::OpenShared { doc_id: 3, handle: 1, len: 1, password: None }.doc_ids().is_empty());
+    assert!(Request::Open { doc_id: 3, password: None, turns: false }.doc_ids().is_empty());
+    assert!(Request::OpenShared { doc_id: 3, handle: 1, len: 1, password: None, turns: false }.doc_ids().is_empty());
     assert!(Request::Close { doc_id: 3 }.doc_ids().is_empty());
     assert!(Request::Layout(layout_args()).doc_ids().is_empty());
     let render = Request::Render {
@@ -641,20 +641,32 @@ fn results_serialize_with_ts_field_names() {
         serde_json::from_value(json!({"pageIndex": 0, "objects": [], "text": [], "annots": []})).unwrap();
     assert!(back.candidates.is_empty());
     assert_eq!(serde_json::to_value(LayoutResult { line_starts: vec![0, 7] }).unwrap(), json!({"lineStarts": [0, 7]}));
-    assert_eq!(serde_json::to_value(PageInfo { width: 1.0, height: 2.0 }).unwrap(), json!({"width": 1.0, "height": 2.0}));
+    assert_eq!(serde_json::to_value(PageInfo { width: 1.0, height: 2.0, rotation: 0 }).unwrap(), json!({"width": 1.0, "height": 2.0}));
+    assert_eq!(
+        serde_json::to_value(PageInfo { width: 1.0, height: 2.0, rotation: 90 }).unwrap(),
+        json!({"width": 1.0, "height": 2.0, "rotation": 90})
+    );
 }
 
 #[test]
 fn request_tags_use_op_names() {
     let cases = [
-        (Request::Open { doc_id: 1, password: None }, json!({"op": "open", "docId": 1})),
+        (Request::Open { doc_id: 1, password: None, turns: false }, json!({"op": "open", "docId": 1})),
         (
-            Request::Open { doc_id: 1, password: Some("pw".into()) },
+            Request::Open { doc_id: 1, password: Some("pw".into()), turns: false },
             json!({"op": "open", "docId": 1, "password": "pw"}),
         ),
         (
-            Request::OpenShared { doc_id: 1, handle: 0x1a4, len: 4096, password: None },
+            Request::Open { doc_id: 1, password: None, turns: true },
+            json!({"op": "open", "docId": 1, "turns": true}),
+        ),
+        (
+            Request::OpenShared { doc_id: 1, handle: 0x1a4, len: 4096, password: None, turns: false },
             json!({"op": "openShared", "docId": 1, "handle": 0x1a4, "len": 4096}),
+        ),
+        (
+            Request::OpenShared { doc_id: 1, handle: 0x1a4, len: 4096, password: None, turns: true },
+            json!({"op": "openShared", "docId": 1, "handle": 0x1a4, "len": 4096, "turns": true}),
         ),
         (Request::Close { doc_id: 2 }, json!({"op": "close", "docId": 2})),
         (Request::Extract { doc_id: 3, page_index: 4 }, json!({"op": "extract", "docId": 3, "pageIndex": 4})),

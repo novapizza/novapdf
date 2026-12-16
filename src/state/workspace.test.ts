@@ -7,6 +7,7 @@ import {
   initialHistory,
   newPageId,
   pagesFromDoc,
+  turnedInApp,
   pruneLinks,
   reducer,
 } from "./workspace";
@@ -62,6 +63,24 @@ describe("newPageId / pagesFromDoc", () => {
     ]);
     expect(items.every((p) => p.edits === EMPTY_EDITS)).toBe(true);
     expect(new Set(items.map((p) => p.id)).size).toBe(3);
+  });
+
+  it("starts a page the file turns at that turn", () => {
+    const d = doc(7, 3);
+    d.pages[1] = { ...d.pages[1], rotation: 90 };
+    d.pages[2] = { ...d.pages[2], rotation: 270 };
+    expect(pagesFromDoc(d).map((p) => p.rotation)).toEqual([0, 90, 270]);
+  });
+});
+
+describe("turnedInApp", () => {
+  it("is the turn past the one the page opened with", () => {
+    const letter = { width: 612, height: 792 };
+    expect(turnedInApp(90, letter)).toBe(90);
+    expect(turnedInApp(90, undefined)).toBe(90);
+    expect(turnedInApp(90, { ...letter, rotation: 90 })).toBe(0);
+    expect(turnedInApp(0, { ...letter, rotation: 90 })).toBe(270);
+    expect(turnedInApp(180, { ...letter, rotation: 270 })).toBe(270);
   });
 });
 

@@ -99,3 +99,23 @@ fn read_cstr_reads_utf8_and_strips_nul() {
     });
     assert_eq!(s, "Caf\u{FFFD}");
 }
+
+#[test]
+fn upright_is_left_to_right_with_tops_up() {
+    // Display space has y down, so upright text has d < 0.
+    assert!(upright(&Matrix { a: 12.0, b: 0.0, c: 0.0, d: -12.0, e: 0.0, f: 0.0 }));
+    assert!(upright(&Matrix { a: 12.0, b: 0.0, c: -3.0, d: -12.0, e: 0.0, f: 0.0 })); // italic slant
+    assert!(!upright(&Matrix { a: 0.0, b: 12.0, c: 12.0, d: 0.0, e: 0.0, f: 0.0 })); // a quarter turn
+    assert!(!upright(&Matrix { a: -12.0, b: 0.0, c: 0.0, d: 12.0, e: 0.0, f: 0.0 })); // upside down
+    assert!(!upright(&Matrix { a: 12.0, b: 0.0, c: 0.0, d: 12.0, e: 0.0, f: 0.0 })); // mirrored
+}
+
+#[test]
+fn the_frame_is_where_most_text_reads_upright_and_ties_keep_the_files_turn() {
+    assert_eq!(pick_frame([5, 0, 0, 0], 1), 0);
+    assert_eq!(pick_frame([0, 5, 0, 0], 1), 1);
+    assert_eq!(pick_frame([1, 0, 4, 0], 1), 2);
+    assert_eq!(pick_frame([0, 0, 0, 0], 3), 3); // no text: as the file says
+    assert_eq!(pick_frame([2, 2, 0, 0], 1), 1); // a tie: as the file says
+    assert_eq!(pick_frame([2, 0, 0, 2], 1), 3); // a tie the file isn't in: the later turn
+}

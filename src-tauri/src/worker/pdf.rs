@@ -189,7 +189,7 @@ impl<'l> Doc<'l> {
         if h.is_null() {
             return Err("Could not create a page".into());
         }
-        Ok(Page { lib: self.lib, h, _doc: PhantomData })
+        Ok(Page { lib: self.lib, h, frame: OnceCell::new(), _doc: PhantomData })
     }
 
     pub fn page_count(&self) -> i32 {
@@ -210,7 +210,7 @@ impl<'l> Doc<'l> {
         if h.is_null() {
             return Err(format!("Page {} could not be loaded", index + 1));
         }
-        Ok(Page { lib: self.lib, h, _doc: PhantomData })
+        Ok(Page { lib: self.lib, h, frame: OnceCell::new(), _doc: PhantomData })
     }
 
     /// Appends pages from `src` (in the given order) to the end of this document.
@@ -295,7 +295,24 @@ impl Drop for Doc<'_> {
 pub struct Page<'d> {
     pub lib: &'d Lib,
     pub h: FPDF_PAGE,
+    /// `frame_turn`, worked out once per loaded page.
+    frame: OnceCell<i32>,
     _doc: PhantomData<&'d ()>,
+}
+
+/// Text objects `frame_turn` looks at, at most: enough to tell how a page's text runs.
+const FRAME_SAMPLE: i32 = 2_000;
+
+/// Whether a text object's matrix in display space runs left to right with glyph tops
+/// up (a slant allowed, as in italics). The extractor's rule for upright text.
+pub(crate) fn upright(dm: &Matrix) -> bool {
+    dm.a > 0.0 && dm.b.abs() <= 0.02 * dm.a.abs() && dm.d < 0.0 && dm.c.abs() <= 0.35 * dm.d.abs()
+}
+
+/// The turn (quarter turns, 0–3) in which the most text objects read upright (`votes`,
+/// per turn); a tie keeps `file`, the page's own /Rotate (also when there is no text).
+pub(crate) fn pick_frame(votes: [u32; 4], file: i32) -> i32 {
+    (0..4).max_by_key(|&k| (votes[k as usize], k == file)).unwrap_or(file)
 }
 
 impl<'d> Page<'d> {
@@ -321,17 +338,59 @@ impl<'d> Page<'d> {
         unsafe { self.b().FPDFPage_SetRotation(self.h, quarter_turns.rem_euclid(4)) };
     }
 
-    /// Matrix from page space (PDF points, y up) to display space (points, origin at
-    /// the top-left of the page as shown, y down).
-    pub fn display_matrix(&self) -> Matrix {
-        let (l, b, rt, t) = self.visible_box();
-        Matrix::page_to_display(l, b, rt, t, self.rotation())
+    /// The turn of the page's display space, in quarter turns: the one in which its
+    /// text reads upright. A page without /Rotate is shown as it is (0). A page with
+    /// one either has its content drawn turned to read upright as shown (landscape
+    /// exports: the frame is its /Rotate, as before), or has upright content that the
+    /// /Rotate turns, as NovaQuire saves a page turned in Organize (the frame is 0, and
+    /// the UI turns the page, as it turns a page rotated in the app). Decided from the
+    /// page's own text objects, so every worker agrees.
+    pub fn frame_turn(&self) -> i32 {
+        *self.frame.get_or_init(|| {
+            let file = self.rotation();
+            if file == 0 {
+                return 0;
+            }
+            let (l, b, rt, t) = self.visible_box();
+            let frames = [0, 1, 2, 3].map(|k| Matrix::page_to_display(l, b, rt, t, k));
+            let lib = self.b();
+            let mut votes = [0u32; 4];
+            for i in 0..self.object_count().min(FRAME_SAMPLE) {
+                let obj = self.object(i);
+                if obj.is_null() || unsafe { lib.FPDFPageObj_GetType(obj) } != FPDF_PAGEOBJ_TEXT {
+                    continue;
+                }
+                let Some(m) = obj_matrix(lib, obj) else { continue };
+                for (k, frame) in frames.iter().enumerate() {
+                    if upright(&m.then(frame)) {
+                        votes[k] += 1;
+                    }
+                }
+            }
+            pick_frame(votes, file)
+        })
     }
 
-    /// Size of the page as shown, in display-space points (width, height).
+    /// Matrix from page space (PDF points, y up) to display space: points, origin at
+    /// the top-left of the page turned by `frame_turn`, y down. Text, comments and
+    /// edits are all in this space. The rest of the page's /Rotate is the UI's to apply
+    /// (it starts the page at that rotation; see `page_info` in `worker/mod.rs`).
+    pub fn display_matrix(&self) -> Matrix {
+        let (l, b, rt, t) = self.visible_box();
+        Matrix::page_to_display(l, b, rt, t, self.frame_turn())
+    }
+
+    /// Size of the page in display space, in points (width, height).
     pub fn display_size(&self) -> (f32, f32) {
         let (l, b, rt, t) = self.visible_box();
-        if self.rotation() % 2 == 1 { (t - b, rt - l) } else { (rt - l, t - b) }
+        if self.frame_turn() % 2 == 1 { (t - b, rt - l) } else { (rt - l, t - b) }
+    }
+
+    /// Matrix from page space to the page as shown, its /Rotate applied: for drawing
+    /// what must look upright to the reader whatever the page's turn (the watermark).
+    pub fn shown_matrix(&self) -> Matrix {
+        let (l, b, rt, t) = self.visible_box();
+        Matrix::page_to_display(l, b, rt, t, self.rotation())
     }
 
     /// The visible box (left, bottom, right, top) in page space.

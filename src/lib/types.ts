@@ -140,8 +140,12 @@ export interface Watermark {
 }
 
 export interface PageInfo {
+  /** Size in the PDF engine's display space for the page (points). */
   width: number;
   height: number;
+  /** The rotation the page starts at, so it shows as in the file: the part of its
+   *  /Rotate the engine's display space leaves out. Absent: 0. */
+  rotation?: Rotation;
 }
 
 export interface Rect {
