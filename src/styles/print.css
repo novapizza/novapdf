@@ -9,8 +9,13 @@
   @page {
     margin: 0;
   }
+  /* index.css makes html, body and #root one viewport tall with overflow
+     hidden. In print that clips #print-root to its first page, so the pages
+     must flow and break freely here. */
   html,
   body {
+    height: auto !important;
+    overflow: visible !important;
     margin: 0;
     padding: 0;
     background: #fff;

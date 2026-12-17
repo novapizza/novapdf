@@ -41,6 +41,20 @@ test("Ctrl+P prints every page, turned as in the workspace, and none of the app"
   await page.emulateMedia({ media: "print" });
   await expect(page.locator("#root")).toBeHidden();
   await expect(page.locator("#print-root img.print-page").first()).toBeVisible();
+  // Every page flows past the first sheet: nothing clips the document to one
+  // viewport (the app's own html/body are overflow: hidden on screen).
+  const flow = await page.evaluate(() => {
+    const html = getComputedStyle(document.documentElement);
+    const body = getComputedStyle(document.body);
+    return {
+      overflow: [html.overflowY, body.overflowY],
+      fits: document.body.scrollHeight <= document.body.clientHeight,
+      pagesTall: document.querySelector("#print-root")!.getBoundingClientRect().height / window.innerHeight,
+    };
+  });
+  expect(flow.overflow).toEqual(["visible", "visible"]);
+  expect(flow.fits).toBe(true);
+  expect(flow.pagesTall).toBeGreaterThanOrEqual(2.9);
   await page.emulateMedia({ media: "screen" });
 
   // When printing ends the pages are taken down again.
