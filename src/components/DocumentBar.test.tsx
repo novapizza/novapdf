@@ -49,14 +49,16 @@ describe("DocumentBar", () => {
     expect(props.onTool).toHaveBeenCalledWith("highlight");
   });
 
-  it("Edit: the Pointer and Add text; no comment tools", async () => {
+  it("Edit: the Pointer, Add text and Equation; no comment tools", async () => {
     const { props, bar } = setup({ mode: "edit", tool: "pointer" });
     const tools = within(bar).getByRole("button", { name: "Pointer" }).parentElement!;
-    expect(within(tools).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Pointer", "Add text"]);
+    expect(within(tools).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Pointer", "Add text", "Equation"]);
     expect(within(bar).getByRole("button", { name: "Pointer" })).toHaveAttribute("aria-pressed", "true");
     for (const n of ["Note", "Highlight", "Draw"]) expect(within(bar).queryByRole("button", { name: n })).not.toBeInTheDocument();
     await userEvent.click(within(bar).getByRole("button", { name: "Add text" }));
     expect(props.onTool).toHaveBeenCalledWith("text");
+    await userEvent.click(within(bar).getByRole("button", { name: "Equation" }));
+    expect(props.onTool).toHaveBeenCalledWith("equation");
   });
 
   it("colours show for Highlight, Note and Draw; Marker only for Draw", () => {

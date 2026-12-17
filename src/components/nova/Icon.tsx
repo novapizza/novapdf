@@ -2,10 +2,10 @@ import type { ComponentType, CSSProperties, ReactNode, SVGProps } from "react";
 import {
   AlignCenter, AlignJustify, AlignLeft, AlignRight, ArrowRight, Bold, BookOpen, Bookmark, Check, ChevronDown, ChevronLeft,
   ChevronRight, ChevronUp, CircleAlert, CircleCheck, Clock, Command, Copy, CornerDownLeft, Download, Ellipsis, Eraser,
-  ExternalLink, Eye, EyeOff, File, FileInput, FilePlus, FileText, FileX, Folder, FolderOpen, Hand, Highlighter, Info, Italic,
+  ExternalLink, Eye, EyeOff, File, FileInput, FilePlus, FileText, FileX, Folder, FolderOpen, Hand, Highlighter, ImageUp, Info, Italic,
   Keyboard, ListChevronsUpDown, Minimize2, Printer, ListIndentIncrease, TextWrap, UnfoldHorizontal, LayoutGrid, Link, ListClock, ListTree, ListX, LoaderCircle, Lock, Merge, MessageSquare, MessageSquareText, Minus,
   MousePointer2, MoveHorizontal, Palette, PanelLeft, PenLine, Pipette, Plus, Redo2, RotateCcw, RotateCcwSquare,
-  RotateCwSquare, Save, Search, Settings, ShieldCheck, SlidersHorizontal, SquareDashed, SquarePen, Stamp, Sun,
+  RotateCwSquare, Save, Search, Settings, ShieldCheck, Sigma, SlidersHorizontal, SquareDashed, SquarePen, Stamp, Sun,
   TextCursor, TextSelect, Trash2, TriangleAlert, Type, Undo2, Unlink, Upload, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 
@@ -95,6 +95,8 @@ const ICONS = {
   deselect: SquareDashed,
   copy: Copy,
   trash: Trash2,
+  image_replace: ImageUp,
+  sigma: Sigma,
   link: Link,
   unlink: Unlink,
   bold: Bold,

@@ -3,6 +3,7 @@ import { Icon, type IconName } from "./nova/Icon";
 import { Kbd } from "./nova/Kbd";
 import { TEXT_FIELD } from "./nova/button-classes";
 import { MENU_ROW, MENU_ROW_ACTIVE } from "./nova/menu-classes";
+import { composing } from "../lib/keys";
 
 export interface Command {
   id: string;
@@ -59,6 +60,7 @@ export function CommandPalette(props: { commands: Command[]; onClose: () => void
   };
 
   const onKey = (e: React.KeyboardEvent) => {
+    if (composing(e)) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setActive((i) => Math.min(matches.length - 1, i + 1));

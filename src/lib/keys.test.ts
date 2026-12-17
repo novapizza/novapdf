@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isMac, keyParts, keyText, withKey } from "./keys";
+import { composing, isMac, keyParts, keyText, withKey } from "./keys";
 
 describe("keys", () => {
   it("tells macOS from the rest by the platform string", () => {
@@ -38,5 +38,14 @@ describe("keys", () => {
     expect(withKey("Save as", "Mod+S", true)).toBe("Save as (⌘ S)");
     expect(withKey("Save as", "Mod+S", false)).toBe("Save as (Ctrl+S)");
     expect(withKey("Save as", "Mod+S")).toBe(withKey("Save as", "Mod+S", isMac()));
+  });
+
+  it("tells an input method's key presses apart", () => {
+    expect(composing({ isComposing: true })).toBe(true);
+    // WebKit: the press that ends a composition.
+    expect(composing({ isComposing: false, keyCode: 229 })).toBe(true);
+    expect(composing({ isComposing: false, keyCode: 13 })).toBe(false);
+    expect(composing({ nativeEvent: new KeyboardEvent("keydown", { isComposing: true }) })).toBe(true);
+    expect(composing({ nativeEvent: new KeyboardEvent("keydown", { key: "Escape" }) })).toBe(false);
   });
 });

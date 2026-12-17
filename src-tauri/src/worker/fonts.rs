@@ -91,8 +91,15 @@ pub fn guess_from_pdf(base_name: &str, weight: i32, italic_angle: i32, flags: i3
         Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|c| c.is_ascii_uppercase()) => rest,
         _ => base_name,
     };
+    // "Arial-BoldMT", "SimSun,Bold": the part after the separator is a style. In
+    // "MS-Mincho" it is part of the family name.
+    let joined;
     let (family_part, style_part) = match name.find(['-', ',']) {
-        Some(i) => (&name[..i], name[i + 1..].to_lowercase()),
+        Some(i) if name[i..].starts_with(',') || is_style_name(&name[i + 1..]) => (&name[..i], name[i + 1..].to_lowercase()),
+        Some(_) => {
+            joined = name.replace('-', " ");
+            (joined.as_str(), String::new())
+        }
         None => (name, String::new()),
     };
     let lower = family_part.to_lowercase();
@@ -126,6 +133,25 @@ pub fn guess_from_pdf(base_name: &str, weight: i32, italic_angle: i32, flags: i3
         family
     };
     FontSpec { family, bold, italic }
+}
+
+/// Whether the part of a PostScript name after a `-` names a style ("BoldItalicMT",
+/// "Roman", "W3", "55") rather than more of the family ("Mincho" in "MS-Mincho").
+fn is_style_name(s: &str) -> bool {
+    const WORDS: [&str; 20] = [
+        "bold", "italic", "oblique", "regular", "roman", "book", "medium", "light", "black", "heavy", "demi", "thin",
+        "condensed", "narrow", "normal", "plain", "semi", "extra", "ultra", "slanted",
+    ];
+    let lower = s.to_lowercase();
+    if lower.is_empty() || lower.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    // Japanese weights: "W3", "W6".
+    let mut chars = lower.chars();
+    if chars.next() == Some('w') && chars.next().is_some_and(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    WORDS.iter().any(|w| lower.contains(w)) || matches!(lower.as_str(), "it" | "bd" | "md" | "lt" | "mt" | "ps" | "psmt")
 }
 
 /// "TimesNewRoman" → "Times New Roman".
@@ -181,13 +207,36 @@ impl Fonts {
             .any(|f| f.families.iter().any(|(n, _)| squash(n) == want))
     }
 
-    /// The family name the app will show and use for an edited paragraph.
-    pub fn resolve_display(&mut self, spec: &FontSpec, flags: i32) -> FontSpec {
+    /// The installed family whose name matches `family`, ignoring case and spacing
+    /// ("Microsoft Ya Hei" finds "Microsoft YaHei").
+    fn installed_name(&mut self, family: &str) -> Option<String> {
+        let want = squash(family);
+        if want.is_empty() {
+            return None;
+        }
+        self.db()
+            .faces()
+            .flat_map(|f| f.families.iter())
+            .find(|(n, _)| squash(n) == want)
+            .map(|(n, _)| n.clone())
+    }
+
+    /// The family name the app will show and use for an edited paragraph. `text` is
+    /// the paragraph's text: CJK text whose font is not installed gets an installed
+    /// font for its script, not Helvetica.
+    pub fn resolve_display(&mut self, spec: &FontSpec, flags: i32, text: &str) -> FontSpec {
         if let Some(std) = std_family_for(&spec.family) {
             return FontSpec { family: std.display_name().into(), ..spec.clone() };
         }
-        if self.has_family(&spec.family) {
-            return spec.clone();
+        if let Some(name) = self.installed_name(&spec.family) {
+            return FontSpec { family: name, ..spec.clone() };
+        }
+        if let Some(script) = cjk_script(text, &spec.family) {
+            let serif = serif_hint(&spec.family);
+            let mut families = script.families(serif).iter().chain(script.families(!serif));
+            if let Some(name) = families.find_map(|f| self.installed_name(f)) {
+                return FontSpec { family: name, ..spec.clone() };
+            }
         }
         let fallback = if flags & 1 != 0 {
             StdFamily::Courier
@@ -212,6 +261,15 @@ impl Fonts {
         if let Some(std) = std {
             candidates.extend_from_slice(std.system_equivalents());
         }
+        // Chinese, Japanese and Korean text: the script's own fonts first, so that
+        // Japanese is not drawn with Chinese glyph shapes; then any CJK font.
+        if let Some(script) = cjk_script(text, &spec.family) {
+            let serif = serif_hint(&spec.family);
+            for s in std::iter::once(script).chain(Cjk::ALL.into_iter().filter(|&s| s != script)) {
+                candidates.extend_from_slice(s.families(serif));
+                candidates.extend_from_slice(s.families(!serif));
+            }
+        }
         candidates.extend_from_slice(&[
             "Arial",
             "Segoe UI",
@@ -222,22 +280,37 @@ impl Fonts {
             "Arial Unicode MS",
         ]);
 
+        // The first font with every character. Failing that, the one with the most,
+        // so that only the few characters no installed font has go missing (Korean
+        // text with a rare Han character), rather than all of them.
+        let wanted = text.chars().filter(|c| !c.is_whitespace() && !c.is_control()).count();
+        let mut best: Option<(usize, fontdb::ID, Arc<Vec<u8>>)> = None;
         for family in candidates {
-            if let Some((id, data)) = self.load_face(family, spec.bold, spec.italic)
-                && covers(&data, text)
-            {
+            let Some((id, data)) = self.load_face(family, spec.bold, spec.italic) else { continue };
+            let n = covered(&data, text);
+            if n == wanted {
                 return Ok(FontSource::TrueType { key: format!("{id:?}"), data });
             }
+            if n > 0 && best.as_ref().is_none_or(|b| n > b.0) {
+                best = Some((n, id, data));
+            }
         }
-        // Last resort: a standard font (characters outside WinAnsi will be missing).
+        // A standard font has the WinAnsi characters: better when the text is mostly that.
+        let std_has = text.chars().filter(|c| !c.is_whitespace() && !c.is_control() && is_win_ansi(&c.to_string())).count();
+        if let Some((n, id, data)) = best
+            && n > std_has
+        {
+            return Ok(FontSource::TrueType { key: format!("{id:?}"), data });
+        }
         Ok(FontSource::Standard(
             std.unwrap_or(StdFamily::Helvetica).pdf_name(spec.bold, spec.italic),
         ))
     }
 
     fn load_face(&mut self, family: &str, bold: bool, italic: bool) -> Option<(fontdb::ID, Arc<Vec<u8>>)> {
+        let family = self.installed_name(family)?;
         let query = fontdb::Query {
-            families: &[fontdb::Family::Name(family)],
+            families: &[fontdb::Family::Name(&family)],
             weight: if bold { fontdb::Weight::BOLD } else { fontdb::Weight::NORMAL },
             stretch: fontdb::Stretch::Normal,
             style: if italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
@@ -248,11 +321,139 @@ impl Fonts {
         }
         let loaded = self
             .db()
-            .with_face_data(id, |data, index| (index == 0 && embeddable(data)).then(|| Arc::new(data.to_vec())))
+            .with_face_data(id, |data, index| face_file(data, index).filter(|f| embeddable(f)).map(Arc::new))
             .flatten();
         self.data.insert(id, loaded.clone());
         loaded.map(|d| (id, d))
     }
+}
+
+/// Face `index` of a font file as a standalone font file. A collection (`.ttc`, how
+/// most CJK system fonts ship) is cut down to that face: its table directory, and a
+/// copy of each table it uses. `None` if the file is malformed, the face does not
+/// exist, or the result would be over `MAX_FONT_FILE_BYTES`.
+pub(crate) fn face_file(data: &[u8], index: u32) -> Option<Vec<u8>> {
+    if data.get(..4)? != b"ttcf" {
+        return (index == 0 && data.len() <= MAX_FONT_FILE_BYTES).then(|| data.to_vec());
+    }
+    let u32_at = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let u16_at = |at: usize| data.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    if index >= u32_at(8)? {
+        return None;
+    }
+    let dir = u32_at(12 + 4 * index as usize)? as usize;
+    let tables = u16_at(dir.checked_add(4)?)? as usize;
+    let header_len = 12 + 16 * tables;
+    let records = data.get(dir..dir.checked_add(header_len)?)?;
+
+    let mut out = records[..12].to_vec();
+    let mut body: Vec<u8> = Vec::new();
+    for k in 0..tables {
+        let rec = &records[12 + 16 * k..28 + 16 * k];
+        let offset = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+        let len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+        let table = data.get(offset..offset.checked_add(len)?)?;
+        if header_len + body.len() + len > MAX_FONT_FILE_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&rec[..8]); // tag, checksum
+        out.extend_from_slice(&((header_len + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+        body.extend_from_slice(table);
+        body.resize(body.len().next_multiple_of(4), 0);
+    }
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// The CJK writing systems, each with its own fonts: the same character is drawn
+/// differently in Japanese and Chinese fonts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cjk {
+    Japanese,
+    Korean,
+    SimplifiedChinese,
+    TraditionalChinese,
+}
+
+impl Cjk {
+    const ALL: [Cjk; 4] = [Cjk::SimplifiedChinese, Cjk::Japanese, Cjk::TraditionalChinese, Cjk::Korean];
+
+    /// Installed families to try, most common first (Windows, macOS, Linux).
+    fn families(self, serif: bool) -> &'static [&'static str] {
+        match (self, serif) {
+            (Cjk::Japanese, false) => &["Yu Gothic", "Meiryo", "MS Gothic", "MS PGothic", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Noto Sans CJK JP", "IPAGothic", "IPAexGothic"],
+            (Cjk::Japanese, true) => &["Yu Mincho", "MS Mincho", "MS PMincho", "Hiragino Mincho ProN", "Noto Serif JP", "Noto Serif CJK JP", "IPAMincho", "IPAexMincho"],
+            (Cjk::Korean, false) => &["Malgun Gothic", "Gulim", "Dotum", "Apple SD Gothic Neo", "Noto Sans KR", "Noto Sans CJK KR", "NanumGothic"],
+            (Cjk::Korean, true) => &["Batang", "Gungsuh", "AppleMyungjo", "Noto Serif KR", "Noto Serif CJK KR", "NanumMyeongjo"],
+            (Cjk::SimplifiedChinese, false) => &["Microsoft YaHei", "DengXian", "SimHei", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei"],
+            (Cjk::SimplifiedChinese, true) => &["SimSun", "NSimSun", "Songti SC", "STSong", "Noto Serif SC", "Noto Serif CJK SC", "FangSong", "KaiTi"],
+            (Cjk::TraditionalChinese, false) => &["Microsoft JhengHei", "PingFang TC", "Noto Sans TC", "Noto Sans CJK TC"],
+            (Cjk::TraditionalChinese, true) => &["PMingLiU", "MingLiU", "Songti TC", "Noto Serif TC", "Noto Serif CJK TC"],
+        }
+    }
+}
+
+/// Han ideographs (with their extensions and compatibility forms).
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{2E80}'..='\u{2FDF}' | '\u{3005}' | '\u{3007}' | '\u{3021}'..='\u{3029}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3134F}')
+}
+
+fn is_kana(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}')
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7AF}' | '\u{D7B0}'..='\u{D7FF}')
+}
+
+/// A character of CJK text: ideographs, kana, Hangul, and CJK and full-width
+/// punctuation. CJK text has no spaces between words, and a line may break between
+/// any two such characters.
+pub fn is_cjk(c: char) -> bool {
+    is_han(c)
+        || is_kana(c)
+        || is_hangul(c)
+        || matches!(c, '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FFEF}' | '\u{FE30}'..='\u{FE4F}')
+}
+
+/// The script of CJK text, or `None` for text without CJK characters. Kana means
+/// Japanese and Hangul Korean; Han alone could be any of them, so the original
+/// font's name decides, and Simplified Chinese is the default.
+pub fn cjk_script(text: &str, source_family: &str) -> Option<Cjk> {
+    let (mut han, mut other_cjk) = (false, false);
+    for c in text.chars() {
+        if is_kana(c) {
+            return Some(Cjk::Japanese);
+        }
+        if is_hangul(c) {
+            return Some(Cjk::Korean);
+        }
+        han |= is_han(c);
+        other_cjk |= is_cjk(c);
+    }
+    if !han && !other_cjk {
+        return None;
+    }
+    let name = squash(source_family);
+    let has = |keys: &[&str]| keys.iter().any(|k| name.contains(k));
+    Some(if has(&["malgun", "batang", "gulim", "dotum", "gungsuh", "myeongjo", "myungjo", "nanum", "korea", "adobegothic", "hysmyeong", "hygothic", "applesd", "kr"]) {
+        Cjk::Korean
+    } else if has(&["mincho", "gothic", "meiryo", "yugo", "hiragino", "kozmin", "kozgo", "heisei", "ipa", "jp", "japan"]) {
+        Cjk::Japanese
+    } else if has(&["mingliu", "jhenghei", "msung", "adobeming", "tc", "hant", "big5"]) {
+        Cjk::TraditionalChinese
+    } else {
+        Cjk::SimplifiedChinese
+    })
+}
+
+/// Whether a font name suggests serif (Mincho, Song, Ming, Batang) CJK glyphs.
+fn serif_hint(family: &str) -> bool {
+    let name = squash(family);
+    ["mincho", "song", "sung", "simsun", "ming", "batang", "myeongjo", "myungjo", "serif", "kozmin", "heiseimin", "fangsong", "kaiti", "gungsuh"]
+        .iter()
+        .any(|k| name.contains(k))
 }
 
 /// Whether a font file may be embedded whole in a saved PDF.
@@ -270,13 +471,16 @@ fn embeddable(data: &[u8]) -> bool {
     face.permissions() != Some(ttf_parser::Permissions::Restricted)
 }
 
-fn covers(data: &[u8], text: &str) -> bool {
+/// How many of the characters of `text` (spaces and control characters aside) the
+/// font has a glyph for; 0 for data that is not a font.
+fn covered(data: &[u8], text: &str) -> usize {
     let Ok(face) = ttf_parser::Face::parse(data, 0) else {
-        return false;
+        return 0;
     };
     text.chars()
         .filter(|c| !c.is_whitespace() && !c.is_control())
-        .all(|c| face.glyph_index(c).is_some())
+        .filter(|&c| face.glyph_index(c).is_some())
+        .count()
 }
 
 /// Installed font families for the UI, standard families first.

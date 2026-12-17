@@ -31,7 +31,7 @@ import { Icon } from "./nova/Icon";
 import { CALLOUT_GAP, CalloutArrow } from "./nova/CalloutArrow";
 import { ACCENT_BUTTON, BARE_ROW_DANGER_BUTTON, BUTTON, TEXT_AREA, TOOL_BUTTON } from "./nova/button-classes";
 import { MENU_BOX, PANEL_BOX } from "./nova/menu-classes";
-import { withKey } from "../lib/keys";
+import { withKey, composing } from "../lib/keys";
 import { highlightCursor } from "../lib/cursors";
 
 /** The comment layer's tools. The Pointer opens and moves comments, selects text
@@ -953,6 +953,7 @@ function AnnotCard(props: {
           onBlur={commit}
           onKeyDown={(e) => {
             e.stopPropagation();
+            if (composing(e)) return;
             if (e.key === "Escape") {
               e.preventDefault();
               cancel();

@@ -28,6 +28,17 @@ export interface TextBlock {
   hScale?: number;
   /** Text continues in another box: justify the last line too. */
   continues?: boolean;
+  /** The original paragraph this block replaces: its own font is kept while it has
+   *  every character typed and `font` is still the paragraph's. */
+  source?: SourceFont;
+}
+
+/** A font of the page to write a block with (`Paragraph.sourceObject`). */
+export interface SourceFont {
+  /** A text object of the original page drawn in that font. */
+  object: number;
+  /** The paragraph's font as shown when editing began. */
+  font: FontSpec;
 }
 
 export type RGB = [number, number, number];
@@ -77,6 +88,55 @@ export interface PageEdits {
   annotations?: NewAnnot[];
   /** Values filled into form fields already in the file. */
   fields?: FieldEdit[];
+  /** Pictures of the page swapped for pictures the user picked. */
+  replacedImages?: ImageReplace[];
+  /** Equations added in the app (LaTeX, typeset into outlines). */
+  equations?: Equation[];
+}
+
+/** An equation added in the app (mirrors `Equation` in protocol.rs; see
+ *  lib/equation.ts). Geometry is in display space; `cmds` in ems. */
+export interface Equation {
+  id: string;
+  latex: string;
+  /** Top-left of its box. */
+  x: number;
+  y: number;
+  /** Font size in points: one em. */
+  size: number;
+  color: RGB;
+  /** The box, in ems. */
+  width: number;
+  height: number;
+  /** 0 x y move, 1 x y line, 2 x1 y1 x2 y2 x y curve, 3 close, 4 next part. */
+  cmds: number[];
+}
+
+/** An equation in the file that NovaQuire added, with its LaTeX. */
+export interface EquationInfo {
+  /** Its path objects, removed when it is edited or deleted. */
+  objectIndices: number[];
+  bounds: Rect;
+  latex: string;
+  size: number;
+  color: RGB;
+}
+
+/** A picture of the page swapped for one the user picked: it keeps the old one's
+ *  place, box and drawing order, fitted inside the box. */
+export interface ImageReplace {
+  /** Index of the image object on the original page. */
+  index: number;
+  /** The picked picture, as the host holds it (`api.pickImage`). */
+  image: number;
+}
+
+/** A picture on the page. Geometry is in display space. */
+export interface ImageInfo {
+  /** Index on the page, as `removedObjects` and `ImageReplace` use. */
+  objectIndex: number;
+  bounds: Rect;
+  rotated: boolean;
 }
 
 /** A value filled into a form field: exactly one of `text`, `checked` and `selected`. */
@@ -172,6 +232,8 @@ export interface Paragraph {
   indent: number;
   hScale: number;
   mixedStyles: boolean;
+  /** Set when the paragraph is in one font: an edit keeps that font (`TextBlock.source`). */
+  sourceObject?: number | null;
 }
 
 export interface LooseText {
@@ -249,6 +311,10 @@ export interface PageText {
   height: number;
   paragraphs: Paragraph[];
   loose: LooseText[];
+  /** Pictures that are page objects. Absent from older workers' replies. */
+  images?: ImageInfo[];
+  /** Equations NovaQuire drew. */
+  equations?: EquationInfo[];
 }
 
 export interface PageWatermarks {
@@ -378,7 +444,9 @@ export function editsAreEmpty(e: PageEdits): boolean {
     e.blocks.length === 0 &&
     !e.changedAnnots?.length &&
     !e.annotations?.length &&
-    !e.fields?.length
+    !e.fields?.length &&
+    !e.replacedImages?.length &&
+    !e.equations?.length
   );
 }
 
@@ -394,5 +462,24 @@ export function viewEdits(e: PageEdits): PageEdits {
   if (!e.changedAnnots?.length && !e.annotations?.length && !e.fields?.length) return e;
   const moved = (e.changedAnnots ?? []).filter((c) => c.at).map((c) => c.index);
   const removedAnnots = moved.length ? [...new Set([...e.removedAnnots, ...moved])] : e.removedAnnots;
-  return { removedObjects: e.removedObjects, removedAnnots, blocks: e.blocks };
+  return {
+    removedObjects: e.removedObjects,
+    removedAnnots,
+    blocks: e.blocks,
+    ...(e.replacedImages?.length ? { replacedImages: e.replacedImages } : {}),
+    ...(e.equations?.length ? { equations: e.equations } : {}),
+  };
+}
+
+/** The edits without a replacement for the picture at `index`. */
+export function withoutReplacement(e: PageEdits, index: number): PageEdits {
+  if (!e.replacedImages?.some((r) => r.index === index)) return e;
+  const rest = e.replacedImages.filter((r) => r.index !== index);
+  const { replacedImages: _, ...others } = e;
+  return rest.length ? { ...others, replacedImages: rest } : others;
+}
+
+/** Pictures the edits use, for keeping them held while any undo step needs them. */
+export function editImages(e: PageEdits): number[] {
+  return (e.replacedImages ?? []).map((r) => r.image);
 }

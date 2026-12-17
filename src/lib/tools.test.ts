@@ -2,15 +2,16 @@ import { describe, expect, it } from "vitest";
 import { type DocMode, type DocTool, MODE_TOOLS, commentsAddable, commentsOn, editsOn, modeFor } from "./tools";
 
 describe("document tools", () => {
-  it("Read has the Pointer and the comment tools; Edit has the Pointer and Add text", () => {
+  it("Read has the Pointer and the comment tools; Edit has the Pointer, Add text and Equation", () => {
     expect(MODE_TOOLS.read.map((t) => t.key)).toEqual(["pointer", "note", "highlight", "ink"]);
     expect(MODE_TOOLS.read.map((t) => t.label)).toEqual(["Pointer", "Note", "Highlight", "Draw"]);
-    expect(MODE_TOOLS.edit.map((t) => t.key)).toEqual(["pointer", "text"]);
-    expect(MODE_TOOLS.edit.map((t) => t.label)).toEqual(["Pointer", "Add text"]);
+    expect(MODE_TOOLS.edit.map((t) => t.key)).toEqual(["pointer", "text", "equation"]);
+    expect(MODE_TOOLS.edit.map((t) => t.label)).toEqual(["Pointer", "Add text", "Equation"]);
   });
 
   it("a tool picks its mode; the Pointer keeps the mode it is picked in", () => {
     expect(modeFor("text", "read")).toBe("edit");
+    expect(modeFor("equation", "read")).toBe("edit");
     for (const t of ["highlight", "note", "ink"] as DocTool[]) expect(modeFor(t, "edit")).toBe("read");
     expect(modeFor("pointer", "read")).toBe("read");
     expect(modeFor("pointer", "edit")).toBe("edit");

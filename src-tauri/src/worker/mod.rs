@@ -16,6 +16,7 @@ pub mod edit;
 pub mod encrypt;
 pub mod extract;
 pub mod fonts;
+pub mod image;
 pub mod forms;
 pub mod outline;
 pub mod pdf;
@@ -65,6 +66,7 @@ fn serve(lib: &Lib) -> i32 {
     let mut output = BufWriter::with_capacity(1 << 16, io::stdout().lock());
     let mut docs: HashMap<DocId, Doc> = HashMap::new();
     let mut fonts = Fonts::new();
+    let mut images = image::Store::default();
 
     loop {
         let (header, payload) = match read_frame(&mut input) {
@@ -74,7 +76,7 @@ fn serve(lib: &Lib) -> i32 {
         let (response, out) = match serde_json::from_slice::<Request>(&header) {
             Ok(req) => {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    handle(lib, &mut docs, &mut fonts, req, payload)
+                    handle(lib, &mut docs, &mut fonts, &mut images, req, payload)
                 }));
                 match result {
                     Ok(Ok((value, bytes))) => (Response::Ok { result: value }, bytes),
@@ -145,10 +147,16 @@ fn handle<'l>(
     lib: &'l Lib,
     docs: &mut HashMap<DocId, Doc<'l>>,
     fonts: &mut Fonts,
+    images: &mut image::Store,
     req: Request,
     payload: Vec<u8>,
 ) -> Reply {
+    let pictures = images.pick(&req.image_ids())?;
     match req {
+        Request::LoadImage { id } => {
+            images.load(id, payload)?;
+            json(())
+        }
         Request::Open { doc_id, password, turns } => {
             open(lib, docs, doc_id, Backing::Owned(payload), password.as_deref(), turns)
         }
@@ -182,6 +190,7 @@ fn handle<'l>(
                 edits.as_ref(),
                 watermark.as_ref(),
                 fonts,
+                &pictures,
             )?;
             Ok((serde_json::Value::Null, bytes))
         }
@@ -213,7 +222,7 @@ fn handle<'l>(
             if let Some(e) = &encrypt {
                 e.validate()?;
             }
-            let mut saved = edit::save(lib, docs, &pages, watermark.as_ref(), sanitize, fonts)?;
+            let mut saved = edit::save(lib, docs, &pages, watermark.as_ref(), sanitize, fonts, &pictures)?;
             if let Some(level) = compress {
                 let (bytes, warning) = compress::compress_checked(lib, saved.bytes, level, pages.len());
                 saved.bytes = bytes;
@@ -228,15 +237,33 @@ fn handle<'l>(
         Request::Layout(args) => {
             args.validate()?;
             // A scratch document holds the fonts, so source documents stay untouched.
+            // Text drawn in a font of the page is measured in a copy of that page.
             let scratch = Doc::new_empty(lib)?;
-            let lines = edit::Writer::new(&scratch, fonts).measure_lines(
-                &args.text,
-                &args.font,
-                args.size,
-                args.width,
-                args.indent,
-                args.h_scale,
-            )?;
+            let lines = match &args.source {
+                Some(src) => {
+                    let doc = docs.get(&src.doc_id).ok_or("Document is not open")?;
+                    scratch.import_pages(doc, &[src.page_index])?;
+                    let page = scratch.page(0)?;
+                    edit::Writer::new(&scratch, fonts).measure_lines_from(
+                        &page,
+                        &src.font,
+                        &args.text,
+                        &args.font,
+                        args.size,
+                        args.width,
+                        args.indent,
+                        args.h_scale,
+                    )?
+                }
+                None => edit::Writer::new(&scratch, fonts).measure_lines(
+                    &args.text,
+                    &args.font,
+                    args.size,
+                    args.width,
+                    args.indent,
+                    args.h_scale,
+                )?,
+            };
             json(LayoutResult { line_starts: edit::line_starts_in_chars(&args.text, &lines) })
         }
         Request::ConvertDocx => convert_docx(&payload),

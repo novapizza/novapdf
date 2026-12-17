@@ -379,3 +379,32 @@ fn watermark_keys_ignore_case_and_spacing_and_are_bounded() {
     assert_eq!(watermark_key(" \t "), "");
     assert_eq!(watermark_key(&"x ".repeat(500)).chars().count(), MAX_WM_KEY_CHARS);
 }
+
+// ---------- CJK ----------
+
+#[test]
+fn cjk_runs_join_without_spaces() {
+    // A gap between CJK runs is spacing, not a word break.
+    let items = vec![run(0, "中文", 0.0, 100.0, 24.0, 12.0), run(1, "文本", 30.0, 100.0, 24.0, 12.0)];
+    assert_eq!(texts(&build_lines(&items)), ["中文文本"]);
+    // Latin next to CJK keeps the space a gap stands for.
+    let items = vec![run(0, "中文", 0.0, 100.0, 24.0, 12.0), run(1, "PDF", 30.0, 100.0, 20.0, 12.0)];
+    assert_eq!(texts(&build_lines(&items)), ["中文 PDF"]);
+}
+
+#[test]
+fn cjk_lines_join_without_spaces() {
+    let p = paragraph(&lines_of(&[("第一行的文字", 72.0, 300.0, 100.0), ("第二行", 72.0, 200.0, 114.0)]));
+    assert_eq!(p.text, "第一行的文字第二行");
+    let p = paragraph(&lines_of(&[("Latin words here", 72.0, 300.0, 100.0), ("and more", 72.0, 200.0, 114.0)]));
+    assert_eq!(p.text, "Latin words here and more");
+}
+
+#[test]
+fn cjk_join_needs_cjk_on_both_sides() {
+    assert!(cjk_join("中", "文"));
+    assert!(cjk_join("说：", "「好」"));
+    assert!(!cjk_join("中", "a"));
+    assert!(!cjk_join("a", "文"));
+    assert!(!cjk_join("", "文"));
+}

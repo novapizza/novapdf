@@ -20,9 +20,12 @@ use crate::shared::Backing;
 // Constants from the PDFium headers (not re-exported by pdfium-render).
 pub const FPDF_ANNOT: c_int = 0x01;
 pub const FPDF_REVERSE_BYTE_ORDER: c_int = 0x10;
+pub const FPDF_BITMAP_BGRX: c_int = 3;
 pub const FPDF_BITMAP_BGRA: c_int = 4;
 pub const FPDF_NO_INCREMENTAL: FPDF_DWORD = 2;
 pub const FPDF_PAGEOBJ_TEXT: c_int = 1;
+pub const FPDF_PAGEOBJ_PATH: c_int = 2;
+pub const FPDF_PAGEOBJ_IMAGE: c_int = 3;
 pub const FPDF_OBJECT_NAME: c_int = 4;
 pub const FPDF_FONT_TRUETYPE: c_int = 2;
 pub const FPDF_TEXTRENDERMODE_INVISIBLE: c_int = 3;

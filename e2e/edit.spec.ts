@@ -255,6 +255,46 @@ test.describe("text boxes", () => {
   });
 });
 
+test.describe("CJK text", () => {
+  const first = outPath("cjk-typed");
+  const second = outPath("cjk-edited");
+  test.use({ appOptions: { grants: [FIXTURES.second], saveTo: first } });
+
+  // CJK system fonts are font collections; the app must embed one of their faces, read
+  // the text back without spaces between characters, and edit it again.
+  test("Chinese typed into a text box saves, reads back as typed, and edits again", async ({ app }) => {
+    const { page } = app;
+    const typed = "中文编辑测试：这一段文字没有空格。";
+    await openInEditor(app, FIXTURES.second, 2);
+    await expect(surface(page, 1).locator(".ov-para").first()).toBeVisible();
+    await page.keyboard.press("t");
+    const box = (await surface(page, 1).boundingBox())!;
+    await page.mouse.click(box.x + box.width * 0.15, box.y + box.height * 0.3);
+    await inlineEditor(page).fill(typed);
+    await inlineEditor(page).press("Control+Enter");
+    await saveAs(app, first);
+
+    const fresh = await launchApp({ grants: [first], saveTo: second });
+    try {
+      await openInEditor(fresh, first, 2);
+      await editParagraph(fresh.page, 1, "中文");
+      await expect(inlineEditor(fresh.page)).toHaveValue(typed);
+      // A fix that uses characters already in the file.
+      await inlineEditor(fresh.page).fill("中文测试：这一段文字。");
+      await inlineEditor(fresh.page).press("Control+Enter");
+      await saveAs(fresh, second);
+    } finally {
+      await fresh.close();
+    }
+    await reopen(second, async (again) => {
+      await openInEditor(again, second, 2);
+      const texts = await paragraphTexts(again.page, 1);
+      expect(texts).toContain("中文测试：这一段文字。");
+      expect(texts.join("\n")).not.toContain("没有空格");
+    });
+  });
+});
+
 test.describe("rotation and page order", () => {
   const saved = outPath("organized");
   test.use({ appOptions: { grants: [FIXTURES.sample, FIXTURES.second], saveTo: saved } });

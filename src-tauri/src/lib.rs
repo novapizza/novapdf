@@ -231,6 +231,8 @@ pub fn run() {
             commands::text_chars,
             commands::get_outline,
             commands::layout_text,
+            commands::pick_image,
+            commands::release_images,
             commands::save_with_dialog,
             commands::list_fonts,
             update::check_update,

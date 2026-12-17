@@ -282,6 +282,31 @@ function photoPixels(w, h) {
   return px;
 }
 
+/** A `size` x `size` PNG of one colour, to replace a picture with. */
+export function solidPng(size, [r, g, b]) {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([len, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: size }, () => [r, g, b]).flat())]);
+  const raw = Buffer.concat(Array.from({ length: size }, () => row));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
 export const SAMPLE = {
   heading: "Quarterly Field Report",
   para1: [
@@ -398,6 +423,7 @@ export function writeFixtures(dir) {
     }),
   );
   writeFileSync(join(dir, "form.pdf"), buildFormPdf());
+  writeFileSync(join(dir, "red.png"), solidPng(64, [230, 20, 20]));
   writeFileSync(join(dir, "not-a.pdf"), "This is plain text pretending to be a PDF.\n");
   writeFileSync(
     join(dir, "protected.pdf"),

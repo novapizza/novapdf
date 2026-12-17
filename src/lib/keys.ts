@@ -43,3 +43,11 @@ export function keyText(shortcut: string, mac: boolean = isMac()): string {
 export function withKey(tip: string, shortcut: string, mac: boolean = isMac()): string {
   return `${tip} (${keyText(shortcut, mac)})`;
 }
+
+/** The key press belongs to an input method (Chinese, Japanese, Korean typing): Enter
+ *  picks a candidate and Esc drops it, so the app must leave it alone. WebKit reports
+ *  the press that ends a composition with keyCode 229 and `isComposing` false. */
+export function composing(e: { nativeEvent?: KeyboardEvent; isComposing?: boolean; keyCode?: number }): boolean {
+  const n = e.nativeEvent ?? e;
+  return Boolean(n.isComposing) || n.keyCode === 229;
+}

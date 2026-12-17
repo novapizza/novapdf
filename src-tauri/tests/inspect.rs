@@ -31,7 +31,7 @@ fn inspect() {
         for l in &text.loose {
             println!("  (loose{}) {}", if l.watermark_mark { ", watermark" } else { "" }, l.text);
         }
-        let png = edit::render(&lib, &doc, i, 800, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+        let png = edit::render(&lib, &doc, i, 800, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
         std::fs::write(root.join(format!("target/inspect-{}.png", i + 1)), png).unwrap();
     }
 }

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use novapdf_lib::protocol::{
     Align, AnnotChange, AnnotShape, CompressLevel, FieldEdit, FieldInfo, FontSpec, ImageFormat, NewAnnot,
-    OutputPage, PageEdits, Point, Rect, TextBlock, Watermark,
+    Equation, ImageReplace, OutputPage, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
 };
 use novapdf_lib::shared::Backing;
 use novapdf_lib::worker::annots;
@@ -17,6 +17,7 @@ use novapdf_lib::worker::forms;
 use novapdf_lib::worker::edit::{self, Writer};
 use novapdf_lib::worker::extract;
 use novapdf_lib::worker::fonts::Fonts;
+use novapdf_lib::worker::image::{Pictures, Store};
 use novapdf_lib::worker::outline;
 use novapdf_lib::worker::pdf::{Doc, Lib};
 use novapdf_lib::worker::subset;
@@ -40,6 +41,7 @@ fn block(id: &str, x: f32, baseline: f32, width: Option<f32>, text: &str) -> Tex
         indent: 0.0,
         h_scale: 1.0,
         continues: false,
+        source: None,
     }
 }
 
@@ -127,8 +129,8 @@ fn full_pipeline() {
     assert!(wm.watermark_mark && wm.rotated && wm.transparent);
 
     // ---- 3. Coordinates agree with what PDFium renders (upright and rotated pages).
-    let png = edit::render(&lib, &src, 0, 612, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
-    let rotated_png = edit::render(&lib, &src, 1, 792, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let png = edit::render(&lib, &src, 0, 612, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
+    let rotated_png = edit::render(&lib, &src, 1, 792, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
     let (_, _, _, _, w, h) = ink_box(&png);
     assert_eq!((w, h), (612, 792));
     let rot_text = extract::extract_page(&src, 1, &mut fonts).unwrap();
@@ -164,7 +166,7 @@ fn full_pipeline() {
         OutputPage { doc_id: 1, page_index: 1, rotation: 0, edits: None },
         OutputPage { doc_id: 1, page_index: 0, rotation: 90, edits: Some(edits) },
     ];
-    let saved = edit::save(&lib, &docs, &out_pages, None, true, &mut fonts).unwrap().bytes;
+    let saved = edit::save(&lib, &docs, &out_pages, None, true, &mut fonts, &Default::default()).unwrap().bytes;
     std::fs::create_dir_all(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")).ok();
     std::fs::write(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/pipeline-output.pdf"),
@@ -189,7 +191,7 @@ fn full_pipeline() {
     assert!(!all_text.contains("quick brown"), "old text still present: {all_text}");
     assert!(!all_text.contains("CONFIDENTIAL"), "watermark still present: {all_text}");
     assert!(all_text.contains("Second paragraph"));
-    let preview = edit::render(&lib, &out, 1, 900, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let preview = edit::render(&lib, &out, 1, 900, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
     std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/pipeline-page2.png"), &preview).unwrap();
 
     // ---- 6. Rendering an edited page with a new watermark through the scratch path.
@@ -201,7 +203,7 @@ fn full_pipeline() {
         opacity: 0.5,
         angle: 30.0,
     };
-    let jpeg = edit::render(&lib, &src, 0, 400, ImageFormat::Jpeg, 90, None, Some(&wm), &mut fonts).unwrap();
+    let jpeg = edit::render(&lib, &src, 0, 400, ImageFormat::Jpeg, 90, None, Some(&wm), &mut fonts, &Default::default()).unwrap();
     assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
     let img = image::load_from_memory(&jpeg).unwrap();
     assert!(img.width() == 400 && img.height() < 400, "rotated render should be landscape");
@@ -298,8 +300,7 @@ fn full_pipeline() {
         &[OutputPage { doc_id: 7, page_index: 0, rotation: 0, edits: Some(edits) }],
         None,
         true,
-        &mut fonts,
-    )
+        &mut fonts, &Default::default())
     .unwrap();
     assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
     let out = Doc::load(&lib, saved.bytes).unwrap();
@@ -344,9 +345,9 @@ fn full_pipeline() {
     let mut docs = HashMap::new();
     docs.insert(8, Doc::load(&lib, annotated).unwrap());
     let page0 = || OutputPage { doc_id: 8, page_index: 0, rotation: 0, edits: None };
-    let all = annots_of(&edit::save(&lib, &docs, &[page0()], None, false, &mut fonts).unwrap().bytes);
+    let all = annots_of(&edit::save(&lib, &docs, &[page0()], None, false, &mut fonts, &Default::default()).unwrap().bytes);
     assert_eq!(all.len(), 8, "{all:?}");
-    let safe = annots_of(&edit::save(&lib, &docs, &[page0()], None, true, &mut fonts).unwrap().bytes);
+    let safe = annots_of(&edit::save(&lib, &docs, &[page0()], None, true, &mut fonts, &Default::default()).unwrap().bytes);
     assert_eq!(
         safe,
         ["Link/URI:https://example.com", "Link/GoTo", "Watermark", "Text"],
@@ -354,7 +355,7 @@ fn full_pipeline() {
     );
     // removedAnnots edits drop exactly the listed annotations.
     let edits = PageEdits { removed_annots: vec![7, 0, 99], ..Default::default() };
-    let pruned = edit::save(&lib, &docs, &[OutputPage { edits: Some(edits), ..page0() }], None, false, &mut fonts)
+    let pruned = edit::save(&lib, &docs, &[OutputPage { edits: Some(edits), ..page0() }], None, false, &mut fonts, &Default::default())
         .unwrap()
         .bytes;
     let pruned = annots_of(&pruned);
@@ -362,15 +363,15 @@ fn full_pipeline() {
     assert!(!pruned.iter().any(|a| a == "Text" || a == "Link/JavaScript"), "{pruned:?}");
 
     // ---- 13. Saving with a watermark stamps every page; saving nothing is an error.
-    let stamped = edit::save(&lib, &docs, &[page0(), page0()], Some(&wm), false, &mut fonts).unwrap();
+    let stamped = edit::save(&lib, &docs, &[page0(), page0()], Some(&wm), false, &mut fonts, &Default::default()).unwrap();
     let stamped = Doc::load(&lib, stamped.bytes).unwrap();
     assert_eq!(stamped.page_count(), 2);
     assert_eq!(extract::find_watermarks(&stamped, None, 0, 50).unwrap().marked_objects, 2);
     let second = extract::find_watermarks(&stamped, None, 1, 1).unwrap();
     assert_eq!((second.marked_objects, second.pages[0].page_index), (1, 1));
-    assert!(edit::save(&lib, &docs, &[], None, true, &mut fonts).is_err());
+    assert!(edit::save(&lib, &docs, &[], None, true, &mut fonts, &Default::default()).is_err());
     let missing = OutputPage { doc_id: 404, ..page0() };
-    assert!(edit::save(&lib, &docs, &[missing], None, true, &mut fonts).is_err());
+    assert!(edit::save(&lib, &docs, &[missing], None, true, &mut fonts, &Default::default()).is_err());
 
     // ---- 14. Drawing centred / right-aligned blocks, blank lines and empty blocks, and
     // rendering with an extra rotation, on a blank page.
@@ -381,22 +382,22 @@ fn full_pipeline() {
     };
     let only = |b: TextBlock| PageEdits { blocks: vec![b], ..Default::default() };
     let right = only(TextBlock { align: Align::Right, ..block("r", 72.0, 100.0, Some(300.0), "Right edge") });
-    let png = edit::render(&lib, &blank, 0, 612, ImageFormat::Png, 0, Some(&right), None, &mut fonts).unwrap();
+    let png = edit::render(&lib, &blank, 0, 612, ImageFormat::Png, 0, Some(&right), None, &mut fonts, &Default::default()).unwrap();
     let (x0, _, x1, _, _, _) = ink_box(&png);
     assert!((x1 as f32 - 372.0).abs() <= 3.0 && x0 > 250, "right-aligned ink {x0}..{x1}");
     let centred = only(TextBlock {
         align: Align::Center,
         ..block("c", 72.0, 100.0, Some(300.0), "Centred\n\nlines")
     });
-    let png = edit::render(&lib, &blank, 0, 612, ImageFormat::Png, 0, Some(&centred), None, &mut fonts).unwrap();
+    let png = edit::render(&lib, &blank, 0, 612, ImageFormat::Png, 0, Some(&centred), None, &mut fonts, &Default::default()).unwrap();
     let (x0, y0, x1, y1, _, _) = ink_box(&png);
     assert!(((x0 + x1) as f32 / 2.0 - 222.0).abs() <= 3.0, "centred ink {x0}..{x1}");
     // Three lines (one blank) at 15 pt spacing: the last baseline is at 130.
     assert!(y0 >= 85 && (125..=134).contains(&y1), "centred ink rows {y0}..{y1}");
     let empty = only(block("e", 72.0, 100.0, Some(300.0), " \n "));
-    let png = edit::render(&lib, &blank, 0, 612, ImageFormat::Png, 0, Some(&empty), None, &mut fonts).unwrap();
+    let png = edit::render(&lib, &blank, 0, 612, ImageFormat::Png, 0, Some(&empty), None, &mut fonts, &Default::default()).unwrap();
     assert_eq!(ink_box(&png).0, u32::MAX, "an empty block draws nothing");
-    let turned = edit::render(&lib, &blank, 0, 300, ImageFormat::Png, 270, None, None, &mut fonts).unwrap();
+    let turned = edit::render(&lib, &blank, 0, 300, ImageFormat::Png, 270, None, None, &mut fonts, &Default::default()).unwrap();
     let (_, _, _, _, w, h) = ink_box(&turned);
     assert!(w == 300 && h < w, "a quarter turn renders landscape: {w}x{h}");
 
@@ -479,7 +480,7 @@ fn full_pipeline() {
     let mut cdocs = HashMap::new();
     cdocs.insert(9, Doc::load(&lib, commented.clone()).unwrap());
     let out = OutputPage { doc_id: 9, page_index: 0, rotation: 0, edits: Some(comment_edits.clone()) };
-    let saved = edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).unwrap().bytes;
+    let saved = edit::save(&lib, &cdocs, &[out], None, true, &mut fonts, &Default::default()).unwrap().bytes;
     // Comment-only edits never rewrite the page content.
     assert_eq!(page_content(&saved), page_content(&commented), "content stream must be unchanged");
     let dicts = annot_dicts(&saved);
@@ -507,26 +508,26 @@ fn full_pipeline() {
     );
     assert_eq!(relisted.iter().find(|a| a.index == 0).unwrap().contents, "new <text>");
     // The ink stroke is drawn: blue pixels along y = 300 (display), x 200..300.
-    let png = edit::render(&lib, &reloaded, 0, 412, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let png = edit::render(&lib, &reloaded, 0, 412, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
     let img = image::load_from_memory(&png).unwrap().to_rgb8();
     let px = img.get_pixel(250, 300).0;
     assert!(px[2] > 150 && px[0] < 100, "ink pixel {px:?}");
     // The same edits render through the scratch path (thumbnails).
-    let thumb = edit::render(&lib, &cdoc, 0, 412, ImageFormat::Png, 0, Some(&comment_edits), None, &mut fonts).unwrap();
+    let thumb = edit::render(&lib, &cdoc, 0, 412, ImageFormat::Png, 0, Some(&comment_edits), None, &mut fonts, &Default::default()).unwrap();
     let px = image::load_from_memory(&thumb).unwrap().to_rgb8().get_pixel(250, 300).0;
     assert!(px[2] > 150 && px[0] < 100, "ink in a rendered thumbnail {px:?}");
 
     // Deleting a note together with its popup and reply leaves the rest.
     let delete = PageEdits { removed_annots: vec![0, 1, 2], ..Default::default() };
     let out = OutputPage { doc_id: 9, page_index: 0, rotation: 0, edits: Some(delete) };
-    let pruned = annot_dicts(&edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).unwrap().bytes);
+    let pruned = annot_dicts(&edit::save(&lib, &cdocs, &[out], None, true, &mut fonts, &Default::default()).unwrap().bytes);
     assert_eq!(pruned.len(), 2, "{pruned:?}");
     assert!(pruned.iter().all(|d| !d.contains("/Popup") && !d.contains("/IRT")), "{pruned:?}");
 
     // Moving a note in the file: its rect moves (same size), its text and rich text stay.
     let mut save_with = |edits: PageEdits| {
         let out = OutputPage { doc_id: 9, page_index: 0, rotation: 0, edits: Some(edits) };
-        edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).map(|s| s.bytes)
+        edit::save(&lib, &cdocs, &[out], None, true, &mut fonts, &Default::default()).map(|s| s.bytes)
     };
     let move_to = |index: u32, x: f32, y: f32| PageEdits {
         changed_annots: vec![AnnotChange { index, contents: None, at: Some(Point { x, y }), date: date.into() }],
@@ -562,7 +563,7 @@ fn full_pipeline() {
     // On a page rotated in the app, comments are placed before the rotation, so they
     // turn with the page.
     let out = OutputPage { doc_id: 9, page_index: 0, rotation: 90, edits: Some(comment_edits) };
-    let turned = Doc::load(&lib, edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).unwrap().bytes).unwrap();
+    let turned = Doc::load(&lib, edit::save(&lib, &cdocs, &[out], None, true, &mut fonts, &Default::default()).unwrap().bytes).unwrap();
     let turned_note = annots::list(&turned, 0, 1).unwrap().remove(0).annots;
     let turned_note = turned_note.iter().find(|a| a.contents == "A new note").unwrap();
     // Saved with /Rotate 90 over upright content: display space stays unturned (its text
@@ -587,7 +588,7 @@ fn full_pipeline() {
     };
     let edits = shift(own.index, (own.rect.x + 40.0, own.rect.y + 100.0));
     let out = OutputPage { doc_id: 10, page_index: 0, rotation: 0, edits: Some(edits.clone()) };
-    let moved = Doc::load(&lib, edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).unwrap().bytes).unwrap();
+    let moved = Doc::load(&lib, edit::save(&lib, &cdocs, &[out], None, true, &mut fonts, &Default::default()).unwrap().bytes).unwrap();
     let after = annots::list(&moved, 0, 1).unwrap().remove(0).annots;
     let after = after.iter().find(|a| a.index == own.index).unwrap();
     assert!((after.rect.x - own.rect.x - 40.0).abs() < 0.05 && (after.rect.y - own.rect.y - 100.0).abs() < 0.05, "{:?}", after.rect);
@@ -597,10 +598,10 @@ fn full_pipeline() {
         let px = image::load_from_memory(png).unwrap().to_rgb8().get_pixel(x, y).0;
         px[2] > 150 && px[0] < 100
     };
-    let png = edit::render(&lib, &moved, 0, 412, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let png = edit::render(&lib, &moved, 0, 412, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
     assert!(blue(&png, 290, 400) && !blue(&png, 250, 300), "the saved drawing is drawn where it was moved to");
     // Thumbnails render the move through the scratch path.
-    let thumb = edit::render(&lib, &cdocs[&10], 0, 412, ImageFormat::Png, 0, Some(&edits), None, &mut fonts).unwrap();
+    let thumb = edit::render(&lib, &cdocs[&10], 0, 412, ImageFormat::Png, 0, Some(&edits), None, &mut fonts, &Default::default()).unwrap();
     assert!(blue(&thumb, 290, 400) && !blue(&thumb, 250, 300), "a moved drawing in a thumbnail");
 
     // Drawings from other tools on a page turned in the file (/Rotate 90): one with an
@@ -630,14 +631,14 @@ fn full_pipeline() {
         ..Default::default()
     };
     let out = OutputPage { doc_id: 11, page_index: 0, rotation: 0, edits: Some(edits) };
-    let saved_ink = edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).unwrap().bytes;
+    let saved_ink = edit::save(&lib, &cdocs, &[out], None, true, &mut fonts, &Default::default()).unwrap().bytes;
     let dicts = annot_dicts(&saved_ink);
     assert!(dicts[0].contains("/AP"), "the appearance stream is kept: {}", dicts[0]);
     let moved = Doc::load(&lib, saved_ink).unwrap();
     let relisted = annots::list(&moved, 0, 1).unwrap().remove(0).annots;
     assert_eq!(centre(&relisted[0]), (ax + 100.0, ay + 50.0), "InkList moved");
     assert_eq!(centre(&relisted[1]), (bx - 50.0, by + 30.0), "InkList moved");
-    let png = edit::render(&lib, &moved, 0, 600, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let png = edit::render(&lib, &moved, 0, 600, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
     let rgb = image::load_from_memory(&png).unwrap().to_rgb8();
     let at = |x: f32, y: f32| rgb.get_pixel(x.round() as u32, y.round() as u32).0;
     let (a_new, a_old) = (at(ax + 100.0, ay + 50.0), at(ax, ay));
@@ -647,7 +648,7 @@ fn full_pipeline() {
     assert!(b_new[0] > 200 && b_new[1] < 180 && b_old[1] > 200, "drawn from the InkList at the new place: {b_new:?} {b_old:?}");
     // A drawing with too many points to list does not move either.
     let out = OutputPage { doc_id: 11, page_index: 0, rotation: 0, edits: Some(shift(2, (huge.rect.x + 5.0, huge.rect.y))) };
-    let err = edit::save(&lib, &cdocs, &[out], None, true, &mut fonts).map(|_| ()).unwrap_err();
+    let err = edit::save(&lib, &cdocs, &[out], None, true, &mut fonts, &Default::default()).map(|_| ()).unwrap_err();
     assert!(err.contains("too large"), "{err}");
 
     // ---- 18. Outline: flat, in document order, with depth, page and display-space y.
@@ -709,7 +710,7 @@ fn full_pipeline() {
     wdocs.insert(12, Doc::load(&lib, untagged_watermark_pdf()).unwrap());
     let edits = PageEdits { removed_objects: vec![0, 4], ..Default::default() };
     let out = OutputPage { doc_id: 12, page_index: 0, rotation: 0, edits: Some(edits) };
-    let cleaned = Doc::load(&lib, edit::save(&lib, &wdocs, &[out], None, false, &mut fonts).unwrap().bytes).unwrap();
+    let cleaned = Doc::load(&lib, edit::save(&lib, &wdocs, &[out], None, false, &mut fonts, &Default::default()).unwrap().bytes).unwrap();
     assert!(extract::find_watermarks(&cleaned, None, 0, 50).unwrap().pages.is_empty());
     let left = extract::extract_page(&cleaned, 0, &mut fonts).unwrap();
     let mut texts: Vec<&str> = left.paragraphs.iter().map(|p| p.text.as_str()).chain(left.loose.iter().map(|l| l.text.as_str())).collect();
@@ -721,13 +722,13 @@ fn full_pipeline() {
     let mut docs = HashMap::new();
     docs.insert(7, Doc::load(&lib, image_pdf()).unwrap());
     let page = OutputPage { doc_id: 7, page_index: 0, rotation: 0, edits: None };
-    let saved = edit::save(&lib, &docs, &[page], None, true, &mut fonts).unwrap().bytes;
+    let saved = edit::save(&lib, &docs, &[page], None, true, &mut fonts, &Default::default()).unwrap().bytes;
     let (small, warning) = compress::compress_checked(&lib, saved.clone(), CompressLevel::Balanced, 1);
     assert_eq!(warning, None);
     assert!(small.len() * 5 < saved.len(), "{} -> {}", saved.len(), small.len());
     let before = Doc::load(&lib, saved.clone()).unwrap();
     let after = Doc::load(&lib, small).unwrap();
-    let png = |d: &Doc| edit::render(&lib, d, 0, 612, ImageFormat::Png, 0, None, None, &mut Fonts::new()).unwrap();
+    let png = |d: &Doc| edit::render(&lib, d, 0, 612, ImageFormat::Png, 0, None, None, &mut Fonts::new(), &Default::default()).unwrap();
     let (b, a) = (ink_box(&png(&before)), ink_box(&png(&after)));
     assert!((b.0 as i32 - 72).abs() <= 1 && (b.2 as i32 - 216).abs() <= 1, "{b:?}");
     assert!([(b.0, a.0), (b.1, a.1), (b.2, a.2), (b.3, a.3)].iter().all(|(x, y)| x.abs_diff(*y) <= 1), "{b:?} {a:?}");
@@ -773,7 +774,7 @@ not really".to_vec();
     assert!(small.len() * 4 < full.len(), "{} -> {}", full.len(), small.len());
     let (before, after) = (Doc::load(&lib, full.clone()).unwrap(), Doc::load(&lib, small.clone()).unwrap());
     let pixels = |d: &Doc| {
-        let png = edit::render(&lib, d, 0, 612, ImageFormat::Png, 0, None, None, &mut Fonts::new()).unwrap();
+        let png = edit::render(&lib, d, 0, 612, ImageFormat::Png, 0, None, None, &mut Fonts::new(), &Default::default()).unwrap();
         image::load_from_memory(&png).unwrap().to_rgba8().into_raw()
     };
     assert!(pixels(&before) == pixels(&after), "the subset page draws differently");
@@ -786,7 +787,7 @@ not really".to_vec();
     docs.insert(9, Doc::load(&lib, full.clone()).unwrap());
     let edits = PageEdits { blocks: vec![block("u", 72.0, 300.0, None, "Đây là một dòng mới")], ..Default::default() };
     let page = OutputPage { doc_id: 9, page_index: 0, rotation: 0, edits: Some(edits) };
-    let saved = edit::save(&lib, &docs, &[page], None, false, &mut fonts).unwrap().bytes;
+    let saved = edit::save(&lib, &docs, &[page], None, false, &mut fonts, &Default::default()).unwrap().bytes;
     let fonts_in = |pdf: &[u8]| -> Vec<(String, bool)> {
         let d = lopdf::Document::load_mem(pdf).unwrap();
         let mut v: Vec<(String, bool)> = d
@@ -844,7 +845,7 @@ not really".to_vec();
     assert!(up_text.paragraphs.iter().any(|p| p.text.starts_with("Upright content") && p.wrap), "{texts:?}");
     assert!(up_text.loose.is_empty(), "{:?}", up_text.loose.iter().map(|l| &l.text).collect::<Vec<_>>());
     // Still shown turned, as the file says: PDFium renders its /Rotate.
-    let up_png = edit::render(&lib, &turned, 0, 792, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let up_png = edit::render(&lib, &turned, 0, 792, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
     let (_, _, _, _, w, h) = ink_box(&up_png);
     assert_eq!((w, h), (792, 612));
     let blank = turned.page(1).unwrap();
@@ -895,7 +896,7 @@ not really".to_vec();
     const RADIO_M: (u32, u32, u32, u32) = (100, 158, 114, 172);
     const RADIO_F: (u32, u32, u32, u32) = (130, 158, 144, 172);
     const AGREE: (u32, u32, u32, u32) = (100, 198, 114, 212);
-    let plain = edit::render(&lib, src, 0, 612, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let plain = edit::render(&lib, src, 0, 612, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
     assert!(dark(&plain, NAME) > 20 && dark(&plain, CITY) > 20, "field text is drawn");
     assert_eq!((dark(&plain, AGREE), dark(&plain, RADIO_F)), (0, 0));
 
@@ -910,24 +911,24 @@ not really".to_vec();
     fill.validate().unwrap();
     // Fields only: drawn from a filled copy. With a text box too: the page comes from a
     // scratch copy and the fields are drawn over it, also when the page is turned.
-    let filled = edit::render(&lib, src, 0, 612, ImageFormat::Png, 0, Some(&fill), None, &mut fonts).unwrap();
+    let filled = edit::render(&lib, src, 0, 612, ImageFormat::Png, 0, Some(&fill), None, &mut fonts, &Default::default()).unwrap();
     assert!(dark(&filled, AGREE) > 100 && dark(&filled, RADIO_F) > 100, "ticked boxes are drawn");
     assert_eq!((dark(&filled, RADIO_M), dark(&filled, CITY)), (0, 0), "an emptied field is blank");
     assert_ne!(dark(&filled, NAME), dark(&plain, NAME));
     let mixed = PageEdits { blocks: vec![block("f", 72.0, 400.0, None, "Stamp")], ..fill.clone() };
-    let over = edit::render(&lib, src, 0, 612, ImageFormat::Png, 0, Some(&mixed), None, &mut fonts).unwrap();
+    let over = edit::render(&lib, src, 0, 612, ImageFormat::Png, 0, Some(&mixed), None, &mut fonts, &Default::default()).unwrap();
     assert!(dark(&over, AGREE) > 100 && dark(&over, (70, 385, 120, 402)) > 20);
-    let turned = edit::render(&lib, src, 0, 792, ImageFormat::Png, 90, Some(&mixed), None, &mut fonts).unwrap();
+    let turned = edit::render(&lib, src, 0, 792, ImageFormat::Png, 90, Some(&mixed), None, &mut fonts, &Default::default()).unwrap();
     // Turned 90° clockwise, the point (x, y) of a 792-high page shows at (792 - y, x).
     assert!(dark(&turned, (792 - 212, 100, 792 - 198, 114)) > 100, "fields turn with the page");
     // A value of the wrong kind, or an option the field does not have, is refused.
     for bad in [check(1, true), text(5, "x"), pick(6, 9), check(3, false)] {
         let e = PageEdits { fields: vec![bad], ..Default::default() };
-        assert!(edit::render(&lib, src, 0, 100, ImageFormat::Png, 0, Some(&e), None, &mut fonts).is_err());
+        assert!(edit::render(&lib, src, 0, 100, ImageFormat::Png, 0, Some(&e), None, &mut fonts, &Default::default()).is_err());
     }
     // An edit for something that is not a field (the comment at index 0) is skipped.
     let stray = PageEdits { fields: vec![text(0, "x"), text(99, "x")], ..Default::default() };
-    edit::render(&lib, src, 0, 100, ImageFormat::Png, 0, Some(&stray), None, &mut fonts).unwrap();
+    edit::render(&lib, src, 0, 100, ImageFormat::Png, 0, Some(&stray), None, &mut fonts, &Default::default()).unwrap();
     // The source document is as it was.
     assert_eq!(summary(&forms::list(src, 0, 1).unwrap()[0].fields)[0], "1 Text form.name [Old] false None");
 
@@ -947,7 +948,7 @@ not really".to_vec();
         ..mixed.clone()
     };
     let page = OutputPage { doc_id: 11, page_index: 0, rotation: 0, edits: Some(save_edits) };
-    let saved = edit::save(&lib, &docs, &[page], None, false, &mut fonts).unwrap();
+    let saved = edit::save(&lib, &docs, &[page], None, false, &mut fonts, &Default::default()).unwrap();
     assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
     let after = [
         "0 Text form.name [Linh Nguyen] false None",
@@ -959,7 +960,7 @@ not really".to_vec();
     ];
     let reopened = Doc::load(&lib, saved.bytes.clone()).unwrap();
     assert_eq!(summary(&forms::list(&reopened, 0, 1).unwrap()[0].fields), after);
-    let again = edit::render(&lib, &reopened, 0, 612, ImageFormat::Png, 0, None, None, &mut fonts).unwrap();
+    let again = edit::render(&lib, &reopened, 0, 612, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
     assert!(dark(&again, AGREE) > 100 && dark(&again, RADIO_F) > 100 && dark(&again, RADIO_M) == 0);
     let d = lopdf::Document::load_mem(&saved.bytes).unwrap();
     let acro = d.catalog().unwrap().get_deref(b"AcroForm", &d).unwrap().as_dict().unwrap();
@@ -989,7 +990,7 @@ not really".to_vec();
     docs2.insert(12, reopened);
     let second = PageEdits { fields: vec![text(1, "Da Nang"), check(2, true), check(4, false)], ..Default::default() };
     let page = OutputPage { doc_id: 12, page_index: 0, rotation: 0, edits: Some(second) };
-    let saved2 = edit::save(&lib, &docs2, &[page], None, false, &mut fonts).unwrap();
+    let saved2 = edit::save(&lib, &docs2, &[page], None, false, &mut fonts, &Default::default()).unwrap();
     assert!(saved2.warnings.is_empty());
     let twice = Doc::load(&lib, saved2.bytes).unwrap();
     assert_eq!(
@@ -1004,7 +1005,7 @@ not really".to_vec();
         OutputPage { doc_id: 11, page_index: 0, rotation: 0, edits: None },
         OutputPage { doc_id: 11, page_index: 0, rotation: 90, edits: Some(fill.clone()) },
     ];
-    let merged = edit::save(&lib, &docs, &pages, None, true, &mut fonts).unwrap();
+    let merged = edit::save(&lib, &docs, &pages, None, true, &mut fonts, &Default::default()).unwrap();
     assert!(merged.warnings.is_empty());
     let merged = Doc::load(&lib, merged.bytes).unwrap();
     let both = forms::list(&merged, 0, 3).unwrap();
@@ -1015,7 +1016,7 @@ not really".to_vec();
     let mut docs3 = HashMap::new();
     docs3.insert(14, Doc::load_from(&lib, Backing::Owned(locked), Some("pw")).unwrap());
     let page = OutputPage { doc_id: 14, page_index: 0, rotation: 0, edits: Some(fill.clone()) };
-    let unlocked = edit::save(&lib, &docs3, &[page], None, false, &mut fonts).unwrap();
+    let unlocked = edit::save(&lib, &docs3, &[page], None, false, &mut fonts, &Default::default()).unwrap();
     assert!(unlocked.warnings.is_empty(), "{:?}", unlocked.warnings);
     let unlocked = Doc::load(&lib, unlocked.bytes).unwrap();
     assert_eq!(summary(&forms::list(&unlocked, 0, 1).unwrap()[0].fields)[0], "1 Text form.name [Linh Nguyen] false None");
@@ -1039,6 +1040,365 @@ not really".to_vec();
     assert_eq!((kept.as_slice(), warning.as_deref()), (b"junk".as_slice(), Some(forms::RESTORE_FAILED)));
     let (kept, warning) = forms::restore_checked(&lib, tagged, &plan, 2);
     assert!(String::from_utf8_lossy(&kept).contains("NQSrc") && warning.is_some(), "a failed check keeps the save");
+
+    // ---- 25. CJK text. CJK system fonts ship as collections (.ttc): the face is cut
+    // out and embedded, so the text draws instead of falling back to Helvetica, which
+    // has no CJK glyphs. Wrapped lines break between characters and read back without
+    // spaces; the save is subset like any other embedded font.
+    cjk_section(&lib, &mut fonts);
+
+    // ---- 26. An edited paragraph keeps the font embedded in the file while that font
+    // has every character typed; otherwise, or with its font changed, it falls back to
+    // an installed font. Layout measures with the font that is drawn.
+    source_font_section(&lib, &mut fonts);
+
+    // ---- 27. Pictures: listed, replaced (fitted inside the old box, in the old one's
+    // place in the drawing order) in renders and saves, and deleted.
+    picture_section(&lib, &mut fonts);
+
+    // ---- 28. Equations: drawn as path objects tagged with their LaTeX, read back for
+    // editing, and replaced by an edit.
+    equation_section(&lib, &mut fonts);
+}
+
+/// An equation of two parts in a 3 x 2 em box that overlap (overlapping parts must
+/// not cancel out).
+fn equation(id: &str, latex: &str, x: f32, y: f32) -> Equation {
+    Equation {
+        id: id.into(),
+        latex: latex.into(),
+        x,
+        y,
+        size: 20.0,
+        color: [0, 0, 0],
+        width: 3.0,
+        height: 2.0,
+        // A block (0..2, 0..1), then a triangle (1..3, 0.5..2) wound the other way,
+        // overlapping it.
+        cmds: vec![
+            0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 1.0, 1.0, 0.0, 1.0, 3.0, //
+            4.0, 0.0, 1.0, 0.5, 1.0, 2.0, 2.0, 1.0, 3.0, 0.5, 3.0,
+        ],
+    }
+}
+
+fn equation_section(lib: &Lib, fonts: &mut Fonts) {
+    let latex = r"\frac{a}{b} + \text{café} % 100%";
+    let blank = {
+        let doc = Doc::new_empty(lib).unwrap();
+        drop(doc.new_page(612.0, 792.0).unwrap());
+        doc.save().unwrap()
+    };
+    let save_one = |src: Vec<u8>, edits: PageEdits, fonts: &mut Fonts| {
+        let mut docs = HashMap::new();
+        docs.insert(1, Doc::load(lib, src).unwrap());
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+        edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap().bytes
+    };
+
+    // Drawn in a render: ink in its box (100..160, 100..140), and the overlap of its
+    // two parts is filled.
+    let doc = Doc::load(lib, blank.clone()).unwrap();
+    let edits = PageEdits { equations: vec![equation("e1", latex, 100.0, 100.0)], ..Default::default() };
+    let png = edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits), None, fonts, &Default::default()).unwrap();
+    let (x0, y0, x1, y1, _, _) = ink_box(&png);
+    assert!((99..=101).contains(&x0) && (99..=101).contains(&y0) && (158..=161).contains(&x1) && (138..=141).contains(&y1), "{:?}", (x0, y0, x1, y1));
+    let dark = |p: [u8; 3]| p.iter().all(|&c| c < 80);
+    assert!(dark(pixel(&png, 132, 115)), "where the parts overlap {:?}", pixel(&png, 132, 115));
+
+    // Saved, it reads back with its LaTeX, size, colour and box.
+    let saved = save_one(blank.clone(), edits, fonts);
+    let out = Doc::load(lib, saved.clone()).unwrap();
+    let text = extract::extract_page(&out, 0, fonts).unwrap();
+    assert_eq!(text.equations.len(), 1, "{:?}", text.equations);
+    let eq = &text.equations[0];
+    assert_eq!(eq.latex, latex);
+    assert_eq!((eq.size, eq.color, eq.object_indices.len()), (20.0, [0, 0, 0], 2));
+    let r = &eq.bounds;
+    assert!((r.x - 100.0).abs() < 0.01 && (r.y - 100.0).abs() < 0.01 && (r.width - 60.0).abs() < 0.01 && (r.height - 40.0).abs() < 0.01, "{r:?}");
+    assert!(text.paragraphs.is_empty() && text.loose.is_empty() && text.images.is_empty());
+
+    // Edited: its parts removed and the new one drawn; one equation remains.
+    let edited = save_one(
+        saved.clone(),
+        PageEdits { removed_objects: eq.object_indices.clone(), equations: vec![equation("e2", "x^2", 100.0, 100.0)], ..Default::default() },
+        fonts,
+    );
+    let after = extract::extract_page(&Doc::load(lib, edited).unwrap(), 0, fonts).unwrap();
+    assert_eq!(after.equations.iter().map(|e| e.latex.as_str()).collect::<Vec<_>>(), ["x^2"]);
+
+    // On a page turned with /Rotate, the box comes back in display space too.
+    let turned = {
+        let doc = Doc::new_empty(lib).unwrap();
+        let page = doc.new_page(612.0, 792.0).unwrap();
+        page.set_rotation(1);
+        drop(page);
+        doc.save().unwrap()
+    };
+    let saved = save_one(turned, PageEdits { equations: vec![equation("t", "y", 50.0, 70.0)], ..Default::default() }, fonts);
+    let eq = extract::extract_page(&Doc::load(lib, saved).unwrap(), 0, fonts).unwrap().equations.remove(0);
+    assert!((eq.bounds.x - 50.0).abs() < 0.01 && (eq.bounds.y - 70.0).abs() < 0.01 && (eq.bounds.width - 60.0).abs() < 0.01, "{:?}", eq.bounds);
+}
+
+/// A page with a grey picture in a 200 x 100 box at (100, 500), and black text drawn
+/// over it, so drawing order shows.
+fn picture_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let image = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 2, "Height" => 1, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8 },
+        vec![128, 128],
+    ));
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let content = b"BT /F1 12 Tf 72 700 Td (Above the picture) Tj ET q 200 0 0 100 100 500 cm /Im1 Do Q BT /F1 30 Tf 180 540 Td (TOP) Tj ET".to_vec();
+    let content = doc.add_object(Stream::new(dictionary! {}, content));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => image }, "Font" => dictionary! { "F1" => font } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// A `w` x `h` PNG of one colour; `alpha` 0 makes its left half see-through.
+fn png_of(w: u32, h: u32, rgb: [u8; 3], clear_left: bool) -> Vec<u8> {
+    use image::ImageEncoder;
+    let img = image::RgbaImage::from_fn(w, h, |x, _| image::Rgba([rgb[0], rgb[1], rgb[2], if clear_left && x < w / 2 { 0 } else { 255 }]));
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out).write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8).unwrap();
+    out
+}
+
+fn pixel(png: &[u8], x: u32, y: u32) -> [u8; 3] {
+    let img = image::load_from_memory(png).unwrap().to_rgb8();
+    img.get_pixel(x, y).0
+}
+
+fn picture_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = picture_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let text = extract::extract_page(&doc, 0, fonts).unwrap();
+    assert_eq!(text.images.len(), 1);
+    let info = &text.images[0];
+    let r = &info.bounds;
+    assert!((r.x - 100.0).abs() < 0.5 && (r.y - 192.0).abs() < 0.5 && (r.width - 200.0).abs() < 0.5 && (r.height - 100.0).abs() < 0.5, "{r:?}");
+    assert!(!info.rotated);
+    let index = info.object_index;
+
+    let mut store = Store::default();
+    store.load(1, png_of(100, 100, [255, 0, 0], false)).unwrap();
+    store.load(2, png_of(100, 100, [0, 0, 255], true)).unwrap();
+    let pictures: Pictures = store.pick(&[1, 2]).unwrap();
+    let edits = |image: u32| PageEdits { replaced_images: vec![ImageReplace { index, image }], ..Default::default() };
+    let red = |p: [u8; 3]| p[0] > 200 && p[1] < 60 && p[2] < 60;
+    let white = |p: [u8; 3]| p.iter().all(|&c| c > 240);
+    let dark = |p: [u8; 3]| p.iter().all(|&c| c < 80);
+    // The box is (100..300, 192..292) on the page as shown; a square picture fits
+    // in its middle third: (150..250).
+    let check = |png: &[u8], what: &str| {
+        assert!(red(pixel(png, 160, 280)), "{what}: the new picture is drawn {:?}", pixel(png, 160, 280));
+        assert!(white(pixel(png, 120, 242)) && white(pixel(png, 280, 242)), "{what}: fitted inside, the box's sides are empty");
+        // "TOP" at (180, 540) is drawn over the picture: still on top.
+        let (x0, y0, x1, y1) = (180, 222, 240, 252);
+        let png_img = image::load_from_memory(png).unwrap().to_rgb8();
+        let any_dark = (x0..x1).any(|x| (y0..y1).any(|y| dark(png_img.get_pixel(x, y).0)));
+        assert!(any_dark, "{what}: text drawn after the picture stays on top");
+    };
+
+    // A render swaps it in place.
+    let view = edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits(1)), None, fonts, &pictures).unwrap();
+    check(&view, "render");
+    // Without the picture loaded the request fails, it does not draw the old one.
+    assert!(edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits(1)), None, fonts, &Default::default()).is_err());
+
+    // A save swaps only the operator: the rest of the content stays as it was.
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src.clone()).unwrap());
+    let save = |e: PageEdits, fonts: &mut Fonts| {
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(e) };
+        edit::save(lib, &docs, &[page], None, false, fonts, &pictures).unwrap()
+    };
+    let saved = save(edits(1), fonts);
+    assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+    let content = String::from_utf8_lossy(&page_content(&saved.bytes)).into_owned();
+    assert!(content.contains("(Above the picture) Tj ET q 200 0 0 100 100 500 cm q 0.5 0 0 1 0.25 0 cm /NQImg0 Do Q Q BT /F1 30 Tf"), "{content}");
+    let out = Doc::load(lib, saved.bytes.clone()).unwrap();
+    assert_eq!(extract::extract_page(&out, 0, fonts).unwrap().images.len(), 1, "still one picture, in the same place");
+    check(&edit::render(lib, &out, 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap(), "save");
+    // The old picture is gone from the file.
+    let old_left = lopdf::Document::load_mem(&saved.bytes).unwrap().objects.values().filter_map(|o| o.as_stream().ok()).any(|s| s.content == [128, 128]);
+    assert!(!old_left, "the replaced picture is pruned");
+
+    // A picture with transparency: saved with a soft mask; its clear half shows the page.
+    let clear = save(edits(2), fonts);
+    let png = edit::render(lib, &Doc::load(lib, clear.bytes.clone()).unwrap(), 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap();
+    let blue = |p: [u8; 3]| p[2] > 200 && p[0] < 60;
+    assert!(blue(pixel(&png, 230, 200)), "the opaque half {:?}", pixel(&png, 230, 200));
+    assert!(white(pixel(&png, 170, 200)), "the clear half {:?}", pixel(&png, 170, 200));
+    let view = edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits(2)), None, fonts, &pictures).unwrap();
+    assert!(blue(pixel(&view, 230, 200)) && white(pixel(&view, 170, 200)), "render matches the save");
+
+    // Deleting it: a removed object, as for text.
+    let gone = save(PageEdits { removed_objects: vec![index], ..Default::default() }, fonts);
+    let out = Doc::load(lib, gone.bytes).unwrap();
+    assert!(extract::extract_page(&out, 0, fonts).unwrap().images.is_empty());
+}
+
+/// Type0 (composite) fonts in a PDF: one per embedded TrueType font NovaQuire wrote.
+fn type0_fonts(pdf: &[u8]) -> usize {
+    let d = lopdf::Document::load_mem(pdf).unwrap();
+    d.objects
+        .values()
+        .filter_map(|o| o.as_dict().ok())
+        .filter(|f| f.get(b"Subtype").and_then(lopdf::Object::as_name).ok() == Some(b"Type0".as_slice()))
+        .count()
+}
+
+fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
+    // A file whose paragraph is in an embedded font cut down to the glyphs it uses.
+    let text = "Xin chào Việt Nam, tiếng Việt có dấu và nhiều chữ";
+    let blank = {
+        let doc = Doc::new_empty(lib).unwrap();
+        drop(doc.new_page(612.0, 792.0).unwrap());
+        doc.save().unwrap()
+    };
+    let save_one = |src: Vec<u8>, edits: PageEdits, fonts: &mut Fonts| {
+        let mut docs = HashMap::new();
+        docs.insert(1, Doc::load(lib, src).unwrap());
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+        edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap().bytes
+    };
+    let original = save_one(blank, PageEdits { blocks: vec![block("o", 72.0, 100.0, Some(400.0), text)], ..Default::default() }, fonts);
+    assert_eq!(type0_fonts(&original), 1);
+    let doc = Doc::load(lib, original.clone()).unwrap();
+    let para = extract::extract_page(&doc, 0, fonts).unwrap().paragraphs[0].clone();
+    let object = para.source_object.expect("a paragraph in one font names its source object");
+    assert_eq!(para.h_scale, 1.0, "measured in its own font, the paragraph needs no scaling");
+
+    let edit_to = |new_text: &str, font: FontSpec, fonts: &mut Fonts| {
+        let b = TextBlock {
+            font,
+            source: Some(SourceFont { object, font: para.font.clone() }),
+            ..block("s", para.bounds.x, para.first_baseline, Some(para.bounds.width), new_text)
+        };
+        let edits = PageEdits { removed_objects: para.object_indices.clone(), blocks: vec![b], ..Default::default() };
+        save_one(original.clone(), edits, fonts)
+    };
+    let read = |pdf: &[u8], fonts: &mut Fonts| {
+        let d = Doc::load(lib, pdf.to_vec()).unwrap();
+        extract::extract_page(&d, 0, fonts).unwrap().paragraphs.iter().map(|p| p.text.clone()).collect::<Vec<_>>().join(" | ")
+    };
+
+    // Characters the subset has: the file's font is used, nothing new is embedded.
+    let kept = edit_to("Việt Nam có nhiều chữ và dấu", para.font.clone(), fonts);
+    assert_eq!(type0_fonts(&kept), 1, "the paragraph's own font is reused");
+    assert_eq!(read(&kept, fonts), "Việt Nam có nhiều chữ và dấu");
+    let png = edit::render(lib, &Doc::load(lib, kept.clone()).unwrap(), 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap();
+    let (x0, _, x1, _, _, _) = ink_box(&png);
+    assert!(x1 > x0 + 100, "the reused font draws its glyphs");
+
+    // A character the subset lacks (Q, Z): an installed font, so nothing goes missing.
+    let fallback = edit_to("Việt Nam QZ", para.font.clone(), fonts);
+    assert_eq!(type0_fonts(&fallback), 2, "an installed font is embedded");
+    assert_eq!(read(&fallback, fonts), "Việt Nam QZ");
+
+    // The font changed in the app: the font it names now.
+    let bold = edit_to("Việt Nam", FontSpec { bold: true, ..para.font.clone() }, fonts);
+    assert_eq!(type0_fonts(&bold), 2);
+
+    // A source that is not a text object, or out of range, is ignored.
+    for object in [u32::MAX, 10_000] {
+        let b = TextBlock { source: Some(SourceFont { object, font: para.font.clone() }), ..block("x", 72.0, 300.0, None, "Việt") };
+        let saved = save_one(original.clone(), PageEdits { blocks: vec![b], ..Default::default() }, fonts);
+        assert_eq!(type0_fonts(&saved), 2);
+    }
+
+    // Layout measures in the font that is drawn: the same line breaks as the original.
+    let scratch = Doc::new_empty(lib).unwrap();
+    scratch.import_pages(&doc, &[0]).unwrap();
+    let page = scratch.page(0).unwrap();
+    let src = SourceFont { object, font: para.font.clone() };
+    let mut w = Writer::new(&scratch, fonts);
+    let own = w.measure_lines_from(&page, &src, text, &para.font, para.size, Some(400.0), 0.0, 1.0).unwrap();
+    assert_eq!(own.len(), 1, "fits on its line, as on the page");
+    let narrow = w.measure_lines_from(&page, &src, text, &para.font, para.size, Some(para.bounds.width * 0.6), 0.0, 1.0).unwrap();
+    assert_eq!(narrow.len(), 2);
+    // A character it lacks: measured with the installed font, as it is drawn.
+    let missing = w.measure_lines_from(&page, &src, "QZ", &para.font, para.size, None, 0.0, 1.0).unwrap();
+    let installed = w.measure_lines("QZ", &para.font, para.size, None, 0.0, 1.0).unwrap();
+    assert_eq!(missing[0].width, installed[0].width);
+}
+
+fn cjk_section(lib: &Lib, fonts: &mut Fonts) {
+    let cases = [
+        ("SimSun", "中文编辑测试：这一段文字没有空格，应该在字符之间换行。第二句也一样。"),
+        ("MS Gothic", "日本語の編集テストです。この段落はスペースなしで折り返します。"),
+        ("Malgun Gothic", "한국어 편집 테스트입니다. 이 문단은 줄 바꿈이 됩니다."),
+    ];
+    for (family, text) in cases {
+        if !fonts.has_family(family) {
+            eprintln!("cjk: {family} is not installed, skipped");
+            continue;
+        }
+        let source = {
+            let doc = Doc::new_empty(lib).unwrap();
+            drop(doc.new_page(612.0, 792.0).unwrap());
+            doc.save().unwrap()
+        };
+        let mut docs = HashMap::new();
+        docs.insert(1, Doc::load(lib, source).unwrap());
+        let b = TextBlock {
+            font: FontSpec { family: family.into(), bold: false, italic: false },
+            align: Align::Justify,
+            ..block("c", 72.0, 100.0, Some(150.0), text)
+        };
+        let edits = PageEdits { blocks: vec![b], ..Default::default() };
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+        let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap().bytes;
+        assert!(saved.len() < 1_000_000, "{family}: the embedded face is subset ({} bytes)", saved.len());
+
+        let out = Doc::load(lib, saved).unwrap();
+        let read = extract::extract_page(&out, 0, fonts).unwrap();
+        assert_eq!(read.paragraphs.len(), 1, "{family}: one paragraph, got {:?}", read.paragraphs.iter().map(|p| &p.text).collect::<Vec<_>>());
+        let p = &read.paragraphs[0];
+        assert!(p.line_count >= 3, "{family}: wrapped into lines ({})", p.line_count);
+        assert_eq!(p.text, text, "{family}: reads back the same");
+        assert_eq!(p.font.family, family, "{family}: shown with its own font");
+        // Drawn: there is ink where the text is (Helvetica would draw nothing).
+        let png = edit::render(lib, &out, 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap();
+        let (x0, y0, x1, y1, _, _) = ink_box(&png);
+        assert!(x0 < x1 && y0 < y1 && x1 - x0 > 100, "{family}: no glyphs drawn");
+
+        // Editing it again: a fix that only reorders characters the file has keeps
+        // its subset font; a character it lacks brings in the installed font.
+        let saved_again = |new_text: &str, fonts: &mut Fonts| {
+            let mut docs = HashMap::new();
+            docs.insert(1, Doc::load(lib, out.save().unwrap()).unwrap());
+            let b = TextBlock {
+                font: p.font.clone(),
+                source: Some(SourceFont { object: p.source_object.unwrap(), font: p.font.clone() }),
+                ..block("d", p.bounds.x, p.first_baseline, Some(p.bounds.width), new_text)
+            };
+            let edits = PageEdits { removed_objects: p.object_indices.clone(), blocks: vec![b], ..Default::default() };
+            let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+            edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap().bytes
+        };
+        let reordered: String = text.chars().rev().collect();
+        assert_eq!(type0_fonts(&saved_again(&reordered, fonts)), 1, "{family}: its own font is kept");
+        // A character no longer in the file's subset (each script's own word for "end").
+        let extra = match family { "SimSun" => "完", "MS Gothic" => "終", _ => "끝" };
+        assert!(!text.contains(extra));
+        let more = saved_again(&format!("{text}{extra}"), fonts);
+        assert_eq!(type0_fonts(&more), 2, "{family}: a new character needs the installed font");
+        let d = Doc::load(lib, more).unwrap();
+        assert_eq!(extract::extract_page(&d, 0, fonts).unwrap().paragraphs[0].text, format!("{text}{extra}"));
+    }
 }
 
 

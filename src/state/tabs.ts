@@ -1,4 +1,5 @@
 import type { DocId } from "../lib/types";
+import { editImages } from "../lib/types";
 import { type Action, type DocInfo, type History, initialHistory, pagesFromDoc, reducer } from "./workspace";
 
 /** One open document tab. Each tab has its own pages and its own undo history. */
@@ -107,6 +108,16 @@ export function neighbourTab(s: Tabs, step: 1 | -1): string | null {
   if (s.tabs.length === 0) return null;
   const i = s.tabs.findIndex((t) => t.id === s.active);
   return s.tabs[(i + step + s.tabs.length) % s.tabs.length].id;
+}
+
+/** Every picked picture the given tabs still use, including through undo and redo. */
+export function referencedImages(tabs: Tab[]): Set<number> {
+  const ids = new Set<number>();
+  for (const t of tabs) {
+    const { past, present, future, saved } = t.history;
+    for (const ws of [...past, present, ...future, saved]) for (const p of ws.pages) for (const i of editImages(p.edits)) ids.add(i);
+  }
+  return ids;
 }
 
 /** Every document the given tabs still need, including through undo and redo. */

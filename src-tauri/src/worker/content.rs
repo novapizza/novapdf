@@ -436,7 +436,13 @@ fn pair(objects: &[ObjDesc], events: &[Event]) -> Result<Vec<usize>, String> {
 /// Removes the objects with the given indices (into `objects`, PDFium's top-level
 /// object list for this page) from the decoded page content.
 pub fn remove_objects(content: &[u8], objects: &[ObjDesc], remove: &[u32]) -> Result<Vec<u8>, String> {
-    if remove.is_empty() {
+    rewrite_objects(content, objects, remove, &[])
+}
+
+/// Like `remove_objects`, and also swaps the operator that draws each picture in
+/// `replace` (its index, and the operators to draw instead). Every other byte stays.
+pub fn rewrite_objects(content: &[u8], objects: &[ObjDesc], remove: &[u32], replace: &[(u32, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    if remove.is_empty() && replace.is_empty() {
         return Ok(content.to_vec());
     }
     let ops = tokenize(content)?;
@@ -460,6 +466,17 @@ pub fn remove_objects(content: &[u8], objects: &[ObjDesc], remove: &[u32]) -> Re
                 edits.push((op.start, op.end, Vec::new()))
             }
         }
+    }
+    for (r, with) in replace {
+        let Some(&e) = map.get(*r as usize) else {
+            return Err("A replaced picture is not on the page.".into());
+        };
+        let event = &events[e];
+        if !matches!(event.kind, EventKind::XObject | EventKind::InlineImage) || !seen.insert(e) {
+            return Err("A replaced picture could not be matched to the page content.".into());
+        }
+        let op = &ops[event.op];
+        edits.push((op.start, op.end, with.clone()));
     }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0));
     let mut out = content.to_vec();
@@ -730,13 +747,57 @@ pub fn watermark_objects(pdf: &[u8], objects: &[ObjDesc]) -> Result<Vec<bool>, S
 
 // ---------- applying removals to a saved document ----------
 
-/// Objects to remove from one page of a saved document.
+/// Objects to remove, and pictures to replace, on one page of a saved document.
 pub struct PageRemoval {
     /// Zero-based page index in the saved document.
     pub page: usize,
     /// PDFium's top-level objects of the original page, in order.
     pub objects: Vec<ObjDesc>,
     pub remove: Vec<u32>,
+    pub replace: Vec<Replacement>,
+}
+
+/// A picture of the page drawn instead of another. The operator that drew the old one
+/// becomes `q cm /Name Do Q`: in the old one's place in the drawing order, under the
+/// same transformation and clipping, with `cm` fitting it inside the old box.
+pub struct Replacement {
+    /// Index of the old image object (into `PageRemoval::objects`).
+    pub index: u32,
+    pub cm: [f32; 6],
+    pub image: lopdf::Stream,
+    /// Its transparency, when it has any.
+    pub smask: Option<lopdf::Stream>,
+}
+
+/// Deepest /Parent chain followed to find a page's inherited /Resources.
+const MAX_PAGE_TREE_DEPTH: usize = 64;
+
+/// A page's resources (its own, or inherited from the page tree), as a dictionary of
+/// its own to change, and the names its /XObject dictionary already uses.
+fn own_resources(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> (lopdf::Dictionary, lopdf::Dictionary) {
+    use lopdf::{Dictionary, Object};
+    let resolve = |o: &Object| -> Option<Dictionary> {
+        match o {
+            Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+            Object::Dictionary(d) => Some(d.clone()),
+            _ => None,
+        }
+    };
+    let mut node = page_id;
+    let mut resources = Dictionary::new();
+    for _ in 0..MAX_PAGE_TREE_DEPTH {
+        let Ok(dict) = doc.get_dictionary(node) else { break };
+        if let Some(r) = dict.get(b"Resources").ok().and_then(resolve) {
+            resources = r;
+            break;
+        }
+        match dict.get(b"Parent") {
+            Ok(Object::Reference(parent)) => node = *parent,
+            _ => break,
+        }
+    }
+    let xobjects = resources.get(b"XObject").ok().and_then(resolve).unwrap_or_default();
+    (resources, xobjects)
 }
 
 #[derive(Debug)]
@@ -779,14 +840,25 @@ pub fn apply_removals(pdf: &[u8], removals: &[PageRemoval]) -> Result<Vec<u8>, R
     let page_ids = doc.get_pages();
 
     let mut failed = Vec::new();
-    let mut replacements = Vec::new();
+    let mut rewritten = Vec::new();
     for r in removals {
         let Some(&page_id) = page_ids.get(&(r.page as u32 + 1)) else {
             failed.push(r.page);
             continue;
         };
-        match page_content(&doc, page_id).map(|c| remove_objects(&c, &r.objects, &r.remove)) {
-            Some(Ok(new)) => replacements.push((page_id, new)),
+        // New pictures get names the page's /XObject dictionary does not use yet.
+        let (resources, mut xobjects) = own_resources(&doc, page_id);
+        let mut names = Vec::new();
+        let mut swaps = Vec::new();
+        for (k, rep) in r.replace.iter().enumerate() {
+            let name = (k..).map(|n| format!("NQImg{n}")).find(|n| !xobjects.has(n.as_bytes())).unwrap();
+            xobjects.set(name.as_bytes().to_vec(), Object::Null);
+            let [a, b, c, d, e, f] = rep.cm;
+            swaps.push((rep.index, format!("q {a} {b} {c} {d} {e} {f} cm /{name} Do Q").into_bytes()));
+            names.push(name);
+        }
+        match page_content(&doc, page_id).map(|c| rewrite_objects(&c, &r.objects, &r.remove, &swaps)) {
+            Some(Ok(new)) => rewritten.push((page_id, new, resources, xobjects, names, r)),
             _ => failed.push(r.page),
         }
     }
@@ -794,7 +866,22 @@ pub fn apply_removals(pdf: &[u8], removals: &[PageRemoval]) -> Result<Vec<u8>, R
         return Err(RemovalError::Pages(failed));
     }
 
-    for (page_id, new) in replacements {
+    for (page_id, new, mut resources, mut xobjects, names, r) in rewritten {
+        if !r.replace.is_empty() {
+            for (name, rep) in names.iter().zip(&r.replace) {
+                let mut image = rep.image.clone();
+                if let Some(mask) = &rep.smask {
+                    let mask_id = doc.add_object(mask.clone());
+                    image.dict.set("SMask", Object::Reference(mask_id));
+                }
+                let id = doc.add_object(image);
+                xobjects.set(name.as_bytes().to_vec(), Object::Reference(id));
+            }
+            // The page gets resources of its own: they may be shared with other pages
+            // or inherited, and only this page changes.
+            resources.set("XObject", Object::Dictionary(xobjects));
+            doc.get_dictionary_mut(page_id).map_err(doc_err)?.set("Resources", Object::Dictionary(resources));
+        }
         let mut stream = Stream::new(Dictionary::new(), new);
         let _ = stream.compress();
         let id = doc.add_object(stream);

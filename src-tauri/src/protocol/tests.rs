@@ -22,6 +22,7 @@ fn block() -> TextBlock {
         indent: 0.0,
         h_scale: 1.0,
         continues: false,
+        source: None,
     }
 }
 
@@ -34,7 +35,7 @@ fn watermark() -> Watermark {
 }
 
 fn layout_args() -> LayoutArgs {
-    LayoutArgs { text: "Hello world".into(), font: font(), size: 12.0, width: Some(200.0), indent: 0.0, h_scale: 1.0 }
+    LayoutArgs { text: "Hello world".into(), font: font(), size: 12.0, width: Some(200.0), indent: 0.0, h_scale: 1.0, source: None }
 }
 
 // ---------- PageEdits ----------
@@ -197,6 +198,42 @@ fn layout_args_validate() {
     assert_eq!(a.validate(), Err("Font family name is too long".into()));
 }
 
+fn layout_source(doc_id: DocId, page_index: i32) -> LayoutSource {
+    LayoutSource { doc_id, page_index, font: SourceFont { object: 3, font: font() } }
+}
+
+#[test]
+fn layout_source_validates_and_serializes_flat() {
+    assert!(LayoutArgs { source: Some(layout_source(1, 0)), ..layout_args() }.validate().is_ok());
+    assert_eq!(
+        LayoutArgs { source: Some(layout_source(1, -1)), ..layout_args() }.validate(),
+        Err("Layout settings are out of range".into())
+    );
+    let long = LayoutSource { font: SourceFont { object: 0, font: FontSpec { family: "F".repeat(257), ..font() } }, ..layout_source(1, 0) };
+    assert!(LayoutArgs { source: Some(long), ..layout_args() }.validate().is_err());
+    // The UI sends { docId, pageIndex, object, font }.
+    let v = serde_json::to_value(layout_source(2, 4)).unwrap();
+    assert_eq!(v, json!({ "docId": 2, "pageIndex": 4, "object": 3, "font": serde_json::to_value(font()).unwrap() }));
+    let back: LayoutArgs = serde_json::from_value(json!({
+        "text": "a", "font": font(), "size": 12.0, "width": null,
+        "source": { "docId": 2, "pageIndex": 4, "object": 3, "font": font() }
+    }))
+    .unwrap();
+    assert_eq!(back.source, Some(layout_source(2, 4)));
+    // Without a source, nothing is sent.
+    assert!(serde_json::to_value(layout_args()).unwrap().get("source").is_none());
+}
+
+#[test]
+fn block_source_font_is_validated() {
+    let with = |f: FontSpec| TextBlock { source: Some(SourceFont { object: 1, font: f }), ..block() };
+    assert!(edits_with(with(font())).validate().is_ok());
+    assert!(edits_with(with(FontSpec { family: "F".repeat(257), ..font() })).validate().is_err());
+    let v = serde_json::to_value(with(font())).unwrap();
+    assert_eq!(v["source"], json!({ "object": 1, "font": serde_json::to_value(font()).unwrap() }));
+    assert!(serde_json::to_value(block()).unwrap().get("source").is_none());
+}
+
 // ---------- Request::doc_ids ----------
 
 fn page(doc_id: DocId) -> OutputPage {
@@ -209,6 +246,8 @@ fn doc_ids_per_request() {
     assert!(Request::OpenShared { doc_id: 3, handle: 1, len: 1, password: None, turns: false }.doc_ids().is_empty());
     assert!(Request::Close { doc_id: 3 }.doc_ids().is_empty());
     assert!(Request::Layout(layout_args()).doc_ids().is_empty());
+    // Measured in a page's own font: that document must be loaded.
+    assert_eq!(Request::Layout(LayoutArgs { source: Some(layout_source(7, 0)), ..layout_args() }).doc_ids(), [7]);
     let render = Request::Render {
         doc_id: 4,
         page_index: 0,
@@ -587,6 +626,7 @@ fn results_serialize_with_ts_field_names() {
         indent: 0.0,
         h_scale: 1.0,
         mixed_styles: false,
+        source_object: Some(0),
     };
     let loose = LooseText {
         object_index: 5,
@@ -596,7 +636,7 @@ fn results_serialize_with_ts_field_names() {
         transparent: false,
         watermark_mark: true,
     };
-    let page = PageText { width: 612.0, height: 792.0, paragraphs: vec![para], loose: vec![loose] };
+    let page = PageText { width: 612.0, height: 792.0, paragraphs: vec![para], loose: vec![loose], images: vec![], equations: vec![] };
     let v = serde_json::to_value(&page).unwrap();
     let p = v["paragraphs"][0].as_object().unwrap();
     let mut keys: Vec<&str> = p.keys().map(|k| k.as_str()).collect();
@@ -605,7 +645,7 @@ fn results_serialize_with_ts_field_names() {
         keys,
         [
             "align", "bounds", "color", "firstBaseline", "font", "hScale", "id", "indent", "lineCount",
-            "lineHeight", "mixedStyles", "objectIndices", "size", "sourceFont", "text", "wrap"
+            "lineHeight", "mixedStyles", "objectIndices", "size", "sourceFont", "sourceObject", "text", "wrap"
         ]
     );
     assert_eq!(v["paragraphs"][0]["align"], "center");
@@ -992,4 +1032,79 @@ fn listed_fields_are_checked() {
     }
     let many = PageFields { page_index: 0, fields: vec![listed_field(); MAX_FIELDS_PER_PAGE + 1], more: 0 };
     assert!(many.validate().is_err());
+}
+
+// ---------- Equation ----------
+
+fn equation() -> Equation {
+    Equation {
+        id: "eq1".into(),
+        latex: r"\frac{a}{b}".into(),
+        x: 72.0,
+        y: 100.0,
+        size: 12.0,
+        color: [0, 0, 0],
+        width: 2.0,
+        height: 1.5,
+        cmds: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 2.0, 1.0, 1.0, 0.5, 1.5, 0.0, 1.0, 3.0, 4.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 3.0],
+    }
+}
+
+#[test]
+fn equations_validate() {
+    assert!(equation().validate().is_ok());
+    let edits = PageEdits { equations: vec![equation()], ..Default::default() };
+    assert!(edits.validate().is_ok());
+    assert!(!edits.page_is_unchanged());
+    let bad = [
+        Equation { id: "x".repeat(129), ..equation() },
+        Equation { latex: "a".repeat(MAX_LATEX_CHARS + 1), ..equation() },
+        Equation { size: 0.5, ..equation() },
+        Equation { size: f32::NAN, ..equation() },
+        Equation { x: 1e9, ..equation() },
+        Equation { width: -1.0, ..equation() },
+        Equation { cmds: vec![5.0], ..equation() },
+        Equation { cmds: vec![0.0, 1.0], ..equation() },
+        Equation { cmds: vec![1.0, f32::INFINITY, 0.0], ..equation() },
+        Equation { cmds: vec![1.0, 2000.0, 0.0], ..equation() },
+        Equation { cmds: vec![3.0; MAX_EQUATION_NUMBERS + 1], ..equation() },
+        Equation { cmds: vec![4.0; MAX_EQUATION_PARTS], ..equation() },
+    ];
+    for e in bad {
+        assert!(e.validate().is_err(), "{:?}", (e.id.len(), e.size, e.cmds.len()));
+        assert!(PageEdits { equations: vec![e], ..Default::default() }.validate().is_err());
+    }
+    let many = PageEdits { equations: vec![equation(); MAX_EQUATIONS_PER_PAGE + 1], ..Default::default() };
+    assert_eq!(many.validate(), Err("Too many equations on one page".into()));
+    // The UI's names.
+    let v = serde_json::to_value(equation()).unwrap();
+    assert!(v.get("cmds").is_some() && v.get("latex").is_some() && v.get("width").is_some());
+}
+
+#[test]
+fn replaced_images_validate() {
+    let r = |index, image| ImageReplace { index, image };
+    let ok = PageEdits { replaced_images: vec![r(1, 9), r(2, 9)], ..Default::default() };
+    assert!(ok.validate().is_ok());
+    assert!(!ok.page_is_unchanged());
+    let twice = PageEdits { replaced_images: vec![r(1, 9), r(1, 10)], ..Default::default() };
+    assert!(twice.validate().is_err());
+    let removed = PageEdits { replaced_images: vec![r(1, 9)], removed_objects: vec![1], ..Default::default() };
+    assert!(removed.validate().is_err());
+    let many = PageEdits { replaced_images: (0..=MAX_REPLACED_IMAGES as u32).map(|i| r(i, 1)).collect(), ..Default::default() };
+    assert!(many.validate().is_err());
+    // Requests name the pictures they need, each once.
+    let edits = Some(PageEdits { replaced_images: vec![r(1, 9), r(2, 4), r(3, 9)], ..Default::default() });
+    let render = Request::Render { doc_id: 1, page_index: 0, width: 10, format: ImageFormat::Png, rotation: 0, edits: edits.clone(), watermark: None };
+    assert_eq!(render.image_ids(), [4, 9]);
+    let save = Request::Save {
+        pages: vec![OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits }, OutputPage { doc_id: 1, page_index: 1, rotation: 0, edits: None }],
+        watermark: None,
+        sanitize: false,
+        encrypt: None,
+        compress: None,
+    };
+    assert_eq!(save.image_ids(), [4, 9]);
+    assert!(Request::Extract { doc_id: 1, page_index: 0 }.image_ids().is_empty());
+    assert!(Request::LoadImage { id: 3 }.doc_ids().is_empty());
 }

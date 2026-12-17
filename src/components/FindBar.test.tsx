@@ -55,6 +55,11 @@ describe("FindBar", () => {
     // The field's × empties it.
     await userEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(p.onQuery).toHaveBeenLastCalledWith("");
+    // An input method's Enter and Esc are its own.
+    fireEvent.keyDown(box(), { key: "Enter", isComposing: true });
+    fireEvent.keyDown(box(), { key: "Escape", keyCode: 229 });
+    expect(p.onNext).toHaveBeenCalledTimes(1);
+    expect(p.onClose).not.toHaveBeenCalled();
     fireEvent.keyDown(box(), { key: "Escape" });
     expect(p.onClose).toHaveBeenCalledTimes(1);
   });

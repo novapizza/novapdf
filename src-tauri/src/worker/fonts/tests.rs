@@ -162,9 +162,9 @@ mod more_tests {
     #[test]
     fn resolve_display_maps_standard_aliases() {
         let mut fonts = Fonts::new();
-        let f = fonts.resolve_display(&spec("ArialMT", true, true), 0);
+        let f = fonts.resolve_display(&spec("ArialMT", true, true), 0, "");
         assert_eq!(f, spec("Helvetica", true, true));
-        let f = fonts.resolve_display(&spec("Courier New", false, false), 0);
+        let f = fonts.resolve_display(&spec("Courier New", false, false), 0, "");
         assert_eq!(f.family, "Courier");
         assert!(fonts.db.is_none());
     }
@@ -173,16 +173,34 @@ mod more_tests {
     fn resolve_display_falls_back_by_flags_for_unknown_fonts() {
         let mut fonts = Fonts::new();
         let unknown = spec("NoSuchFontFamilyXyz", true, false);
-        assert_eq!(fonts.resolve_display(&unknown, 1).family, "Courier");
-        assert_eq!(fonts.resolve_display(&unknown, 2).family, "Times");
-        assert_eq!(fonts.resolve_display(&unknown, 0), spec("Helvetica", true, false), "style is kept");
+        assert_eq!(fonts.resolve_display(&unknown, 1, "").family, "Courier");
+        assert_eq!(fonts.resolve_display(&unknown, 2, "").family, "Times");
+        assert_eq!(fonts.resolve_display(&unknown, 0, ""), spec("Helvetica", true, false), "style is kept");
         assert!(!fonts.has_family("NoSuchFontFamilyXyz"));
     }
 
     #[test]
-    fn covers_rejects_unparseable_data() {
-        assert!(!covers(b"not a font", "a"));
-        assert!(!covers(&[], ""));
+    fn covered_is_zero_for_unparseable_data() {
+        assert_eq!(covered(b"not a font", "a"), 0);
+        assert_eq!(covered(&[], ""), 0);
+    }
+
+    #[test]
+    fn source_for_prefers_the_font_with_most_characters() {
+        let mut fonts = Fonts::new();
+        // Hangul with a Han character few fonts have: a Korean font rather than
+        // Helvetica, which has none of it.
+        if fonts.has_family("Malgun Gothic") {
+            match fonts.source_for(&spec("Malgun Gothic", false, false), "한국어 편집 龘").unwrap() {
+                FontSource::TrueType { .. } => {}
+                FontSource::Standard(name) => panic!("expected an installed font, got {name}"),
+            }
+        }
+        // Mostly Latin text with one character no font has: the standard font.
+        match fonts.source_for(&spec("Helvetica", false, false), "Plain text \u{10FFFD}").unwrap() {
+            FontSource::Standard(name) => assert_eq!(name, "Helvetica"),
+            FontSource::TrueType { .. } => {}
+        }
     }
 
     /// A minimal TrueType file: the tables ttf-parser requires, plus an OS/2
@@ -242,6 +260,157 @@ mod more_tests {
         assert!(!embeddable(&tiny_font(b"OTTO", Some(0))));
         assert!(!embeddable(b"not a font at all"));
         assert!(!embeddable(&[0, 1, 0, 0]));
+    }
+
+    #[test]
+    fn guess_keeps_hyphenated_family_names() {
+        assert_eq!(guess_from_pdf("MS-Mincho", 400, 0, 0).family, "MS Mincho");
+        assert_eq!(guess_from_pdf("ABCDEF+MS-PGothic", 400, 0, 0).family, "MS PGothic");
+        let f = guess_from_pdf("ABCDEF+SimSun,Bold", 400, 0, 0);
+        // Split like other camel-case names; the installed-font lookup ignores spacing.
+        assert_eq!(f.family, "Sim Sun");
+        assert!(f.bold);
+        assert_eq!(guess_from_pdf("HeiseiMin-W3", 400, 0, 0).family, "Heisei Min");
+        assert_eq!(guess_from_pdf("STSong-Light", 400, 0, 0).family, "STSong");
+        assert_eq!(guess_from_pdf("Times-Roman", 400, 0, 0).family, "Times");
+        assert_eq!(guess_from_pdf("Univers-55", 400, 0, 0).family, "Univers");
+    }
+
+    #[test]
+    fn style_names() {
+        for s in ["Bold", "BoldItalicMT", "Roman", "W3", "55", "", "Light", "it", "PSMT"] {
+            assert!(is_style_name(s), "{s}");
+        }
+        for s in ["Mincho", "PGothic", "Gothic", "Song"] {
+            assert!(!is_style_name(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn script_of_cjk_text() {
+        assert_eq!(cjk_script("Hello", "SimSun"), None);
+        assert_eq!(cjk_script("", ""), None);
+        assert_eq!(cjk_script("中文", ""), Some(Cjk::SimplifiedChinese));
+        assert_eq!(cjk_script("中文", "SimSun"), Some(Cjk::SimplifiedChinese));
+        // Kana and Hangul decide whatever the font.
+        assert_eq!(cjk_script("ひらがな", "SimSun"), Some(Cjk::Japanese));
+        assert_eq!(cjk_script("한국어", "MS Mincho"), Some(Cjk::Korean));
+        // Han alone: the original font's name decides.
+        assert_eq!(cjk_script("東京", "MS Mincho"), Some(Cjk::Japanese));
+        assert_eq!(cjk_script("東京", "KozMinPr6N"), Some(Cjk::Japanese));
+        assert_eq!(cjk_script("漢字", "Malgun Gothic"), Some(Cjk::Korean));
+        assert_eq!(cjk_script("繁體", "PMingLiU"), Some(Cjk::TraditionalChinese));
+        assert_eq!(cjk_script("繁體", "Microsoft JhengHei"), Some(Cjk::TraditionalChinese));
+        // Full-width punctuation alone is CJK too.
+        assert_eq!(cjk_script("（）", ""), Some(Cjk::SimplifiedChinese));
+    }
+
+    #[test]
+    fn serif_hints() {
+        assert!(serif_hint("MS Mincho"));
+        assert!(serif_hint("SimSun"));
+        assert!(serif_hint("PMingLiU"));
+        assert!(!serif_hint("Microsoft YaHei"));
+        assert!(!serif_hint("MS Gothic"));
+    }
+
+    #[test]
+    fn every_script_has_sans_and_serif_families() {
+        for s in Cjk::ALL {
+            assert!(!s.families(false).is_empty() && !s.families(true).is_empty(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn is_cjk_characters() {
+        for c in ['中', 'あ', 'カ', '한', '。', '「', '（', '々', '\u{20000}'] {
+            assert!(is_cjk(c), "{c}");
+        }
+        for c in ['a', 'é', ' ', '1', '—'] {
+            assert!(!is_cjk(c), "{c}");
+        }
+    }
+
+    /// A font collection holding `faces`, laid out as a real `.ttc`: the header, an
+    /// offset per face, then each face's table directory and tables.
+    fn collection(faces: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"ttcf".to_vec();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        let mut at = 12 + 4 * faces.len();
+        for f in faces {
+            out.extend_from_slice(&(at as u32).to_be_bytes());
+            at += f.len();
+        }
+        for f in faces {
+            // Table offsets in a collection are from the start of the file.
+            let base = out.len();
+            let mut f = f.clone();
+            let tables = u16::from_be_bytes([f[4], f[5]]) as usize;
+            for k in 0..tables {
+                let o = 12 + 16 * k + 8;
+                let off = u32::from_be_bytes([f[o], f[o + 1], f[o + 2], f[o + 3]]) as usize + base;
+                f[o..o + 4].copy_from_slice(&(off as u32).to_be_bytes());
+            }
+            out.extend_from_slice(&f);
+        }
+        out
+    }
+
+    #[test]
+    fn face_file_cuts_one_face_out_of_a_collection() {
+        let a = tiny_font(TRUETYPE, Some(0));
+        let b = tiny_font(TRUETYPE, Some(0x0002));
+        let ttc = collection(&[a.clone(), b.clone()]);
+        let first = face_file(&ttc, 0).expect("face 0");
+        let second = face_file(&ttc, 1).expect("face 1");
+        assert!(embeddable(&first), "a standalone TrueType file, embeddable");
+        assert!(!embeddable(&second), "face 1 keeps its own (restricted) license");
+        let face = ttf_parser::Face::parse(&first, 0).expect("parses");
+        assert_eq!(face.units_per_em(), 1000);
+        assert!(face_file(&ttc, 2).is_none(), "no such face");
+    }
+
+    #[test]
+    fn face_file_of_a_plain_font_is_the_file() {
+        let a = tiny_font(TRUETYPE, None);
+        assert_eq!(face_file(&a, 0).as_deref(), Some(a.as_slice()));
+        assert!(face_file(&a, 1).is_none());
+        assert!(face_file(b"ttc", 0).is_none());
+    }
+
+    #[test]
+    fn face_file_rejects_damaged_collections() {
+        let ttc = collection(&[tiny_font(TRUETYPE, None)]);
+        // Cut off inside the tables.
+        assert!(face_file(&ttc[..ttc.len() - 10], 0).is_none());
+        // An offset table that points past the end.
+        let mut bad = ttc.clone();
+        bad[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(face_file(&bad, 0).is_none());
+        assert!(face_file(&ttc[..14], 0).is_none());
+    }
+
+    #[test]
+    fn resolve_display_finds_installed_names_ignoring_spacing() {
+        let mut fonts = Fonts::new();
+        let Some(name) = fonts.db().faces().filter_map(|f| f.families.first()).map(|(n, _)| n.clone()).find(|n| n.contains(' ') && std_family_for(n).is_none()) else {
+            return; // no font with a space in its name installed
+        };
+        let squashed: String = name.chars().filter(|c| *c != ' ').collect();
+        assert_eq!(fonts.resolve_display(&spec(&squashed, false, false), 0, "").family, name);
+    }
+
+    #[test]
+    fn resolve_display_picks_an_installed_cjk_font_for_cjk_text() {
+        let mut fonts = Fonts::new();
+        let f = fonts.resolve_display(&spec("NoSuchCjkFontXyz", false, false), 0, "中文");
+        let installed = Cjk::ALL.iter().flat_map(|s| s.families(false).iter().chain(s.families(true))).any(|n| fonts.has_family(n));
+        if installed {
+            assert_ne!(f.family, "Helvetica", "a CJK family, not Helvetica");
+        } else {
+            assert_eq!(f.family, "Helvetica");
+        }
     }
 
     #[test]

@@ -400,6 +400,63 @@ fn a_closed_document_is_forgotten() {
     let _ = w.child.kill();
 }
 
+fn tiny_png() -> Vec<u8> {
+    use image::ImageEncoder;
+    let px = [255u8, 0, 0, 255].repeat(4);
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out).write_image(&px, 2, 2, image::ExtendedColorType::Rgba8).unwrap();
+    out
+}
+
+/// Pictures are decoded in the worker: a file that is not one is refused, and a
+/// request naming a picture the worker does not have fails with the error the host
+/// retries on, rather than drawing without it.
+#[test]
+fn worker_loads_pictures_and_says_when_one_is_missing() {
+    let mut w = Worker::start();
+    assert!(w.err(json!({"op": "loadImage", "id": 1}), b"GIF89a....").contains("PNG or JPEG"));
+    let mut broken = tiny_png();
+    broken.truncate(30);
+    assert!(w.err(json!({"op": "loadImage", "id": 1}), &broken).contains("could not be read"));
+
+    w.ok(json!({"op": "open", "docId": 3}), &sample_pdf());
+    let render = |image: u32| {
+        json!({"op": "render", "docId": 3, "pageIndex": 0, "width": 100, "format": "png",
+               "edits": {"removedObjects": [], "removedAnnots": [], "blocks": [],
+                         "replacedImages": [{"index": 0, "image": image}]},
+               "watermark": null})
+    };
+    assert_eq!(w.err(render(7), &[]), novapdf_lib::protocol::IMAGE_NOT_LOADED);
+    w.ok(json!({"op": "loadImage", "id": 7}), &tiny_png());
+    // Loaded: the render runs (object 0 is text here, so nothing is swapped).
+    let (_, png) = w.ok(render(7), &[]);
+    assert!(png.starts_with(b"\x89PNG"));
+    let _ = w.child.kill();
+}
+
+/// Layout in a page's own font: the document is used read-only, through a copy of
+/// the page, and must be open; a bad page or object falls back or fails cleanly.
+#[test]
+fn layout_measures_in_a_font_of_the_page() {
+    let mut w = Worker::start();
+    w.ok(json!({"op": "open", "docId": 5}), &sample_pdf());
+    let (text, _) = w.ok(json!({"op": "extract", "docId": 5, "pageIndex": 0}), &[]);
+    let para = text["paragraphs"].as_array().unwrap().iter().find(|p| p["text"] == "Hello worker").unwrap().clone();
+    let object = para["sourceObject"].as_u64().expect("one font: a source object");
+    let layout = |object: u64, page: i64, doc: u64| {
+        json!({"op": "layout", "text": "Hello worker Hello worker", "font": para["font"], "size": 12, "width": 80,
+               "source": {"docId": doc, "pageIndex": page, "object": object, "font": para["font"]}})
+    };
+    let (own, _) = w.ok(layout(object, 0, 5), &[]);
+    assert!(own["lineStarts"].as_array().unwrap().len() >= 2, "{own}");
+    // An object that is not there: measured with the installed font instead.
+    let (other, _) = w.ok(layout(9999, 0, 5), &[]);
+    assert!(!other["lineStarts"].as_array().unwrap().is_empty());
+    assert!(!w.err(layout(object, 7, 5), &[]).is_empty(), "no such page");
+    assert_eq!(w.err(layout(object, 0, 6), &[]), "Document is not open");
+    let _ = w.child.kill();
+}
+
 /// The worker reads installed fonts after it has sandboxed itself: text outside
 /// WinAnsi needs a TrueType font from the system, embedded in the saved file. If the
 /// sandbox blocked the font folders, the worker would fall back to a standard font
