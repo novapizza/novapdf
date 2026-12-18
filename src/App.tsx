@@ -14,7 +14,7 @@ import {
   initialHistory,
   pagesFromDoc,
 } from "./state/workspace";
-import { type Tab, activeTab, initialTabs, isDirty, neighbourTab, referencedDocs, tabsReducer } from "./state/tabs";
+import { type Tab, activeTab, initialTabs, isDirty, neighbourTab, referencedDocs, referencedImages, tabsReducer } from "./state/tabs";
 import { PageGrid } from "./components/PageGrid";
 import { DocumentView, type ViewAction, type ViewRequest, type ViewState } from "./components/DocumentView";
 import { type AnnotStyle, DEFAULT_ANNOT_STYLE } from "./components/AnnotationLayer";
@@ -358,6 +358,10 @@ export default function App() {
     (gone: Tab[], kept: Tab[], alsoKeep: number[] = []) => {
       const keep = referencedDocs(kept);
       for (const d of alsoKeep) keep.add(d);
+      // Picked pictures no remaining tab uses, not even through undo.
+      const keepImages = referencedImages(kept);
+      const images = [...referencedImages(gone)].filter((i) => !keepImages.has(i));
+      if (images.length) void api.releaseImages(images).catch(() => {});
       const release = [...referencedDocs(gone)].filter((d) => !keep.has(d));
       if (!release.length) return;
       const closing = release.map((d) => {

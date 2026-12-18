@@ -35,6 +35,8 @@ a bump also updates the hashes.
 | Pages | Thumbnails, multi-select (Ctrl/Shift, or drag a rectangle over empty space; a click on empty space deselects), drag to reorder, rotate (R / Shift+R), delete, merge more PDFs into the current tab, or with nothing open combine several into one new tab (*Merge PDFs*, Ctrl+Shift+O), undo/redo |
 | Edit text | In *Edit* (the top bar's Read \| Edit \| Organize switch; files open in Read), with the *Pointer* (V) a paragraph shows the text cursor; click it to edit it inline, also on a page you turned. Drag over text to select it. Lines are grouped into paragraphs (columns and tables are kept apart). The edited paragraph is re-typeset with wrapping and alignment |
 | Add text | *Add text* (T) places text boxes with font, size, colour, bold/italic, alignment, line height and wrap width. Drag to move |
+| Equations | *Equation* (E) in Edit: click the page and type LaTeX (TeX with the AMS packages); a live preview shows the result and any mistake in the LaTeX. *Insert* draws it as vector shapes (MathJax's glyph outlines, one path object per glyph or rule), tagged with its LaTeX, so NovaQuire opens it as LaTeX again after saving. Click an equation to edit it, drag to move it. An equation Word or LaTeX drew opens with LaTeX rebuilt from where its characters sit (fractions, sums and their limits, scripts, roots, accents, brackets, words), with a note to check it; *Update* replaces it on its own baseline. Simple equations come back exact; matrices, `cases` and aligned lines come back roughly, to fix in the editor. Word's script-size letters and stretched brackets, which its PDFs map to no character, are read through the installed Cambria Math. Characters outside MathJax's TeX fonts (CJK inside `\text{}`, say) can't be drawn and are refused. MathJax loads the first time the editor opens |
+| Pictures | In Edit, a click with the Pointer on a picture (not on text over it) picks it. *Replace picture…* swaps it for a PNG or JPEG (up to 25 MB, 40 megapixels): the new one keeps the old one's place, box and drawing order, fitted inside the box with its shape kept and the rest left clear. *Delete* (or the Delete key) removes it. The picked file is read in the host, decoded and re-encoded in the sandboxed worker (JPEG when opaque, Flate with a soft mask otherwise); its original bytes never go into the PDF. Pictures inside Form XObjects can't be picked |
 | Comments | In *Read*, with the comment tools: highlight text, add sticky notes, draw with a pen 1, 2 or 4 pt wide at 30, 60 or 100% opacity; with the Pointer, select and copy text and open comments. Notes and drawings can be dragged, or nudged with the arrow keys (Shift for 10 pt), also when they sit on a text object such as a watermark; Tab reaches every comment and Enter opens it. A highlight that carries a comment shows a small badge. Comments already in the file open in a card where their text can be edited in place or deleted (with their popup and replies). The *Marks* tab lists every comment in the document. Written as real PDF annotations (`/Annots`), never into the page content. In Edit, the Pointer still opens and moves comments but adds none; while Add text is picked, comments show dimmed |
 | Forms | A PDF form (AcroForm) shows its fields with their values, in renders, thumbnails and prints. With the Pointer, in Read or Edit, click a field to fill it in: text (one line or several), check boxes, radio buttons, dropdowns and lists. Tab moves between fields; typing into a field is one undo step. A save writes the values and keeps the file a form, so it can be filled in again here or in another app |
 | Outline | The *Outline* tab shows the file's bookmarks as a tree, collapsed where the file says. Clicking one goes to its page and the spot on it; the entry for the section being read is marked. Bookmarks follow pages that were moved, and are greyed out for pages that were removed. With merged files, each file's outline is listed under its name |
@@ -79,12 +81,22 @@ edit model (JSON)           restart, doc bytes kept in RAM   stdin/   edit.rs   
   thumbnail workers, 3 min for worker 0). The UI keeps separate render-cache budgets for
   thumbnails (96 MB) and page views (128 MB), and all thumbnails share one
   IntersectionObserver.
-* **Fonts.** Embedded PDF fonts are not reused: they are usually subsets and may not be
-  re-embeddable. New text uses a standard-14 font when the family matches and the text is
-  WinAnsi (nothing embedded). Otherwise it uses an installed TrueType font that covers every
-  character; Vietnamese, for example, takes this path. Saving cuts that font down to the
-  glyphs the pages use (unless its license forbids subsetting), so one line of text adds
-  tens of kilobytes rather than the whole font file.
+* **Fonts.** An edited paragraph that is in one font keeps that font from the file while it
+  has every character typed: each character is written into a probe and must read back the
+  same and draw a real glyph (an embedded font is usually a subset, missing what the document
+  never used). Otherwise, and for new text boxes, text uses a standard-14 font when the family
+  matches and the text is WinAnsi (nothing embedded), or an installed TrueType font that covers
+  every character; Vietnamese and CJK take this path. Font collections (`.ttc`, how most CJK
+  system fonts ship) are cut down to the one face used. CJK text gets a font for its script
+  (kana: Japanese, Hangul: Korean, Han alone: the original font's name decides, else
+  Simplified Chinese), and when no installed font has every character, the one with the most.
+  CFF-based fonts (`.otf`, many Noto CJK installs) cannot be embedded. Saving cuts the font
+  down to the glyphs the pages use (unless its license forbids subsetting), so one line of text
+  adds tens of kilobytes rather than the whole font file.
+* **CJK text.** No space is added where CJK characters meet across a gap or a line break;
+  lines wrap between any two CJK characters, never before closing punctuation or after
+  opening brackets; justified CJK lines spread the extra width between characters. Keys that
+  belong to an input method (Enter, Esc while composing) are left to it.
 
 ## Security model
 
@@ -203,7 +215,7 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
 |---|---|---|
 | Electron + PDFium WASM | Tauri 2 + native PDFium | ~20 MB vs ~150 MB, no WASM heap limit, and OS-level sandboxing of the parser |
 | Strip text, render the background to canvas, overlay HTML, export via `printToPDF` | Edit the PDF itself with PDFium page objects | `printToPDF` would rasterise every page and drop links, forms, bookmarks and metadata |
-| Reuse extracted embedded fonts in `FontFace` | Standard-14 or installed TrueType | Subset/CFF/Type1 fonts can't render newly typed characters or be re-embedded |
+| Reuse extracted embedded fonts in `FontFace` | The file's font in the PDF when it has every character typed, else standard-14 or installed TrueType | A subset lacks characters the document never used, and CFF/Type1 fonts can't be embedded again; the PDF keeps referring to the font it already has, so nothing is re-embedded |
 | TipTap/Lexical rich text | Plain text per paragraph with block-level style | Smaller attack surface; per-run styling is a possible next step |
 
 ## Developer notes

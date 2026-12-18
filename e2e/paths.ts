@@ -17,6 +17,9 @@ export const FIXTURES = {
   outlined: join(FIXTURE_DIR, "outlined.pdf"),
   protected: join(FIXTURE_DIR, "protected.pdf"),
   photo: join(FIXTURE_DIR, "photo.pdf"),
+  redPng: join(FIXTURE_DIR, "red.png"),
   letter: join(FIXTURE_DIR, "letter.docx"),
   form: join(FIXTURE_DIR, "form.pdf"),
+  /** Only where Cambria Math is installed (Windows). */
+  math: join(FIXTURE_DIR, "math.pdf"),
 };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Tabs, activeTab, initialTabs, isDirty, neighbourTab, referencedDocs, tabsReducer } from "./tabs";
+import { type Tabs, activeTab, initialTabs, isDirty, neighbourTab, referencedDocs, referencedImages, tabsReducer } from "./tabs";
 import { doc, page } from "../test/fixtures";
 
 const openAll = (...docIds: number[]): Tabs =>
@@ -130,6 +130,17 @@ describe("tabs", () => {
     expect(neighbourTab(s, 1)).toBe(s.tabs[0].id);
     expect(neighbourTab(s, -1)).toBe(s.tabs[1].id);
     expect(neighbourTab(initialTabs, 1)).toBeNull();
+  });
+
+  it("referencedImages includes pictures only reachable through undo or redo", () => {
+    let s = openAll(1, 2);
+    const id = s.tabs[0].id;
+    const pageId = s.tabs[0].history.present.pages[0].id;
+    const edits = { removedObjects: [], removedAnnots: [], blocks: [], replacedImages: [{ index: 0, image: 41 }] };
+    s = tabsReducer(s, { type: "edit", id, action: { type: "setEdits", updates: [{ id: pageId, edits }] } });
+    s = tabsReducer(s, { type: "edit", id, action: { type: "undo" } });
+    expect(referencedImages(s.tabs)).toEqual(new Set([41]));
+    expect(referencedImages([s.tabs[1]])).toEqual(new Set());
   });
 
   it("referencedDocs includes documents only reachable through undo or redo", () => {

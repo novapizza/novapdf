@@ -44,6 +44,8 @@ export interface App {
   pick(paths: string[]): void;
   /** Sets the folder the next Home folder dialog returns (null: the user cancels). */
   pickFolder(dir: string | null): void;
+  /** Sets the picture the next Replace picture… dialog returns (null: the user cancels). */
+  pickImage(path: string | null): void;
   close(): Promise<void>;
 }
 
@@ -84,12 +86,15 @@ export async function launchApp(opts: AppOptions = {}): Promise<App> {
   writeFileSync(pickFile, "");
   const folderFile = join(profile, "folder.txt");
   writeFileSync(folderFile, "");
+  const imageFile = join(profile, "image.txt");
+  writeFileSync(imageFile, "");
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     NOVAPDF_DEV_OPEN: (opts.grants ?? []).join(";"),
     NOVAPDF_DEV_SAVE_TO: opts.saveTo ?? "",
     NOVAPDF_DEV_PICK: pickFile,
     NOVAPDF_DEV_PICK_FOLDER: folderFile,
+    NOVAPDF_DEV_PICK_IMAGE: imageFile,
     NOVAPDF_DEV_MULTI_INSTANCE: opts.singleInstance ? "" : "1",
     NOVAPDF_DEV_DATA_DIR: opts.dataDir ?? profile,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
@@ -138,6 +143,9 @@ export async function launchApp(opts: AppOptions = {}): Promise<App> {
       },
       pickFolder(dir) {
         writeFileSync(folderFile, dir ?? "");
+      },
+      pickImage(path) {
+        writeFileSync(imageFile, path ?? "");
       },
     };
   } catch (e) {

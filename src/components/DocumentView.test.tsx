@@ -508,6 +508,73 @@ describe("DocumentView: Read and Edit", () => {
     expect(editor()).toHaveValue("Bottom of page one");
   });
 
+  describe("pictures", () => {
+    // Page 1: a picture alone at (300, 100), and one under the paragraph (x 72–372,
+    // y 690–720).
+    const PICS = [
+      { objectIndex: 7, bounds: { x: 50, y: 650, width: 400, height: 120 }, rotated: false },
+      { objectIndex: 8, bounds: { x: 300, y: 100, width: 200, height: 100 }, rotated: false },
+    ];
+    const text = () => [{ ...TEXT[0], images: PICS }, TEXT[1]];
+    const callout = () => document.querySelector<HTMLElement>(".text-callout");
+    const capture = () => surface(1).querySelector<HTMLElement>('[data-testid="annot-capture"]')!;
+    const clickAt = (x: number, y: number) => {
+      const scale = parseFloat(surface(1).style.width) / 612;
+      fireEvent.pointerDown(capture(), { button: 0, clientX: x * scale, clientY: y * scale, pointerId: 1 });
+      fireEvent.pointerUp(capture(), { pointerId: 1 });
+    };
+    const ready = async () => {
+      await paraOverlay(1);
+      await waitFor(() => expect(tauriMock.calls("text_chars").length).toBeGreaterThan(0));
+    };
+
+    it("a click on a picture picks it; text over a picture still opens", async () => {
+      setup({ text: text() });
+      await ready();
+      expect(surface(1).querySelector(".ov-image")).toBeNull();
+      clickAt(400, 150);
+      expect(surface(1).querySelectorAll(".ov-image")).toHaveLength(1);
+      expect(within(callout()!).getByRole("heading", { name: "Picture" })).toBeInTheDocument();
+      // On the paragraph drawn over picture 7: the paragraph opens, not the picture.
+      clickAt(200, 705);
+      expect(editor()).toHaveValue("Bottom of page one");
+    });
+
+    it("Replace swaps it for a picked picture, once per picture; cancelling changes nothing", async () => {
+      const { edits } = setup({ text: text() });
+      await ready();
+      clickAt(400, 150);
+      let next: number | null = 41;
+      tauriMock.handle("pick_image", () => next);
+      await userEvent.click(within(callout()!).getByRole("button", { name: "Replace picture…" }));
+      await waitFor(() => expect(edits(0).replacedImages).toEqual([{ index: 8, image: 41 }]));
+      expect(within(callout()!).getByText("Picture (replaced)")).toBeInTheDocument();
+      next = 42;
+      await userEvent.click(within(callout()!).getByRole("button", { name: "Replace picture…" }));
+      await waitFor(() => expect(edits(0).replacedImages).toEqual([{ index: 8, image: 42 }]));
+      next = null;
+      await userEvent.click(within(callout()!).getByRole("button", { name: "Replace picture…" }));
+      expect(edits(0).replacedImages).toEqual([{ index: 8, image: 42 }]);
+      // Deleting it drops the replacement too.
+      press({ key: "Delete" });
+      expect(edits(0).removedObjects).toContain(8);
+      expect(edits(0).replacedImages).toBeUndefined();
+      expect(surface(1).querySelector(".ov-image")).toBeNull();
+    });
+
+    it("a picture that can't be used says so", async () => {
+      const { edits } = setup({ text: text() });
+      await ready();
+      clickAt(400, 150);
+      tauriMock.handle("pick_image", () => {
+        throw new Error("This file isn't a PNG or JPEG picture.");
+      });
+      await userEvent.click(within(callout()!).getByRole("button", { name: "Replace picture…" }));
+      await waitFor(() => expect(toastText()).toContain("Couldn't use that picture"));
+      expect(edits(0).replacedImages).toBeUndefined();
+    });
+  });
+
   it("Pointer: text boxes stay above the text layer, so they can be picked and dragged", async () => {
     setup({ edits: { 0: { ...EMPTY_EDITS, blocks: [block("b1", { x: 100, baseline: 200 })] } } });
     await waitFor(() => expect(surface(1).querySelector(".ov-block")).not.toBeNull());
@@ -709,6 +776,16 @@ describe("DocumentView: the text callout, the side panel and Restore page", () =
     expect(edits(0).blocks).toEqual([expect.objectContaining({ text: "Bottom of page one", font: expect.objectContaining({ bold: true }) })]);
   });
 
+  it("Esc and Ctrl+Enter that belong to an input method leave the typing box open", async () => {
+    setup();
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.keyDown(editor(), { key: "Escape", isComposing: true });
+    fireEvent.keyDown(editor(), { key: "Enter", ctrlKey: true, keyCode: 229 });
+    expect(document.querySelector(".inline-editor")).not.toBeNull();
+    fireEvent.keyDown(editor(), { key: "Escape" });
+    expect(document.querySelector(".inline-editor")).toBeNull();
+  });
+
   it("a picked paragraph (typing ended unchanged) shows its callout; a change opens it for typing", async () => {
     const { edits } = setup();
     fireEvent.click(await paraOverlay(1));
@@ -728,6 +805,135 @@ describe("DocumentView: the text callout, the side panel and Restore page", () =
     await userEvent.type(editor(), "Hi");
     fireEvent.blur(editor());
     expect(edits(0).blocks).toEqual([expect.objectContaining({ text: "Hi", font: expect.objectContaining({ italic: true }) })]);
+  });
+
+  describe("equations", () => {
+    const latexBox = () => screen.getByRole("textbox", { name: "LaTeX" });
+    const insert = () => screen.getByRole("button", { name: /^(Insert|Update)$/ });
+    /** Types LaTeX and waits for the preview (MathJax typesets it for real). */
+    const typeLatex = async (latex: string) => {
+      fireEvent.change(latexBox(), { target: { value: latex } });
+      await waitFor(() => expect(screen.getByRole("img", { name: "Preview" })).toBeInTheDocument(), { timeout: 10_000 });
+    };
+
+    it("the Equation tool opens the editor where the page is clicked and inserts it there", async () => {
+      const { edits } = setup({ tool: "equation" });
+      expect(surface(1)).toHaveClass("cursor-add");
+      fireEvent.click(surface(1), { clientX: 200, clientY: 300 });
+      expect(latexBox()).toHaveFocus();
+      expect(insert()).toBeDisabled();
+      await typeLatex("\\frac{a}{b}");
+      expect(insert()).toBeEnabled();
+      await userEvent.click(insert());
+      const [eq] = edits(0).equations!;
+      expect(eq).toMatchObject({ latex: "\\frac{a}{b}", size: 14, color: [0, 0, 0] });
+      expect(eq.cmds.length).toBeGreaterThan(10);
+      expect(eq.width).toBeGreaterThan(0);
+      expect(latexBox).toThrow();
+      expect(surface(1).querySelectorAll(".ov-eq")).toHaveLength(1);
+    }, 20_000);
+
+    it("a mistake in the LaTeX is shown and nothing can be inserted; Esc cancels", async () => {
+      const { edits } = setup({ tool: "equation" });
+      fireEvent.click(surface(1), { clientX: 200, clientY: 300 });
+      fireEvent.change(latexBox(), { target: { value: "\\frac{1}{" } });
+      expect(await screen.findByRole("alert", {}, { timeout: 10_000 })).toHaveTextContent("Missing close brace");
+      expect(insert()).toBeDisabled();
+      fireEvent.keyDown(latexBox(), { key: "Escape" });
+      expect(latexBox).toThrow();
+      expect(edits(0).equations).toBeUndefined();
+    }, 20_000);
+
+    it("a click on an added equation edits it in place; a drag moves it; Delete removes it", async () => {
+      const eq = { id: "eq-1", latex: "x", x: 100, y: 100, size: 20, color: [0, 0, 0] as [number, number, number], width: 1, height: 1, cmds: [0, 0, 0, 1, 1, 0, 3] };
+      const { edits } = setup({ edits: { 0: { ...EMPTY_EDITS, equations: [eq] } } });
+      const box = () => surface(1).querySelector<HTMLElement>(".ov-eq")!;
+      await waitFor(() => expect(box()).not.toBeNull());
+      fireEvent.pointerDown(box(), { button: 0, clientX: 0, clientY: 0, pointerId: 1 });
+      fireEvent.pointerUp(box(), { pointerId: 1 });
+      expect(latexBox()).toHaveValue("x");
+      await typeLatex("y^2");
+      await userEvent.click(insert());
+      expect(edits(0).equations).toEqual([expect.objectContaining({ id: "eq-1", latex: "y^2", x: 100, y: 100, size: 20 })]);
+      // A drag moves it.
+      const scale = parseFloat(surface(1).style.width) / 612;
+      fireEvent.pointerDown(box(), { button: 0, clientX: 0, clientY: 0, pointerId: 1 });
+      fireEvent.pointerMove(box(), { clientX: 50 * scale, clientY: 10 * scale, pointerId: 1 });
+      fireEvent.pointerUp(box(), { pointerId: 1 });
+      expect(edits(0).equations![0].x).toBeCloseTo(150, 0);
+      expect(edits(0).equations![0].y).toBeCloseTo(110, 0);
+      expect(latexBox).toThrow();
+      press({ key: "Delete" });
+      expect(edits(0).equations).toEqual([]);
+    }, 20_000);
+
+    it("an equation in the file opens with its LaTeX; updating it replaces its objects", async () => {
+      const fileEq = { objectIndices: [30, 31], bounds: { x: 300, y: 400, width: 40, height: 20 }, latex: "x^2", size: 18, color: [0, 0, 255] as [number, number, number] };
+      const text = [{ ...TEXT[0], equations: [fileEq] }, TEXT[1]];
+      const { edits } = setup({ text });
+      const box = await waitFor(() => {
+        const el = surface(1).querySelector<HTMLElement>(".ov-eq");
+        if (!el) throw new Error("no equation yet");
+        return el;
+      });
+      fireEvent.click(box);
+      expect(latexBox()).toHaveValue("x^2");
+      await typeLatex("x^3");
+      await userEvent.click(screen.getByRole("button", { name: "Update" }));
+      expect(edits(0).removedObjects).toEqual(expect.arrayContaining([30, 31]));
+      expect(edits(0).equations).toEqual([expect.objectContaining({ latex: "x^3", x: 300, y: 400, size: 18, color: [0, 0, 255] })]);
+      // The one in the file is gone from the page's overlays; the new one shows.
+      expect(surface(1).querySelectorAll(".ov-eq")).toHaveLength(1);
+    }, 20_000);
+
+    it("an equation Word drew opens with its rebuilt LaTeX and a note; updating it keeps its baseline", async () => {
+      const fileEq = {
+        objectIndices: [40, 41, 42],
+        bounds: { x: 300, y: 400, width: 60, height: 20 },
+        latex: "x^2",
+        size: 10,
+        color: [0, 0, 0] as [number, number, number],
+        rebuilt: true,
+        baseline: 415,
+      };
+      const { edits } = setup({ text: [{ ...TEXT[0], equations: [fileEq] }, TEXT[1]] });
+      await waitFor(() => expect(surface(1).querySelector(".ov-eq")).not.toBeNull());
+      fireEvent.click(surface(1).querySelector(".ov-eq")!);
+      expect(latexBox()).toHaveValue("x^2");
+      expect(screen.getByText(/Read from the page/)).toBeInTheDocument();
+      await typeLatex("x^3");
+      await userEvent.click(screen.getByRole("button", { name: "Update" }));
+      expect(edits(0).removedObjects).toEqual(expect.arrayContaining([40, 41, 42]));
+      const [eq] = edits(0).equations!;
+      // The new one's baseline (its top plus its typeset baseline) is the old one's.
+      expect(eq.x).toBe(300);
+      expect(eq.y).toBeLessThan(415);
+      expect(eq.y).toBeGreaterThan(400);
+    }, 20_000);
+
+    it("an equation NovaQuire added shows no note", async () => {
+      const fileEq = { objectIndices: [30], bounds: { x: 300, y: 400, width: 40, height: 20 }, latex: "x", size: 18, color: [0, 0, 0] as [number, number, number] };
+      setup({ text: [{ ...TEXT[0], equations: [fileEq] }, TEXT[1]] });
+      await waitFor(() => expect(surface(1).querySelector(".ov-eq")).not.toBeNull());
+      fireEvent.click(surface(1).querySelector(".ov-eq")!);
+      expect(screen.queryByText(/Read from the page/)).toBeNull();
+    });
+
+    it("an equation in the file can be deleted from its editor", async () => {
+      const fileEq = { objectIndices: [30], bounds: { x: 300, y: 400, width: 40, height: 20 }, latex: "x", size: 18, color: [0, 0, 0] as [number, number, number] };
+      const { edits } = setup({ text: [{ ...TEXT[0], equations: [fileEq] }, TEXT[1]] });
+      await waitFor(() => expect(surface(1).querySelector(".ov-eq")).not.toBeNull());
+      fireEvent.click(surface(1).querySelector(".ov-eq")!);
+      await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+      expect(edits(0).removedObjects).toContain(30);
+      expect(latexBox).toThrow();
+    });
+
+    it("E picks the Equation tool", () => {
+      const s = setup();
+      press({ key: "e" });
+      expect(s.tool.current).toBe("equation");
+    });
   });
 
   it("Link to next page while typing: unchanged text starts the pick, changed text is saved instead", async () => {
@@ -886,6 +1092,28 @@ describe("DocumentView: editing text", () => {
     // Fits with room to spare: the pill goes.
     await waitFor(() => expect(document.querySelector(".line-budget")).toBeNull());
     expect(editor().style.transform).toMatch(/scaleX\(0\.9/);
+  });
+
+  it("a paragraph in one font keeps it: the block names its source, and its lines are measured in it", async () => {
+    const text = TEXT.map((t, i) =>
+      i === 0 ? { ...t, paragraphs: t.paragraphs.map((p) => ({ ...p, sourceObject: 11 })) } : t,
+    );
+    const { edits } = setup({ text });
+    fireEvent.click(await paraOverlay(1));
+    await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+    const font = text[0].paragraphs[0].font;
+    const args = tauriMock.calls("layout_text").at(-1)!.args as { source?: unknown };
+    expect(args.source).toEqual({ object: 11, font, docId: expect.any(Number), pageIndex: 0 });
+    fireEvent.change(editor(), { target: { value: "Bottom of page 1" } });
+    fireEvent.blur(editor());
+    expect(edits(0).blocks[0].source).toEqual({ object: 11, font });
+  });
+
+  it("a paragraph in mixed fonts has no source: its lines are measured in the installed font", async () => {
+    setup();
+    fireEvent.click(await paraOverlay(1));
+    await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+    expect((tauriMock.calls("layout_text").at(-1)!.args as { source?: unknown }).source).toBeUndefined();
   });
 
   it("the line pill shows only once the text overlaps what's below", async () => {

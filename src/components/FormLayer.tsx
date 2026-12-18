@@ -14,6 +14,7 @@ import {
 import { rotationTransform } from "../lib/textSelect";
 import type { FieldInfo, PageEdits, Rotation } from "../lib/types";
 import type { PageItem } from "../state/workspace";
+import { composing } from "../lib/keys";
 
 interface Props {
   page: PageItem;
@@ -179,6 +180,7 @@ function Field(props: {
     props.onFill({ text: e.target.value });
   // Esc, and Enter in a one-line field, leave the field; what was typed stays.
   const onKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (composing(e)) return;
     if (e.key === "Escape" || (e.key === "Enter" && !f.multiline)) e.currentTarget.blur();
   };
   const maxLength = f.maxLen ?? undefined;

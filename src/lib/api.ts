@@ -14,6 +14,7 @@ import type {
   PageEdits,
   PageText,
   Rotation,
+  SourceFont,
   TextChars,
   UpdateStatus,
   Watermark,
@@ -142,10 +143,17 @@ export const api = {
     width: number | null;
     indent?: number;
     hScale?: number;
+    /** Measure in this page's font, as a block with `source` is drawn. */
+    source?: SourceFont & { docId: DocId; pageIndex: number };
   }) =>
     invoke<LayoutResult>("layout_text", { args }),
 
   listFonts: () => invoke<string[]>("list_fonts"),
+
+  /** Asks for a picture to replace one with; its id, or null when nothing was picked. */
+  pickImage: () => invoke<number | null>("pick_image"),
+  /** Forgets picked pictures no document uses any more. */
+  releaseImages: (ids: number[]) => invoke<void>("release_images", { ids }),
 
   checkUpdate: () => invoke<UpdateStatus>("check_update"),
   /** Downloads the update the last check found; it installs when the app quits. */

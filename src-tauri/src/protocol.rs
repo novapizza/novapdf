@@ -80,6 +80,21 @@ pub struct TextBlock {
     /// The text continues in another box, so the last line is justified too.
     #[serde(default)]
     pub continues: bool,
+    /// The original text this block replaces: its own font is kept when it has every
+    /// character of the new text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceFont>,
+}
+
+/// A font of the page to write new text with, instead of an installed one.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceFont {
+    /// A text object on the original page drawn in that font.
+    pub object: u32,
+    /// The paragraph's font as the app showed it. A block whose font was changed from
+    /// this is drawn with the installed font it now names.
+    pub font: FontSpec,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -158,7 +173,112 @@ pub struct PageEdits {
     /// Values filled into form fields already in the file.
     #[serde(default)]
     pub fields: Vec<FieldEdit>,
+    /// Pictures of the page replaced by pictures the user picked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced_images: Vec<ImageReplace>,
+    /// Equations written in LaTeX, drawn as vector shapes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equations: Vec<Equation>,
 }
+
+/// An equation added in the app. The UI typesets the LaTeX (MathJax) into outlines;
+/// the worker draws them as path objects and keeps the LaTeX with them (a marked
+/// content tag), so the equation can be edited as LaTeX again. Geometry is in
+/// display space; the outlines are in ems (multiples of `size`) from the top-left.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Equation {
+    pub id: String,
+    pub latex: String,
+    /// Top-left corner of the equation's box.
+    pub x: f32,
+    pub y: f32,
+    /// Font size, in points: one em.
+    pub size: f32,
+    pub color: [u8; 3],
+    /// The box, in ems.
+    pub width: f32,
+    pub height: f32,
+    /// The outlines: 0 x y moves, 1 x y draws a line, 2 x1 y1 x2 y2 x y a curve, 3
+    /// closes the shape, 4 starts the next part (a glyph or rule: each is its own
+    /// path object, so overlapping parts never cancel each other out).
+    pub cmds: Vec<f32>,
+}
+
+/// Longest LaTeX source of one equation.
+pub const MAX_LATEX_CHARS: usize = 4096;
+/// Most numbers in one equation's outlines, and parts.
+pub const MAX_EQUATION_NUMBERS: usize = 200_000;
+pub const MAX_EQUATION_PARTS: usize = 5000;
+/// Most equations added on one page.
+pub const MAX_EQUATIONS_PER_PAGE: usize = 100;
+
+impl Equation {
+    pub fn validate(&self) -> Result<(), String> {
+        let bad = |m: &str| Err(format!("Equation {m}"));
+        if self.id.len() > 128 {
+            return bad("id is too long");
+        }
+        if self.latex.chars().count() > MAX_LATEX_CHARS {
+            return bad("is too long");
+        }
+        if !coord_ok(self.x) || !coord_ok(self.y) || !finite_in(self.size, 1.0, 400.0) {
+            return bad("has invalid geometry");
+        }
+        if !finite_in(self.width, 0.0, 1000.0) || !finite_in(self.height, 0.0, 1000.0) {
+            return bad("has invalid geometry");
+        }
+        if self.cmds.len() > MAX_EQUATION_NUMBERS {
+            return bad("is too large");
+        }
+        let (mut i, mut parts) = (0, 1);
+        while i < self.cmds.len() {
+            let n = match self.cmds[i] {
+                op if op == 0.0 || op == 1.0 => 2,
+                op if op == 2.0 => 6,
+                op if op == 3.0 => 0,
+                op if op == 4.0 => {
+                    parts += 1;
+                    0
+                }
+                _ => return bad("has an unknown drawing command"),
+            };
+            let args = self.cmds.get(i + 1..i + 1 + n).ok_or("Equation drawing is cut short")?;
+            if args.iter().any(|v| !finite_in(*v, -1000.0, 1000.0)) {
+                return bad("has invalid geometry");
+            }
+            i += 1 + n;
+        }
+        if parts > MAX_EQUATION_PARTS {
+            return bad("is too large");
+        }
+        Ok(())
+    }
+}
+
+/// A picture of the page swapped for one the user picked. The new picture keeps the
+/// old one's place, box and drawing order, and is fitted inside the box.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageReplace {
+    /// Index of the image object on the original page.
+    pub index: u32,
+    /// The picture, as the host holds it (`Request::LoadImage`).
+    pub image: u32,
+}
+
+/// Largest picture file the user may pick to replace one on a page.
+pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+/// The error a worker gives for a request naming a picture it does not have (any
+/// more): the host sends the picture again and retries.
+pub const IMAGE_NOT_LOADED: &str = "A picked picture is no longer loaded.";
+/// Most picture bytes the host keeps for the pictures the user picked.
+pub const MAX_HELD_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Most pictures replaced on one page.
+pub const MAX_REPLACED_IMAGES: usize = 200;
+/// Most pictures listed for one page.
+pub const MAX_LISTED_IMAGES: usize = 2000;
 
 impl PageEdits {
     pub fn is_empty(&self) -> bool {
@@ -167,7 +287,9 @@ impl PageEdits {
 
     /// Nothing but form fields is changed: the page can be drawn or copied as it is.
     pub fn page_is_unchanged(&self) -> bool {
-        self.removed_objects.is_empty()
+        self.equations.is_empty()
+            && self.replaced_images.is_empty()
+            && self.removed_objects.is_empty()
             && self.removed_annots.is_empty()
             && self.blocks.is_empty()
             && self.changed_annots.is_empty()
@@ -272,7 +394,7 @@ fn is_zero(v: &i32) -> bool {
     *v == 0
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Rect {
     pub x: f32,
@@ -307,6 +429,10 @@ pub struct Paragraph {
     pub h_scale: f32,
     /// True when it mixes fonts/sizes/colors that an edit will unify.
     pub mixed_styles: bool,
+    /// A text object of the paragraph whose font an edit keeps (see `SourceFont`):
+    /// set when the whole paragraph is in one font.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_object: Option<u32>,
 }
 
 /// A text object that is not part of an editable paragraph (rotated, invisible,
@@ -329,6 +455,47 @@ pub struct PageText {
     pub height: f32,
     pub paragraphs: Vec<Paragraph>,
     pub loose: Vec<LooseText>,
+    /// Pictures that are page objects (not inside a Form XObject), at most
+    /// `MAX_LISTED_IMAGES`.
+    #[serde(default)]
+    pub images: Vec<ImageInfo>,
+    /// Equations NovaQuire drew, with their LaTeX.
+    #[serde(default)]
+    pub equations: Vec<EquationInfo>,
+}
+
+/// An equation in the file: one NovaQuire added, with its LaTeX, or one Word or
+/// LaTeX drew, with LaTeX rebuilt from where its characters sit (`rebuilt`). The
+/// objects that draw it are removed when it is edited or deleted.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EquationInfo {
+    pub object_indices: Vec<u32>,
+    /// The box it was typeset in, in display space.
+    pub bounds: Rect,
+    pub latex: String,
+    pub size: f32,
+    pub color: [u8; 3],
+    /// For a rebuilt equation: its main baseline (display space), where an edit
+    /// puts the new one's baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<f32>,
+    /// The LaTeX was rebuilt from the page, a best guess for the user to check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebuilt: bool,
+}
+
+/// A picture on the page, which Edit can replace or delete.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageInfo {
+    /// Index of the image object on the page, as `removedObjects` and
+    /// `ImageReplace` use.
+    pub object_index: u32,
+    /// Its box in display space.
+    pub bounds: Rect,
+    /// Drawn turned off the page's axes.
+    pub rotated: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -686,6 +853,11 @@ pub enum Request {
     },
     /// Line breaks for text drawn with the given style (no document needed).
     Layout(LayoutArgs),
+    /// Payload: a picture file (PNG or JPEG) the user picked, to replace pictures on
+    /// pages with (`ImageReplace::image`). The worker decodes it within limits and
+    /// keeps a few; the host sends it again to a worker that lost it.
+    #[serde(rename_all = "camelCase")]
+    LoadImage { id: u32 },
     /// Payload: a Word (.docx) file. Replies with a `Converted` and the PDF bytes.
     ConvertDocx,
 }
@@ -729,6 +901,19 @@ pub struct LayoutArgs {
     pub indent: f32,
     #[serde(default = "one")]
     pub h_scale: f32,
+    /// Measure with this page's font, as a block with `source` is drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<LayoutSource>,
+}
+
+/// Where the font of a `SourceFont` is: a page of an open document.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutSource {
+    pub doc_id: DocId,
+    pub page_index: i32,
+    #[serde(flatten)]
+    pub font: SourceFont,
 }
 
 impl LayoutArgs {
@@ -742,6 +927,12 @@ impl LayoutArgs {
             || !finite_in(self.h_scale, 0.5, 2.0)
         {
             return Err("Layout settings are out of range".into());
+        }
+        if let Some(s) = &self.source {
+            if s.page_index < 0 {
+                return Err("Layout settings are out of range".into());
+            }
+            validate_font(&s.font.font)?;
         }
         validate_font(&self.font)
     }
@@ -808,13 +999,28 @@ impl Encrypt {
 
 impl Request {
     /// Documents that must be loaded in the worker before this request runs.
+    /// Pictures that must be loaded in the worker before this request runs.
+    pub fn image_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = match self {
+            Request::Render { edits: Some(e), .. } => e.replaced_images.iter().map(|r| r.image).collect(),
+            Request::Save { pages, .. } => {
+                pages.iter().flat_map(|p| p.edits.iter().flat_map(|e| e.replaced_images.iter().map(|r| r.image))).collect()
+            }
+            _ => Vec::new(),
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     pub fn doc_ids(&self) -> Vec<DocId> {
         match self {
             Request::Open { .. }
             | Request::OpenShared { .. }
             | Request::Close { .. }
-            | Request::Layout(_)
-            | Request::ConvertDocx => vec![],
+            | Request::ConvertDocx
+            | Request::LoadImage { .. } => vec![],
+            Request::Layout(args) => args.source.iter().map(|s| s.doc_id).collect(),
             Request::Render { doc_id, .. }
             | Request::Extract { doc_id, .. }
             | Request::FindWatermarks { doc_id, .. }
@@ -950,6 +1156,9 @@ impl PageEdits {
                 return Err("Text block has invalid geometry".into());
             }
             validate_font(&b.font)?;
+            if let Some(s) = &b.source {
+                validate_font(&s.font)?;
+            }
         }
         if self.annotations.len() > MAX_ANNOTS_PER_PAGE || self.changed_annots.len() > MAX_ANNOTS_PER_PAGE {
             return Err("Too many comments on one page".into());
@@ -965,6 +1174,21 @@ impl PageEdits {
                 return Err("Comment has invalid geometry".into());
             }
             validate_pdf_date(&c.date)?;
+        }
+        if self.equations.len() > MAX_EQUATIONS_PER_PAGE {
+            return Err("Too many equations on one page".into());
+        }
+        for e in &self.equations {
+            e.validate()?;
+        }
+        if self.replaced_images.len() > MAX_REPLACED_IMAGES {
+            return Err("Too many pictures replaced on one page".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for r in &self.replaced_images {
+            if !seen.insert(r.index) || self.removed_objects.contains(&r.index) {
+                return Err("A picture is replaced twice, or replaced and removed".into());
+            }
         }
         if self.fields.len() > MAX_FIELDS_PER_PAGE {
             return Err("Too many form fields on one page".into());

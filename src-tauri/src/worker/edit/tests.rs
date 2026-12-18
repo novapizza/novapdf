@@ -246,3 +246,72 @@ mod more_tests {
         assert!(rgba_to_rgb(Vec::new()).is_empty());
     }
 }
+
+// ---------- CJK line breaking ----------
+
+#[test]
+fn break_tokens_splits_after_spaces_and_between_cjk_characters() {
+    assert_eq!(break_tokens("the quick  fox"), ["the ", "quick  ", "fox"]);
+    assert_eq!(break_tokens("中文文本"), ["中", "文", "文", "本"]);
+    assert_eq!(break_tokens("中文PDF编辑"), ["中", "文", "PDF", "编", "辑"]);
+    assert_eq!(break_tokens(""), [""]);
+    assert_eq!(break_tokens("  "), ["  "]);
+}
+
+#[test]
+fn break_tokens_keeps_closing_marks_off_the_start_of_a_line() {
+    // 。 and 」 stay with the character before them; 「 stays with the one after it.
+    assert_eq!(break_tokens("字。好"), ["字。", "好"]);
+    assert_eq!(break_tokens("说「好」吧"), ["说", "「好」", "吧"]);
+    assert_eq!(break_tokens("ちょっと"), ["ちょっ", "と"]);
+}
+
+#[test]
+fn wraps_cjk_text_without_spaces() {
+    let lines = layout("中文文本可以换行。好", Some(4.0), 0.0, &mut mono);
+    let texts: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, ["中文文本", "可以换", "行。好"]);
+    // Offsets are byte offsets into the input, so the UI can map them back.
+    let text = "中文文本可以换行。好";
+    assert_eq!(line_starts_in_chars(text, &lines), [0, 4, 7]);
+}
+
+#[test]
+fn reads_back_compares_characters_and_spacing() {
+    assert!(reads_back("Việt Nam", "Việt Nam"));
+    // A font's space may read back as a no-break space.
+    assert!(reads_back("Việt Nam", "Việt\u{a0}Nam"));
+    assert!(reads_back("中文", "中文"));
+    assert!(!reads_back("Việt Nam", "ViệtNam"), "the space is missing");
+    assert!(!reads_back("QZ", "Q"), "a character is missing");
+    assert!(!reads_back("QZ", "QX"));
+    assert!(reads_back("", ""));
+}
+
+// ---------- equations ----------
+
+#[test]
+fn equation_parts_split_at_the_part_command_only() {
+    // A coordinate of 4.0 is a number, not the part command.
+    let cmds = [0.0, 4.0, 4.0, 1.0, 1.0, 4.0, 3.0, 4.0, 0.0, 0.0, 0.0, 2.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0];
+    let parts = equation_parts(&cmds);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0], vec![(0, &[4.0, 4.0][..]), (1, &[1.0, 4.0][..]), (3, &[][..])]);
+    assert_eq!(parts[1][1], (2, &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0][..]));
+    // Cut short: what is complete.
+    assert_eq!(equation_parts(&[0.0, 1.0, 2.0, 1.0, 5.0])[0], vec![(0, &[1.0, 2.0][..])]);
+    assert_eq!(equation_parts(&[]), vec![Vec::new()]);
+}
+
+#[test]
+fn latex_round_trips_through_its_ascii_form() {
+    for latex in [r"\frac{a}{b}", r"x^2 % a comment", "\\text{café} ∑", "", "100%"] {
+        let enc = encode_latex(latex);
+        assert!(enc.bytes().all(|b| b.is_ascii() && !b.is_ascii_control()), "{enc}");
+        assert_eq!(decode_latex(&enc).as_deref(), Some(latex));
+    }
+    assert_eq!(encode_latex("a%b"), "a%25b");
+    assert_eq!(decode_latex("%2"), None);
+    assert_eq!(decode_latex("%zz"), None);
+    assert_eq!(decode_latex("%FF"), None, "not UTF-8");
+}

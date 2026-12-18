@@ -11,7 +11,7 @@ export type DocMode = "read" | "edit";
  *  text and opens comments; in Edit a click on a paragraph also edits it and
  *  text boxes select and drag. Add text places text boxes; Highlight, Note and
  *  Draw add comments. */
-export type DocTool = "pointer" | "text" | "highlight" | "note" | "ink";
+export type DocTool = "pointer" | "text" | "equation" | "highlight" | "note" | "ink";
 
 type ToolInfo = { key: DocTool; label: string; icon: IconName; tip: string };
 
@@ -25,13 +25,17 @@ export const MODE_TOOLS: Record<DocMode, ToolInfo[]> = {
     { key: "highlight", label: "Highlight", icon: "highlight", tip: "Highlight" },
     { key: "ink", label: "Draw", icon: "draw", tip: "Draw" },
   ],
-  edit: [POINTER, { key: "text", label: "Add text", icon: "text_box", tip: withKey("Add text", "T") }],
+  edit: [
+    POINTER,
+    { key: "text", label: "Add text", icon: "text_box", tip: withKey("Add text", "T") },
+    { key: "equation", label: "Equation", icon: "sigma", tip: withKey("Equation (LaTeX)", "E") },
+  ],
 };
 
 /** The mode a tool belongs to: the Pointer stays in the mode it is picked in. */
 export function modeFor(tool: DocTool, current: DocMode): DocMode {
   if (tool === "pointer") return current;
-  return tool === "text" ? "edit" : "read";
+  return tool === "text" || tool === "equation" ? "edit" : "read";
 }
 
 /** The page's content can be edited: page text loads, text boxes show. */

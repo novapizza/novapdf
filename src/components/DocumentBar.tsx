@@ -8,7 +8,7 @@ import { Segmented } from "./nova/Segmented";
 import { GROUP, GROUP_DIVIDER, GROUP_PART, ICON_BUTTON } from "./nova/button-classes";
 import { type AnnotStyle, SWATCHES, styleSlot } from "./AnnotationLayer";
 import { type DocMode, type DocTool, MODE_TOOLS } from "../lib/tools";
-import { withKey } from "../lib/keys";
+import { withKey, composing } from "../lib/keys";
 
 /* The document's floating bar (design/STYLEGUIDE.md › Document bar; Lumia's
    editor bar): Restore page, Undo and Redo (they never fold), the tool switch
@@ -392,6 +392,7 @@ function BarNumber(props: {
           onBlur={() => setFocused(false)}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
+            if (composing(e)) return;
             if (e.key === "Enter") {
               commit();
               (e.target as HTMLInputElement).blur();

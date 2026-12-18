@@ -17,15 +17,16 @@ use super::annots;
 use super::content;
 use super::forms;
 use super::subset;
-use super::fonts::{FontSource, Fonts};
+use super::image::{self as picture, Picture, Pictures};
+use super::fonts::{FontSource, Fonts, is_cjk};
 use super::pdf::{
     Doc, FPDF_ANNOT_FILEATTACHMENT, FPDF_ANNOT_LINK, FPDF_ANNOT_MOVIE, FPDF_ANNOT_RICHMEDIA,
     FPDF_ANNOT_SCREEN, FPDF_ANNOT_SOUND, FPDF_ANNOT_THREED, FPDF_FONT_TRUETYPE, FontCache, Lib,
-    PDFACTION_GOTO, PDFACTION_URI, Page, Widgets, to_wide,
+    FPDF_BITMAP_BGRA, FPDF_BITMAP_BGRX, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_TEXT, PDFACTION_GOTO, PDFACTION_URI, Page, Widgets, obj_matrix, read_utf16, to_wide,
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
-    Align, DocId, FontSpec, ImageFormat, OutputPage, PageEdits, TextBlock, Watermark,
+    Align, DocId, Equation, FontSpec, ImageFormat, OutputPage, PageEdits, SourceFont, TextBlock, Watermark,
 };
 
 pub const MAX_RENDER_WIDTH: i32 = 4000;
@@ -69,7 +70,7 @@ pub fn layout(
         let mut current = String::new();
         let mut cur_start = hard_start;
         let mut pos = hard_start;
-        for token in hard.split_inclusive(' ') {
+        for token in break_tokens(hard) {
             let candidate = format!("{current}{token}");
             if current.trim().is_empty() || measure(candidate.trim_end()) <= limit(&out) {
                 current = candidate;
@@ -98,6 +99,131 @@ pub fn layout(
         hard_start += hard.len() + 1;
     }
     out
+}
+
+/// Characters a line must not start with: closing brackets and punctuation, small
+/// kana and the prolonged sound mark (the Japanese and Chinese line-breaking rules).
+const NO_BREAK_BEFORE: &str = "、。，．,.:;?!)]}）］｝〕〉》」』】〙〗〟’”｠»ゝゞーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖ々〻‐゠–〜～？！：；・%％‰℃°";
+/// Characters a line must not end with: opening brackets and quotes.
+const NO_BREAK_AFTER: &str = "([{（［｛〔〈《「『【〘〖〝‘“｟«";
+
+/// Splits a line of text where it may wrap: after a run of spaces, and between two
+/// characters when either is CJK (which has no spaces between words), except where
+/// the line-breaking rules above forbid it. Each piece keeps its trailing spaces.
+pub(crate) fn break_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut prev: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        if let Some(p) = prev {
+            let after_space = p == ' ' && c != ' ';
+            let cjk = (is_cjk(p) || is_cjk(c))
+                && p != ' '
+                && c != ' '
+                && !NO_BREAK_BEFORE.contains(c)
+                && !NO_BREAK_AFTER.contains(p);
+            if after_space || cjk {
+                out.push(&s[start..i]);
+                start = i;
+            }
+        }
+        prev = Some(c);
+    }
+    if start < s.len() || out.is_empty() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// An equation's drawing commands (validated) as parts, each a list of
+/// (command, its numbers), split at the command that starts the next part.
+pub(crate) fn equation_parts(cmds: &[f32]) -> Vec<Vec<(i32, &[f32])>> {
+    let mut parts = vec![Vec::new()];
+    let mut i = 0;
+    while i < cmds.len() {
+        let op = cmds[i] as i32;
+        let n = match op {
+            0 | 1 => 2,
+            2 => 6,
+            _ => 0,
+        };
+        let Some(args) = cmds.get(i + 1..i + 1 + n) else { break };
+        if op == 4 {
+            parts.push(Vec::new());
+        } else {
+            parts.last_mut().unwrap().push((op, args));
+        }
+        i += 1 + n;
+    }
+    parts
+}
+
+/// The marked-content tag on the path objects of an equation NovaQuire drew.
+pub const EQUATION_MARK: &str = "NQEquation";
+/// PDFium's nonzero winding fill.
+const FPDF_FILLMODE_WINDING: c_int = 2;
+
+/// LaTeX as kept in a mark: ASCII only (a mark's string is bytes, read back as
+/// PDFDocEncoding), with `%` and anything else percent-encoded as UTF-8.
+pub fn encode_latex(latex: &str) -> String {
+    let mut out = String::with_capacity(latex.len());
+    for byte in latex.bytes() {
+        if byte.is_ascii() && byte != b'%' && !byte.is_ascii_control() {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The inverse of `encode_latex`; `None` when it is not one's output.
+pub fn decode_latex(s: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(s.len());
+    let mut it = s.bytes();
+    while let Some(c) = it.next() {
+        if c == b'%' {
+            let hex = [it.next()?, it.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(c);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Most path segments of a glyph compared: plenty to tell two glyphs apart.
+const MAX_GLYPH_SEGMENTS: i32 = 256;
+
+/// The outline PDFium draws for `c` in `font` (segment types and points), or `None`
+/// when it has none to give (a Type3 font, an unloadable font).
+fn glyph_outline(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, font: FPDF_FONT, c: char) -> Option<Vec<(i32, f32, f32)>> {
+    unsafe {
+        let path = b.FPDFFont_GetGlyphPath(font, c as u32, 1000.0);
+        if path.is_null() {
+            return None;
+        }
+        let n = b.FPDFGlyphPath_CountGlyphSegments(path).clamp(0, MAX_GLYPH_SEGMENTS);
+        Some(
+            (0..n)
+                .map(|i| {
+                    let seg = b.FPDFGlyphPath_GetGlyphPathSegment(path, i);
+                    let (mut x, mut y) = (0f32, 0f32);
+                    b.FPDFPathSegment_GetPoint(seg, &mut x, &mut y);
+                    (b.FPDFPathSegment_GetType(seg), x, y)
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Whether `got`, read back from a probe written with `probe`, is the same text: the
+/// same characters in order, and some space where the probe has one. (PDFium's text
+/// reading may add spacing, and reads a font's space back as a no-break space when
+/// that is what its /ToUnicode says.)
+pub(crate) fn reads_back(probe: &str, got: &str) -> bool {
+    let visible = |s: &str| -> Vec<char> { s.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect() };
+    visible(probe) == visible(got) && (!probe.contains(char::is_whitespace) || got.contains(char::is_whitespace))
 }
 
 /// Line starts of `text` as character (Unicode scalar) offsets, for the UI.
@@ -130,11 +256,19 @@ pub struct Writer<'a, 'l> {
     fonts: &'a mut Fonts,
     /// TrueType files embedded in `doc`, for `subset::subset_checked`.
     embedded: Vec<std::sync::Arc<Vec<u8>>>,
+    /// Pictures that replace pictures of the page (`PageEdits::replaced_images`).
+    pictures: Option<&'a Pictures>,
 }
 
 impl<'a, 'l> Writer<'a, 'l> {
     pub fn new(doc: &'a Doc<'l>, fonts: &'a mut Fonts) -> Self {
-        Self { doc, cache: FontCache::new(doc.lib), fonts, embedded: Vec::new() }
+        Self { doc, cache: FontCache::new(doc.lib), fonts, embedded: Vec::new(), pictures: None }
+    }
+
+    /// The pictures the edits name in `replaced_images`.
+    pub fn with_pictures(mut self, pictures: &'a Pictures) -> Self {
+        self.pictures = Some(pictures);
+        self
     }
 
     /// The TrueType font files this writer embedded, each once.
@@ -243,6 +377,84 @@ impl<'a, 'l> Writer<'a, 'l> {
         Ok(layout(text, width, indent, &mut measure))
     }
 
+    /// Like `measure_lines`, for text drawn in the font of `src` on `page` when it has
+    /// every character (see `source_font`), as `draw_block` draws it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_lines_from(
+        &mut self,
+        page: &Page,
+        src: &SourceFont,
+        text: &str,
+        font: &FontSpec,
+        size: f32,
+        width: Option<f32>,
+        indent: f32,
+        h_scale: f32,
+    ) -> Result<Vec<LaidLine>, String> {
+        let Some(f) = self.source_font(page, src, font, text) else {
+            return self.measure_lines(text, font, size, width, indent, h_scale);
+        };
+        let mut metrics = Metrics::Pdf(f);
+        let mut measure = |s: &str| self.measure(&mut metrics, size, s) * h_scale;
+        Ok(layout(text, width, indent, &mut measure))
+    }
+
+    /// The font of the original text `src` on `page` (a copy of the original page in
+    /// this writer's document), to write `text` with in place of an installed font:
+    /// only while the block still asks for the paragraph's own font, and when that
+    /// font has every character of `text`. A subset embedded in the file often lacks
+    /// characters the document never used, so each character is written into a probe
+    /// text object and must read back the same.
+    fn source_font(&self, page: &Page, src: &SourceFont, font: &FontSpec, text: &str) -> Option<FPDF_FONT> {
+        if src.font != *font || src.object >= page.object_count().max(0) as u32 {
+            return None;
+        }
+        let b = self.doc.lib.b();
+        let obj = page.object(src.object as i32);
+        if obj.is_null() || unsafe { b.FPDFPageObj_GetType(obj) } != FPDF_PAGEOBJ_TEXT {
+            return None;
+        }
+        let f = unsafe { b.FPDFTextObj_GetFont(obj) };
+        if f.is_null() {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let probe: String = text.chars().filter(|c| !c.is_control() && seen.insert(*c)).collect();
+        if probe.trim().is_empty() {
+            return Some(f);
+        }
+        let got = unsafe {
+            let t = b.FPDFPageObj_CreateTextObj(self.doc.h, f, 12.0);
+            if t.is_null() {
+                return None;
+            }
+            let wide = to_wide(&probe);
+            let got = if b.FPDFText_SetText(t, wide.as_ptr()) != 0 {
+                b.FPDFPage_InsertObject(page.h, t);
+                let got = page.text_page().ok().map(|tp| read_utf16(|buf, len| b.FPDFTextObj_GetText(t, tp.h, buf, len)));
+                b.FPDFPage_RemoveObject(page.h, t);
+                got
+            } else {
+                None
+            };
+            b.FPDFPageObj_Destroy(t);
+            got
+        };
+        if !got.is_some_and(|g| reads_back(&probe, &g)) {
+            return None;
+        }
+        // Reading back proves the characters map to codes, not that the font still
+        // has their glyphs: a subset keeps the full /ToUnicode of the font it was cut
+        // from. Each character must draw a glyph, and not the font's .notdef (what a
+        // code with no glyph draws; U+E000, a private-use character, gets it).
+        let notdef = glyph_outline(b, f, '\u{E000}');
+        probe
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .all(|c| glyph_outline(b, f, c).is_some_and(|g| !g.is_empty() && Some(&g) != notdef.as_ref()))
+            .then_some(f)
+    }
+
     /// Natural width of each string when drawn in `font` (no horizontal scaling).
     pub fn text_widths(&mut self, font: &FontSpec, size: f32, texts: &[&str]) -> Result<Vec<f32>, String> {
         let all = texts.concat();
@@ -278,6 +490,41 @@ impl<'a, 'l> Writer<'a, 'l> {
             indices.clear();
         }
         let objs: Vec<FPDF_PAGEOBJECT> = indices.iter().map(|&i| page.object(i as i32)).collect();
+
+        // Pictures replaced in place, in renders and in saves that fall back to PDFium
+        // (other saves swap them in the content bytes, see `content.rs`): the image
+        // object keeps its place in the drawing order and its clipping.
+        let mut replaced: Vec<(FPDF_PAGEOBJECT, std::sync::Arc<Picture>)> = Vec::new();
+        if remove_objects {
+            for r in &edits.replaced_images {
+                let obj = if r.index < count { page.object(r.index as i32) } else { std::ptr::null_mut() };
+                if obj.is_null() || unsafe { b.FPDFPageObj_GetType(obj) } != FPDF_PAGEOBJ_IMAGE {
+                    continue;
+                }
+                let pic = self.pictures.and_then(|p| p.get(&r.image)).ok_or(crate::protocol::IMAGE_NOT_LOADED)?;
+                replaced.push((obj, pic.clone()));
+            }
+        }
+        for (obj, pic) in &replaced {
+            self.replace_image(page, *obj, pic)?;
+        }
+
+        // Blocks are drawn before the objects they replace are removed: a block may
+        // write with the font of one of them (`source_font`), which lives only as long
+        // as some object uses it. Object indices refer to the original page, so every
+        // block's font is found before anything is added.
+        let sources: Vec<Option<FPDF_FONT>> = edits
+            .blocks
+            .iter()
+            .map(|bl| bl.source.as_ref().and_then(|s| self.source_font(page, s, &bl.font, &bl.text)))
+            .collect();
+        for (block, source) in edits.blocks.iter().zip(sources) {
+            self.draw_block(page, &inv, block, source)?;
+        }
+        for eq in &edits.equations {
+            self.draw_equation(page, &inv, eq)?;
+        }
+
         for obj in &objs {
             if !obj.is_null() && unsafe { b.FPDFPage_RemoveObject(page.h, *obj) } != 0 {
                 unsafe { b.FPDFPageObj_Destroy(*obj) };
@@ -295,18 +542,104 @@ impl<'a, 'l> Writer<'a, 'l> {
         // the page content need regenerating.
         annots::add(page, &inv, shown, &edits.annotations)?;
 
-        for block in &edits.blocks {
-            self.draw_block(page, &inv, block)?;
-        }
-        Ok(!objs.is_empty() || !edits.blocks.is_empty())
+        Ok(!objs.is_empty() || !edits.blocks.is_empty() || !replaced.is_empty() || !edits.equations.is_empty())
     }
 
-    fn draw_block(&mut self, page: &Page, inv: &Matrix, block: &TextBlock) -> Result<(), String> {
+    /// Draws an equation: one filled path object per part (glyph or rule), each
+    /// tagged `/NQEquation` with the equation's id; the first part also keeps the
+    /// LaTeX, size and box, so `extract` can offer it for editing again.
+    fn draw_equation(&self, page: &Page, inv: &Matrix, eq: &Equation) -> Result<(), String> {
+        eq.validate()?;
+        let b = self.doc.lib.b();
+        let to_page = |x: f32, y: f32| inv.apply(eq.x + x * eq.size, eq.y + y * eq.size);
+        let (l, bt, r, t) = inv.apply_rect(eq.x, eq.y + eq.height * eq.size, eq.x + eq.width * eq.size, eq.y);
+        let mut first = true;
+        for ops in equation_parts(&eq.cmds) {
+            let Some(&(0, start)) = ops.first() else { continue };
+            unsafe {
+                let (x, y) = to_page(start[0], start[1]);
+                let path = b.FPDFPageObj_CreateNewPath(x, y);
+                if path.is_null() {
+                    return Err("Could not draw the equation".into());
+                }
+                for (op, a) in &ops[1..] {
+                    match op {
+                        0 => {
+                            let (x, y) = to_page(a[0], a[1]);
+                            b.FPDFPath_MoveTo(path, x, y);
+                        }
+                        1 => {
+                            let (x, y) = to_page(a[0], a[1]);
+                            b.FPDFPath_LineTo(path, x, y);
+                        }
+                        2 => {
+                            let (x1, y1) = to_page(a[0], a[1]);
+                            let (x2, y2) = to_page(a[2], a[3]);
+                            let (x3, y3) = to_page(a[4], a[5]);
+                            b.FPDFPath_BezierTo(path, x1, y1, x2, y2, x3, y3);
+                        }
+                        _ => {
+                            b.FPDFPath_Close(path);
+                        }
+                    }
+                }
+                b.FPDFPath_SetDrawMode(path, FPDF_FILLMODE_WINDING, 0);
+                b.FPDFPageObj_SetFillColor(path, eq.color[0] as c_uint, eq.color[1] as c_uint, eq.color[2] as c_uint, 255);
+                let mark = b.FPDFPageObj_AddMark(path, EQUATION_MARK);
+                if !mark.is_null() {
+                    b.FPDFPageObjMark_SetStringParam(self.doc.h, path, mark, "Id", &eq.id);
+                    if first {
+                        b.FPDFPageObjMark_SetStringParam(self.doc.h, path, mark, "Latex", &encode_latex(&eq.latex));
+                        b.FPDFPageObjMark_SetStringParam(self.doc.h, path, mark, "Size", &eq.size.to_string());
+                        b.FPDFPageObjMark_SetStringParam(self.doc.h, path, mark, "Box", &format!("{l} {bt} {r} {t}"));
+                    }
+                }
+                b.FPDFPage_InsertObject(page.h, path);
+            }
+            first = false;
+        }
+        Ok(())
+    }
+
+    /// Puts `pic` into an image object of `page`, fitted inside the object's box.
+    fn replace_image(&self, page: &Page, obj: FPDF_PAGEOBJECT, pic: &Picture) -> Result<(), String> {
+        let b = self.doc.lib.b();
+        let old = obj_matrix(b, obj).ok_or("The picture has no position")?;
+        let format = if pic.opaque { FPDF_BITMAP_BGRX } else { FPDF_BITMAP_BGRA };
+        let mut px = pic.bgra();
+        unsafe {
+            let bmp = b.FPDFBitmap_CreateEx(
+                pic.width as c_int,
+                pic.height as c_int,
+                format,
+                px.as_mut_ptr() as *mut std::ffi::c_void,
+                (pic.width * 4) as c_int,
+            );
+            if bmp.is_null() {
+                return Err("Could not allocate the picture".into());
+            }
+            let mut page_h = page.h;
+            let ok = b.FPDFImageObj_SetBitmap(&mut page_h, 1, obj, bmp);
+            b.FPDFBitmap_Destroy(bmp);
+            if ok == 0 {
+                return Err("Could not replace the picture".into());
+            }
+            let m: FS_MATRIX = picture::fit(&old, pic.width, pic.height).then(&old).into();
+            b.FPDFPageObj_SetMatrix(obj, &m);
+        }
+        Ok(())
+    }
+
+    /// Draws a block, in `source` (a font of the page, see `source_font`) when given.
+    fn draw_block(&mut self, page: &Page, inv: &Matrix, block: &TextBlock, source: Option<FPDF_FONT>) -> Result<(), String> {
         let text = block.text.replace("\r\n", "\n").replace('\r', "\n");
         if text.trim().is_empty() {
             return Ok(());
         }
-        let (font, mut metrics) = self.font_for(&block.font, &text)?;
+        let (font, mut metrics) = match source {
+            Some(f) => (f, Metrics::Pdf(f)),
+            None => self.font_for(&block.font, &text)?,
+        };
         let size = block.size;
         let hs = block.h_scale;
         let line_step = size * block.line_height;
@@ -336,7 +669,12 @@ impl<'a, 'l> Writer<'a, 'l> {
                     && block.width.is_some()
                     && (!last_of_paragraph || (last_line && block.continues));
                 if justify {
-                    let words: Vec<&str> = line.text.split(' ').filter(|w| !w.is_empty()).collect();
+                    // Words, or for CJK text without spaces the pieces it may break
+                    // into, so the extra width goes between characters.
+                    let mut words: Vec<&str> = line.text.split(' ').filter(|w| !w.is_empty()).collect();
+                    if words.len() == 1 && line.text.chars().any(is_cjk) {
+                        words = break_tokens(words[0]);
+                    }
                     if words.len() > 1 {
                         let widths: Vec<f32> = words.iter().map(|w| measure(w)).collect();
                         let gap = (avail - widths.iter().sum::<f32>()) / (words.len() - 1) as f32;
@@ -522,6 +860,7 @@ pub fn render(
     edits: Option<&PageEdits>,
     watermark: Option<&Watermark>,
     fonts: &mut Fonts,
+    pictures: &Pictures,
 ) -> Result<Vec<u8>, String> {
     let quarter = rotation.rem_euclid(360) / 90;
     // Form fields are drawn from the source, or from a copy of it with the new values
@@ -546,7 +885,7 @@ pub fn render(
     scratch.import_pages(src, &[page_index])?;
     let page = scratch.page(0)?;
     {
-        let mut writer = Writer::new(&scratch, fonts);
+        let mut writer = Writer::new(&scratch, fonts).with_pictures(pictures);
         if let Some(e) = edits {
             writer.apply_edits(&page, e)?;
         }
@@ -581,6 +920,7 @@ pub fn save(
     watermark: Option<&Watermark>,
     sanitize: bool,
     fonts: &mut Fonts,
+    pictures: &Pictures,
 ) -> Result<Saved, String> {
     if pages.is_empty() {
         return Err("There are no pages to save.".into());
@@ -607,7 +947,7 @@ pub fn save(
         Saved { bytes, warnings }
     };
     for _ in 0..2 {
-        let Built { bytes, removals, embedded, form } = build(lib, docs, pages, watermark, sanitize, fonts, &fallback)?;
+        let Built { bytes, removals, embedded, form } = build(lib, docs, pages, watermark, sanitize, fonts, pictures, &fallback)?;
         if removals.is_empty() {
             return Ok(finish(bytes, &embedded, &fallback, &form));
         }
@@ -638,6 +978,27 @@ fn fallback_warnings(pages: &HashSet<usize>) -> Vec<String> {
     vec![format!("NovaQuire rebuilt {what} {}. Check the layout.", list.join(", "))]
 }
 
+/// The pictures replaced on `page` (a copy of the original page), for the save's
+/// pass over the content bytes: each new picture as image streams, and where it goes
+/// inside the old one's box.
+fn replacements(page: &Page, e: &PageEdits, pictures: &Pictures) -> Result<Vec<content::Replacement>, String> {
+    let b = page.b();
+    let count = page.object_count().max(0) as u32;
+    let mut out = Vec::new();
+    for r in &e.replaced_images {
+        let obj = if r.index < count { page.object(r.index as i32) } else { std::ptr::null_mut() };
+        if obj.is_null() || unsafe { b.FPDFPageObj_GetType(obj) } != FPDF_PAGEOBJ_IMAGE {
+            continue;
+        }
+        let pic = pictures.get(&r.image).ok_or(crate::protocol::IMAGE_NOT_LOADED)?;
+        let old = obj_matrix(b, obj).ok_or("The picture has no position")?;
+        let fit = picture::fit(&old, pic.width, pic.height);
+        let (image, smask) = pic.pdf_streams()?;
+        out.push(content::Replacement { index: r.index, cm: [fit.a, fit.b, fit.c, fit.d, fit.e, fit.f], image, smask });
+    }
+    Ok(out)
+}
+
 /// Builds the output with PDFium. Objects to remove stay in place (except on
 /// `pdfium_removal` pages); they are returned for `content::apply_removals`.
 #[allow(clippy::too_many_arguments)]
@@ -648,6 +1009,7 @@ fn build<'d>(
     watermark: Option<&Watermark>,
     sanitize: bool,
     fonts: &mut Fonts,
+    pictures: &Pictures,
     pdfium_removal: &HashSet<usize>,
 ) -> Result<Built<'d>, String> {
     // Form values are filled into a second copy of each source, and its pages are
@@ -699,7 +1061,7 @@ fn build<'d>(
     let mut removals = Vec::new();
     let embedded;
     {
-        let mut writer = Writer::new(&out, fonts);
+        let mut writer = Writer::new(&out, fonts).with_pictures(pictures);
         for (k, p) in pages.iter().enumerate() {
             let edits = p.edits.as_ref().filter(|e| !e.page_is_unchanged());
             let quarter = p.rotation.rem_euclid(360) / 90;
@@ -714,9 +1076,10 @@ fn build<'d>(
                 let mut remove: Vec<u32> = e.removed_objects.iter().copied().filter(|&i| i < count).collect();
                 remove.sort_unstable();
                 remove.dedup();
-                if !in_pdfium && !remove.is_empty() {
+                let replace = if in_pdfium { Vec::new() } else { replacements(&page, e, pictures)? };
+                if !in_pdfium && (!remove.is_empty() || !replace.is_empty()) {
                     // Describe the original objects before new ones are added.
-                    removals.push(content::PageRemoval { page: k, objects: content::describe_objects(&page), remove });
+                    removals.push(content::PageRemoval { page: k, objects: content::describe_objects(&page), remove, replace });
                 }
                 changed |= writer.apply_edits_with(&page, e, in_pdfium)?;
             }

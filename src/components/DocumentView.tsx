@@ -33,7 +33,10 @@ import { dismissToast, toast, toastError, useToast } from "../lib/nova/toast";
 import { boxToRotated, toUnrotated } from "../lib/textSelect";
 import { type DocMode, type DocTool, commentsAddable, commentsOn, editsOn } from "../lib/tools";
 import type { NewAnnot, PageEdits, PageInfo, Paragraph, Point, Rect, TextBlock, Watermark } from "../lib/types";
-import { EMPTY_EDITS, editsAreEmpty } from "../lib/types";
+import { EMPTY_EDITS, editsAreEmpty, withoutReplacement } from "../lib/types";
+import type { Equation, EquationInfo, RGB } from "../lib/types";
+import { type Typeset, makeEquation } from "../lib/equation";
+import { type EquationDraft, EquationEditor } from "./EquationEditor";
 import { type DocInfo, type PageItem, type ParagraphLink, displaySize } from "../state/workspace";
 import { type FindResult, type Hit, findInPages } from "../lib/find";
 import type { AnnotActions, AnnotRef, AnnotStyle, FindMarks, ReadTool, TextSel } from "./AnnotationLayer";
@@ -161,8 +164,9 @@ export function DocumentView(props: DocumentViewProps) {
   const addable = commentsAddable(props.mode);
   const mode = props.mode;
   /** What the page surfaces call the edit tools, and the comment tool they get. */
-  const tool: "select" | "text" = props.tool === "text" ? "text" : "select";
-  const readTool: ReadTool = props.tool === "text" ? "pointer" : props.tool;
+  const tool: "select" | "text" | "equation" =
+    props.tool === "text" ? "text" : props.tool === "equation" ? "equation" : "select";
+  const readTool: ReadTool = props.tool === "text" || props.tool === "equation" ? "pointer" : props.tool;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   // Unknown until the scroll area is measured, so no page renders at a guessed width.
@@ -352,6 +356,8 @@ export function DocumentView(props: DocumentViewProps) {
     align: p.align,
     indent: round2(p.indent ?? 0),
     hScale: p.hScale ?? 1,
+    // Keep the file's own font while it has the characters typed.
+    ...(p.sourceObject != null ? { source: { object: p.sourceObject, font: p.font } } : {}),
   });
   /** Whether a paragraph's draft differs from the paragraph: its text, or a
    *  style or position the text callout changed. */
@@ -372,7 +378,9 @@ export function DocumentView(props: DocumentViewProps) {
   // plus any empty space under it. Shown under the editor so added text never
   // silently overlaps the next paragraph.
 
-  const measureLines = (d: TextBlock) =>
+  /** Lines the draft takes, measured in the font it will be drawn in: the page's
+   *  own (`source`, on `page`) or an installed one. */
+  const measureLines = (d: TextBlock, page: PageItem | undefined) =>
     api
       .layoutText({
         text: normalizeText(d.text),
@@ -381,6 +389,7 @@ export function DocumentView(props: DocumentViewProps) {
         width: d.width,
         indent: d.indent ?? 0,
         hScale: d.hScale ?? 1,
+        ...(d.source && page ? { source: { ...d.source, docId: page.docId, pageIndex: page.pageIndex } } : {}),
       })
       .then((r) => r.lineStarts.length);
 
@@ -396,7 +405,7 @@ export function DocumentView(props: DocumentViewProps) {
       const d = e.draft;
       const step = d.size * d.lineHeight;
       if (e.paragraph) return e.paragraph.lineCount + roomBelow(e.paragraph, text, page.edits, step, d.size);
-      const lines = await measureLines(d);
+      const lines = await measureLines(d, page);
       const box = estimateBlockBox(d);
       const lastBaseline = d.baseline + (lines - 1) * step;
       return (
@@ -427,7 +436,7 @@ export function DocumentView(props: DocumentViewProps) {
     const d = editing.e.draft;
     let alive = true;
     const t = setTimeout(() => {
-      measureLines(d).then(
+      measureLines(d, pageById(editing.pageId)).then(
         (lines) =>
           alive &&
           setEditing((cur) =>
@@ -452,7 +461,8 @@ export function DocumentView(props: DocumentViewProps) {
     if (!cur || capacity == null) return;
     const d = cur.e.draft;
     const MIN = 0.85;
-    const fits = async (h: number) => (await measureLines({ ...d, hScale: h })) <= capacity;
+    const page = pageById(cur.pageId);
+    const fits = async (h: number) => (await measureLines({ ...d, hScale: h }, page)) <= capacity;
     try {
       if (!(await fits(MIN))) {
         toast("Text doesn't fit", { kind: "warning", detail: "Shorten it or let it overlap" });
@@ -615,10 +625,97 @@ export function DocumentView(props: DocumentViewProps) {
       }
     } else if (s.kind === "para") {
       setPageEdits(page.id, { ...edits, removedObjects: [...edits.removedObjects, ...s.para.objectIndices] });
+    } else if (s.kind === "equation") {
+      setPageEdits(page.id, { ...edits, equations: (edits.equations ?? []).filter((q) => q.id !== s.id) });
+    } else if (s.kind === "fileEquation") {
+      setPageEdits(page.id, { ...edits, removedObjects: [...edits.removedObjects, ...s.eq.objectIndices] });
+    } else if (s.kind === "image") {
+      // A deleted picture needs no replacement any more.
+      const index = s.image.objectIndex;
+      setPageEdits(page.id, {
+        ...withoutReplacement(edits, index),
+        removedObjects: [...edits.removedObjects, index],
+      });
     } else {
       setPageEdits(page.id, { ...edits, removedObjects: [...edits.removedObjects, s.loose.objectIndex] });
     }
     setSel(null);
+  };
+
+  // ---------- equations ----------
+
+  /** The equation editor: where it opens, and the equation it edits (none: a new
+   *  one, its box's top-left at `at`). */
+  const [eqEdit, setEqEdit] = useState<{
+    pageId: string;
+    at: { x: number; y: number };
+    target: { kind: "new"; eq: Equation } | { kind: "file"; eq: EquationInfo } | null;
+  } | null>(null);
+
+  const commitEquation = (draft: EquationDraft, t: Typeset) => {
+    const open = eqEdit;
+    const page = open && pageById(open.pageId);
+    if (!open || !page) return setEqEdit(null);
+    const { target } = open;
+    const id = target?.kind === "new" ? target.eq.id : newBlockId("eq");
+    // One Word or LaTeX drew is replaced on its own baseline, so the line it sits
+    // in does not move.
+    const baseline = target?.kind === "file" ? target.eq.baseline : undefined;
+    const y = baseline != null ? baseline - t.baseline * draft.size : open.at.y;
+    const eq = makeEquation(id, draft.latex, t, round2(open.at.x), round2(y), draft.size, draft.color);
+    const edits = page.edits;
+    const rest = (edits.equations ?? []).filter((q) => q.id !== id);
+    setPageEdits(page.id, {
+      ...edits,
+      // One in the file is replaced: its path objects go, the new one is drawn.
+      removedObjects: target?.kind === "file" ? [...edits.removedObjects, ...target.eq.objectIndices] : edits.removedObjects,
+      equations: [...rest, eq],
+    });
+    setEqEdit(null);
+    lastEqStyle.current = { size: draft.size, color: draft.color };
+    setSel({ pageId: page.id, sel: { kind: "equation", id } });
+  };
+
+  // Leaving Edit closes the editor.
+  useEffect(() => {
+    if (!editMode) setEqEdit(null);
+  }, [editMode]);
+
+  /** What the editor starts with: the equation's own, or the last used style. */
+  const eqInitial = (t: NonNullable<typeof eqEdit>["target"]): EquationDraft =>
+    t ? { latex: t.eq.latex, size: t.eq.size, color: t.eq.color } : { latex: "", size: lastEqStyle.current.size, color: lastEqStyle.current.color };
+  const lastEqStyle = useRef<{ size: number; color: RGB }>({ size: 14, color: [0, 0, 0] });
+
+  /** Deletes the equation the editor is open on. */
+  const deleteEquation = () => {
+    const open = eqEdit;
+    const page = open && pageById(open.pageId);
+    if (!open?.target || !page) return;
+    const e = page.edits;
+    const { target } = open;
+    if (target.kind === "new") setPageEdits(page.id, { ...e, equations: (e.equations ?? []).filter((q) => q.id !== target.eq.id) });
+    else setPageEdits(page.id, { ...e, removedObjects: [...e.removedObjects, ...target.eq.objectIndices] });
+    setEqEdit(null);
+    setSel(null);
+  };
+
+  /** Swaps the picked picture for one the user chooses: same place and box, fitted
+   *  inside it. One undo step. */
+  const replaceImage = async () => {
+    if (!sel || sel.sel.kind !== "image") return;
+    const { pageId } = sel;
+    const index = sel.sel.image.objectIndex;
+    let image: number | null;
+    try {
+      image = await api.pickImage();
+    } catch (e) {
+      toastError("Couldn't use that picture", errorMessage(e));
+      return;
+    }
+    const page = pageById(pageId);
+    if (image == null || !page) return;
+    const edits = withoutReplacement(page.edits, index);
+    setPageEdits(pageId, { ...edits, replacedImages: [...(edits.replacedImages ?? []), { index, image }] });
   };
 
   const unlink = (link: ParagraphLink) => props.onChangeEdits([], links.filter((l) => l.id !== link.id));
@@ -1038,6 +1135,11 @@ export function DocumentView(props: DocumentViewProps) {
     editBlock: startEditBlock,
     clickEmpty(pageId: string, pt: { x: number; y: number }) {
       if (pick) return setPick(null);
+      if (tool === "equation") {
+        setSel(null);
+        setEqEdit({ pageId, at: pt, target: null });
+        return;
+      }
       if (tool === "text") {
         setEditing({
           pageId,
@@ -1062,6 +1164,16 @@ export function DocumentView(props: DocumentViewProps) {
         return;
       }
       setSel(null);
+    },
+    editEquation(pageId: string, target: { kind: "new"; eq: Equation } | { kind: "file"; eq: EquationInfo }) {
+      const at = target.kind === "new" ? { x: target.eq.x, y: target.eq.y } : { x: target.eq.bounds.x, y: target.eq.bounds.y };
+      setEqEdit({ pageId, at, target });
+    },
+    moveEquation(pageId: string, eq: Equation, dx: number, dy: number) {
+      const page = pageById(pageId);
+      if (!page) return;
+      const moved = { ...eq, x: round2(eq.x + dx), y: round2(eq.y + dy) };
+      setPageEdits(pageId, { ...page.edits, equations: (page.edits.equations ?? []).map((q) => (q.id === eq.id ? moved : q)) });
     },
     moveBlock(pageId: string, b: TextBlock, dx: number, dy: number) {
       updateBlock(pageId, { ...b, x: round2(b.x + dx), baseline: round2(b.baseline + dy) });
@@ -1176,6 +1288,8 @@ export function DocumentView(props: DocumentViewProps) {
     () => ({
       select: (a, b) => handlers.current.select(a, b),
       clickParagraph: (a, b) => handlers.current.clickParagraph(a, b),
+      editEquation: (a, b) => handlers.current.editEquation(a, b),
+      moveEquation: (a, b, c, d) => handlers.current.moveEquation(a, b, c, d),
       editBlock: (a, b) => handlers.current.editBlock(a, b),
       clickEmpty: (a, b) => handlers.current.clickEmpty(a, b),
       moveBlock: (a, b, c, d) => handlers.current.moveBlock(a, b, c, d),
@@ -1236,6 +1350,8 @@ export function DocumentView(props: DocumentViewProps) {
         props.onTool("pointer");
       } else if (e.key === "t" || e.key === "T") {
         props.onTool("text");
+      } else if (e.key === "e" || e.key === "E") {
+        props.onTool("equation");
       } else if (e.key === "Enter" && editMode && sel?.sel.kind === "block") {
         const id = sel.sel.id;
         const b = pageById(sel.pageId)?.edits.blocks.find((x) => x.id === id);
@@ -1304,8 +1420,22 @@ export function DocumentView(props: DocumentViewProps) {
   // at the object's box on screen; a diagonal watermark's box covers most of the
   // page, so the callout may sit over it, kept on screen.
   const calloutLoose = editMode && !draft && sel?.sel.kind === "loose" ? sel.sel.loose : null;
+  const calloutImage = editMode && !draft && sel?.sel.kind === "image" ? sel.sel.image : null;
+  const calloutReplaced =
+    !!calloutImage && !!selPage?.edits.replacedImages?.some((r) => r.index === calloutImage.objectIndex);
   const callout =
-    textCallout ?? (calloutLoose && sel ? shownRect(sel.pageId, calloutLoose.bounds) : null);
+    textCallout ??
+    (calloutLoose && sel ? shownRect(sel.pageId, calloutLoose.bounds) : null) ??
+    (calloutImage && sel ? shownRect(sel.pageId, calloutImage.bounds) : null);
+
+  // The equation editor's callout, at the equation (or where a new one goes).
+  const eqBox = (open: NonNullable<typeof eqEdit>): Rect => {
+    const t = open.target;
+    if (t?.kind === "file") return t.eq.bounds;
+    if (t?.kind === "new") return { x: t.eq.x, y: t.eq.y, width: t.eq.width * t.eq.size, height: t.eq.height * t.eq.size };
+    return { x: open.at.x, y: open.at.y, width: 1, height: 1 };
+  };
+  const eqCallout = editMode && eqEdit ? shownRect(eqEdit.pageId, eqBox(eqEdit)) : null;
 
   const atFit = zoom === 1;
   const zoomOut = () => setZoom((v) => Math.max(MIN_ZOOM, round2(v / 1.2)));
@@ -1402,7 +1532,32 @@ export function DocumentView(props: DocumentViewProps) {
                 />
               );
             })}
-            {callout && (
+            {eqCallout && eqEdit && (
+              <TextCallout
+                anchor={eqCallout}
+                view={{
+                  x: scrollLeft,
+                  y: scrollTop + (findOpen ? FIND_ROOM : 0),
+                  width: vw,
+                  height: vh - (findOpen ? FIND_ROOM : 0) - BAR_ROOM,
+                }}
+                typing={false}
+                onLeave={() => {}}
+                onRefocus={() => {}}
+                width="fit"
+              >
+                <EquationEditor
+                  key={`${eqEdit.pageId}/${eqEdit.at.x},${eqEdit.at.y}`}
+                  initial={eqInitial(eqEdit.target)}
+                  isNew={!eqEdit.target}
+                  onCommit={commitEquation}
+                  onCancel={() => setEqEdit(null)}
+                  onDelete={eqEdit.target ? deleteEquation : undefined}
+                  rebuilt={eqEdit.target?.kind === "file" && !!eqEdit.target.eq.rebuilt}
+                />
+              </TextCallout>
+            )}
+            {callout && !eqEdit && (
               <TextCallout
                 anchor={callout}
                 // The part of the document on screen, between the Find bar (while it
@@ -1429,6 +1584,9 @@ export function DocumentView(props: DocumentViewProps) {
                   }
                   paragraph={calloutPara}
                   loose={calloutLoose}
+                  image={calloutImage}
+                  imageReplaced={calloutReplaced}
+                  onReplaceImage={() => void replaceImage()}
                   onUpdateBlock={(b) => {
                     if (editing) handlers.current.changeDraft(b);
                     else if (sel && calloutPara) startEditParagraph(sel.pageId, calloutPara, { ...b, id: newBlockId("para") });

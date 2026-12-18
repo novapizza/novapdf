@@ -22,7 +22,7 @@ use crate::home::{Home, HomeView, Listing, list_folder, stamped};
 use crate::recent::{Recent, RecentView, now_ms};
 use crate::host::{EXTRACT_TIMEOUT, Lane, NOT_HELD, Pool, RENDER_TIMEOUT, SAVE_TIMEOUT, SCAN_TIMEOUT};
 use crate::protocol::{
-    CompressLevel, Converted, DocId, Encrypt, ImageFormat, MAX_DOCX_BYTES, NEEDS_PASSWORD, WORD_COVER, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots, PageFields,
+    CompressLevel, Converted, DocId, Encrypt, ImageFormat, MAX_DOCX_BYTES, MAX_IMAGE_BYTES, NEEDS_PASSWORD, WORD_COVER, validate_password, LayoutArgs, LayoutResult, MAX_ANNOT_PAGES, Outline, OutputPage, PageAnnots, PageFields,
     PageEdits, PageInfo, PageText, Request, TextChars, Watermark, WatermarkScan,
 };
 
@@ -652,6 +652,65 @@ pub(crate) fn has_extension(path: &Path, ext: &str) -> bool {
 fn dev_pick_list(list: &std::ffi::OsStr) -> Vec<PathBuf> {
     let text = std::fs::read_to_string(list).unwrap_or_default();
     text.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect()
+}
+
+/// Asks for a picture to replace one on a page with, and keeps it for the edits that
+/// name it. The UI gets an id, never a path or the bytes. `None`: nothing was picked.
+#[tauri::command]
+pub async fn pick_image(app: AppHandle, state: State<'_, AppState>) -> Result<Option<u32>, String> {
+    // Debug builds only: NOVAPDF_DEV_PICK_IMAGE names a file listing the picture to
+    // "pick" (its first line; none: cancelled), for the E2E tests.
+    #[cfg(debug_assertions)]
+    if let Some(list) = std::env::var_os("NOVAPDF_DEV_PICK_IMAGE").filter(|v| !v.is_empty()) {
+        return match dev_pick_list(&list).into_iter().next() {
+            Some(path) => load_picture(&state, &path).await.map(Some),
+            None => Ok(None),
+        };
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Pictures", &["png", "jpg", "jpeg"])
+        .pick_file(move |file| {
+            let _ = tx.send(file);
+        });
+    match rx.await.ok().flatten().map(|f| f.into_path()) {
+        Some(Ok(path)) => load_picture(&state, &path).await.map(Some),
+        Some(Err(e)) => Err(e.to_string()),
+        None => Ok(None),
+    }
+}
+
+/// Reads a picked picture within `MAX_IMAGE_BYTES`, tells its type from its first
+/// bytes, and has a worker decode it before it is kept.
+async fn load_picture(state: &AppState, path: &Path) -> Result<u32, String> {
+    let read_err = |e: std::io::Error| format!("Could not read the picture: {e}");
+    let meta = std::fs::metadata(path).map_err(read_err)?;
+    if !meta.is_file() {
+        return Err("This isn't a file.".into());
+    }
+    let too_big = || "Pictures over 25 MB can't be used.".to_string();
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err(too_big());
+    }
+    let file = std::fs::File::open(path).map_err(read_err)?;
+    let bytes = read_capped(file, MAX_IMAGE_BYTES, meta.len() as usize).map_err(read_err)?.ok_or_else(too_big)?;
+    if crate::worker::image::sniff(&bytes).is_none() {
+        return Err(crate::worker::image::NOT_A_PICTURE.into());
+    }
+    let id = state.pool.add_image(bytes)?;
+    if let Err(e) = state.pool.check_image(id).await {
+        state.pool.release_images(&[id]);
+        return Err(e);
+    }
+    Ok(id)
+}
+
+/// Forgets picked pictures that no document's edits (or their undo history) use.
+#[tauri::command]
+pub fn release_images(state: State<'_, AppState>, ids: Vec<u32>) {
+    state.pool.release_images(&ids[..ids.len().min(10_000)]);
 }
 
 /// Whether this build can import Word files (the `docx` feature).

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Icon } from "./nova/Icon";
 import { TEXT_FIELD, TOOL_BUTTON } from "./nova/button-classes";
-import { withKey } from "../lib/keys";
+import { withKey, composing } from "../lib/keys";
 import { FLOATING_BAR } from "./FloatingBar";
 
 /** Nova's search field: the 16px icon 7px in, a bare 20px × that clears it. */
@@ -92,6 +92,7 @@ export function FindBar(props: {
         placeholder="Find"
         label="Find in document"
         onKeyDown={(e) => {
+          if (composing(e)) return;
           if (e.key === "Enter") {
             e.preventDefault();
             if (e.shiftKey) props.onPrev();

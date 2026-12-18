@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { Align, LooseText, Paragraph, Rect, TextBlock } from "../lib/types";
+import type { Align, ImageInfo, LooseText, Paragraph, Rect, TextBlock } from "../lib/types";
 import type { Split } from "../lib/links";
-import { withKey } from "../lib/keys";
+import { withKey, composing } from "../lib/keys";
 import { Icon, type IconName } from "./nova/Icon";
 import { OnStrip } from "./nova/OnStrip";
 import { Segmented } from "./nova/Segmented";
@@ -15,7 +15,7 @@ import { ContentSwatches, StyleToggle } from "./WatermarkDialog";
 type Rgb = [number, number, number];
 
 /** Text colours offered as swatches: content colours, so raw values. */
-const TEXT_COLORS: { name: string; rgb: Rgb }[] = [
+export const TEXT_COLORS: { name: string; rgb: Rgb }[] = [
   { name: "Black", rgb: [0, 0, 0] },
   { name: "Grey", rgb: [89, 89, 89] },
   { name: "Red", rgb: [192, 0, 0] },
@@ -60,6 +60,10 @@ interface Props {
   linked: { pageA: number; pageB: number } | null;
   paragraph: Paragraph | null;
   loose: LooseText | null;
+  /** A picked picture, and whether it was replaced already. */
+  image?: ImageInfo | null;
+  imageReplaced?: boolean;
+  onReplaceImage?: () => void;
   onUpdateBlock: (b: TextBlock) => void;
   onDelete: () => void;
   onUnlink: () => void;
@@ -141,6 +145,7 @@ function NumberField(props: NumberProps) {
           onChange={(e) => setText(e.target.value)}
           onBlur={commit}
           onKeyDown={(e) => {
+            if (composing(e)) return;
             if (e.key === "Enter") {
               // Typing: back to the typing box, which commits this field as it blurs.
               if (props.onDone) props.onDone();
@@ -379,6 +384,30 @@ export function Inspector(p: Props) {
     );
   }
 
+  if (p.image) {
+    // The same compact row as a text object's: what it is, then Replace and Delete.
+    return (
+      <div className="object-panel flex items-center gap-1.5">
+        <h3 className="sr-only">Picture</h3>
+        <p className="quote h-8 px-2.5 flex items-center rounded-lg border border-line text-xs font-medium text-fg">
+          {p.imageReplaced ? "Picture (replaced)" : "Picture"}
+        </p>
+        <button
+          type="button"
+          className={ICON_BUTTON}
+          onClick={p.onReplaceImage}
+          aria-label="Replace picture…"
+          data-tip="Replace picture… (keeps its place and size)"
+        >
+          <Icon name="image_replace" className="text-[16px]" />
+        </button>
+        <button type="button" className={DANGER_ICON_BUTTON} onClick={p.onDelete} aria-label="Delete" data-tip="Delete">
+          <Icon name="trash" className="text-[16px]" />
+        </button>
+      </div>
+    );
+  }
+
   // Nothing selected: no panel (the help text it held is gone, Restore page
   // is in the document bar).
   return null;
@@ -478,7 +507,7 @@ export function TextCallout(props: {
       // Only the text fields and the font select take focus: the rest keeps it in
       // the typing box (or wherever it is).
       onMouseDown={(e) => {
-        if (!(e.target as Element).closest("input[type=text], select")) e.preventDefault();
+        if (!(e.target as Element).closest("input[type=text], textarea, select")) e.preventDefault();
       }}
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
@@ -534,6 +563,7 @@ export function LinkEditor(props: {
         onChange={(e) => props.onChange(e.target.value)}
         onKeyDown={(e) => {
           // Blur first: macOS only takes down its autocomplete pop-up on a blur.
+          if (composing(e)) return;
           if (e.key === "Escape") {
             e.preventDefault();
             e.currentTarget.blur();

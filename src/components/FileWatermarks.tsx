@@ -17,6 +17,7 @@ import { Icon } from "./nova/Icon";
 import { MessageBox } from "./nova/MessageBox";
 import { BARE_ICON_BUTTON, BUTTON, ICON_BUTTON } from "./nova/button-classes";
 import { useModalEsc } from "../hooks/use-modal-esc";
+import { composing } from "../lib/keys";
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -139,7 +140,7 @@ export function FileWatermarks(props: {
                 aria-label="Text to find"
                 autoFocus
                 onChange={(e) => setText(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && run(text.trim())}
+                onKeyDown={(e) => !composing(e) && e.key === "Enter" && run(text.trim())}
               />
               {text && (
                 <button

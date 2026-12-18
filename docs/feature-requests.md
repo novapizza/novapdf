@@ -8,7 +8,7 @@ CLAUDE.md (architecture and invariants).
 | Feature | Size | Status | Main risk |
 |---|---|---|---|
 | [Compress PDF](#1-compress-pdf) | M | Done, font subsetting included | The many image formats inside PDFs |
-| [Images: insert, replace, delete](#2-images-insert-replace-delete) | M | Proposed | Hostile image files; drawing order of replaced images |
+| [Images: insert, replace, delete](#2-images-insert-replace-delete) | M | Replace and delete done (fitted inside the old box); insert proposed | Hostile image files; drawing order of replaced images |
 | [PDF forms](#3-pdf-forms) | L | Proposed | Appearance streams; keeping forms through a save |
 
 ---

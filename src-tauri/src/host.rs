@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::protocol::{Converted, DocId, ImageFormat, PageInfo, Request, Response, async_io};
+use crate::protocol::{Converted, DocId, IMAGE_NOT_LOADED, ImageFormat, MAX_HELD_IMAGE_BYTES, PageInfo, Request, Response, async_io};
 use crate::shared::DocBytes;
 use crate::worker::WORKER_FLAG;
 
@@ -101,6 +101,8 @@ struct Watched {
 struct Slot {
     proc: Option<Proc>,
     loaded: HashSet<DocId>,
+    /// Pictures (`Request::LoadImage`) this slot's worker has.
+    images: HashSet<u32>,
     renders: u32,
     last_used: Option<Instant>,
 }
@@ -112,6 +114,7 @@ impl Slot {
             let _ = p.child.start_kill();
         }
         self.loaded.clear();
+        self.images.clear();
         self.renders = 0;
     }
 }
@@ -121,6 +124,9 @@ pub struct Pool {
     lib_dir: Option<PathBuf>,
     workers: Vec<Mutex<Slot>>,
     docs: RwLock<HashMap<DocId, Arc<DocBytes>>>,
+    /// Pictures the user picked to replace pictures with, by id.
+    images: RwLock<HashMap<u32, Arc<Vec<u8>>>>,
+    next_image: AtomicU32,
     passwords: RwLock<HashMap<DocId, Password>>,
     /// Each open document's page turns (/Rotate, degrees), from its open: the UI's
     /// rotations include them, the worker's are on top of them (`extra_rotation`).
@@ -142,6 +148,8 @@ impl Pool {
             lib_dir,
             workers: (0..count).map(|_| Mutex::new(Slot::default())).collect(),
             docs: RwLock::new(HashMap::new()),
+            images: RwLock::new(HashMap::new()),
+            next_image: AtomicU32::new(1),
             passwords: RwLock::new(HashMap::new()),
             turns: RwLock::new(HashMap::new()),
             next_doc: AtomicU32::new(1),
@@ -249,6 +257,7 @@ impl Pool {
         if slot.proc.is_none() {
             slot.proc = Some(self.spawn()?);
             slot.loaded.clear();
+            slot.images.clear();
             slot.renders = 0;
         }
         Ok(())
@@ -294,6 +303,7 @@ impl Pool {
         {
             slot.proc = None;
             slot.loaded.clear();
+            slot.images.clear();
             slot.renders = 0;
         }
     }
@@ -345,6 +355,49 @@ impl Pool {
         Ok(())
     }
 
+    /// Sends the pictures a request names to the slot's worker, as `ensure_loaded`
+    /// does documents.
+    async fn ensure_images(&self, slot: &mut Slot, ids: &[u32]) -> Result<(), String> {
+        for &id in ids {
+            if slot.images.contains(&id) && slot.proc.is_some() {
+                continue;
+            }
+            let bytes = self.images.read().unwrap().get(&id).cloned().ok_or("This picture is no longer available. Pick it again.")?;
+            self.exchange(slot, &Request::LoadImage { id }, &bytes, OPEN_TIMEOUT).await?;
+            slot.images.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Keeps a picture the user picked, for requests that name it. Its bytes are
+    /// checked by a worker when first sent, not here.
+    pub fn add_image(&self, bytes: Vec<u8>) -> Result<u32, String> {
+        let mut images = self.images.write().unwrap();
+        let held: u64 = images.values().map(|b| b.len() as u64).sum();
+        if held + bytes.len() as u64 > MAX_HELD_IMAGE_BYTES {
+            return Err("Too many pictures are in use. Save and close a document, then try again.".into());
+        }
+        let id = self.next_image.fetch_add(1, Ordering::Relaxed);
+        images.insert(id, Arc::new(bytes));
+        Ok(id)
+    }
+
+    /// Sends a newly picked picture to the interactive worker, which decodes it: a
+    /// file that is not a usable picture is refused now, not at the first render.
+    pub async fn check_image(&self, id: u32) -> Result<(), String> {
+        let mut slot = self.lock(Lane::Interactive).await;
+        self.ensure_images(&mut slot, &[id]).await
+    }
+
+    /// Forgets pictures no document uses any more. Workers drop their copies as they
+    /// load others or restart.
+    pub fn release_images(&self, ids: &[u32]) {
+        let mut images = self.images.write().unwrap();
+        for id in ids {
+            images.remove(id);
+        }
+    }
+
     pub async fn call(
         &self,
         lane: Lane,
@@ -354,7 +407,15 @@ impl Pool {
         let mut slot = self.lock(lane).await;
         let is_render = matches!(req, Request::Render { .. });
         self.ensure_loaded(&mut slot, &req.doc_ids()).await?;
-        let result = self.exchange(&mut slot, &req, &[], timeout).await;
+        let images = req.image_ids();
+        self.ensure_images(&mut slot, &images).await?;
+        let mut result = self.exchange(&mut slot, &req, &[], timeout).await;
+        // The worker let a picture go to keep its memory down: send it again, once.
+        if !images.is_empty() && result.as_ref().is_err_and(|e| e == IMAGE_NOT_LOADED) {
+            slot.images.clear();
+            self.ensure_images(&mut slot, &images).await?;
+            result = self.exchange(&mut slot, &req, &[], timeout).await;
+        }
         slot.last_used = Some(Instant::now());
         // Large print renders count too: they grow PDFium's caches the most.
         if is_render && !matches!(lane, Lane::Interactive) {

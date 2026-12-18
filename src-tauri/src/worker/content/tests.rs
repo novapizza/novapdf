@@ -33,6 +33,18 @@ fn uses_the_ctm_for_positions() {
 }
 
 #[test]
+fn swaps_an_inline_picture_and_keeps_the_rest() {
+    let c = "q 20 0 0 10 5 5 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x7f EI Q (x) Tj";
+    let objects = [ObjDesc { kind: ObjKind::Image, origin: None }];
+    let out = rewrite_objects(c.as_bytes(), &objects, &[], &[(0, b"q /New Do Q".to_vec())]).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "q 20 0 0 10 5 5 cm q /New Do Q Q (x) Tj");
+    // Replacing and removing the same picture is refused.
+    assert!(rewrite_objects(c.as_bytes(), &objects, &[0], &[(0, b"x".to_vec())]).is_err());
+    // Nothing to do: the content as it was.
+    assert_eq!(rewrite_objects(c.as_bytes(), &objects, &[], &[]).unwrap(), c.as_bytes());
+}
+
+#[test]
 fn hides_a_run_that_a_later_run_depends_on() {
     let c = "BT 1 0 0 1 72 700 Tm (A) Tj (B) Tj ET";
     let out = run(c, &[text(72.0, 700.0), ObjDesc { kind: ObjKind::Text, origin: None }], &[0]);
@@ -132,7 +144,7 @@ mod removal_tests {
     #[test]
     fn removes_text_across_streams_and_drops_old_streams() {
         let src = pdf(&[&[S1, S2]]);
-        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![0] };
+        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![0], replace: vec![] };
         let out = apply_removals(&src, &[removal]).unwrap();
         let content = page_content(&out, 1);
         assert!(!content.contains("(Line one)"), "{content}");
@@ -151,7 +163,7 @@ mod removal_tests {
     #[test]
     fn only_listed_pages_change() {
         let src = pdf(&[&[S1, S2], &["BT /F1 12 Tf 1 0 0 1 72 700 Tm (Keep me) Tj ET"]]);
-        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![1] };
+        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![1], replace: vec![] };
         let out = apply_removals(&src, &[removal]).unwrap();
         assert!(page_content(&out, 1).contains("(Line one) Tj"));
         assert!(!page_content(&out, 1).contains("(Line two)"));
@@ -161,17 +173,95 @@ mod removal_tests {
     #[test]
     fn unmatched_or_missing_pages_are_reported_and_nothing_changes() {
         let src = pdf(&[&[S1, S2]]);
-        let wrong = PageRemoval { page: 0, objects: vec![text(300.0, 300.0)], remove: vec![0] };
-        let missing = PageRemoval { page: 5, objects: vec![text(72.0, 700.0)], remove: vec![0] };
+        let wrong = PageRemoval { page: 0, objects: vec![text(300.0, 300.0)], remove: vec![0], replace: vec![] };
+        let missing = PageRemoval { page: 5, objects: vec![text(72.0, 700.0)], remove: vec![0], replace: vec![] };
         match apply_removals(&src, &[wrong, missing]) {
             Err(RemovalError::Pages(p)) => assert_eq!(p, [0, 5]),
             other => panic!("expected page failures, got {:?}", other.map(|b| b.len())),
         }
     }
 
+    fn picture() -> ObjDesc {
+        ObjDesc { kind: ObjKind::Image, origin: None }
+    }
+
+    fn replacement(index: u32, smask: bool) -> Replacement {
+        let image = lopdf::Stream::new(lopdf::dictionary! { "Subtype" => "Image", "Width" => 1, "Height" => 1 }, vec![1, 2, 3]);
+        let smask = smask.then(|| lopdf::Stream::new(lopdf::dictionary! { "Subtype" => "Image" }, vec![9]));
+        Replacement { index, cm: [1.0, 0.0, 0.0, 0.5, 0.0, 0.25], image, smask }
+    }
+
+    #[test]
+    fn a_replaced_picture_keeps_its_place_and_the_page_gets_its_own_resources() {
+        let page1 = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (Caption) Tj ET q 100 0 0 50 72 600 cm /Im0 Do Q BT 1 0 0 1 72 580 Tm (After) Tj ET";
+        let src = pdf(&[&[page1], &["q 10 0 0 10 0 0 cm /Im0 Do Q"]]);
+        let objects = vec![text(72.0, 700.0), picture(), text(72.0, 580.0)];
+        let removal = PageRemoval { page: 0, objects, remove: vec![], replace: vec![replacement(1, true)] };
+        let out = apply_removals(&src, &[removal]).unwrap();
+        let content = page_content(&out, 1);
+        assert_eq!(
+            content.trim(),
+            "BT /F1 12 Tf 1 0 0 1 72 700 Tm (Caption) Tj ET q 100 0 0 50 72 600 cm q 1 0 0 0.5 0 0.25 cm /NQImg0 Do Q Q BT 1 0 0 1 72 580 Tm (After) Tj ET"
+        );
+        assert_eq!(page_content(&out, 2).trim(), "q 10 0 0 10 0 0 cm /Im0 Do Q", "other pages are untouched");
+        let doc = lopdf::Document::load_mem(&out).unwrap();
+        let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+        let res = page.get(b"Resources").unwrap().as_dict().unwrap();
+        assert!(res.get(b"Font").is_ok(), "the page's other resources stay");
+        let img_id = res.get(b"XObject").unwrap().as_dict().unwrap().get(b"NQImg0").unwrap().as_reference().unwrap();
+        let img = doc.get_object(img_id).unwrap().as_stream().unwrap();
+        let mask = img.dict.get(b"SMask").unwrap().as_reference().unwrap();
+        assert!(doc.get_object(mask).unwrap().as_stream().is_ok());
+    }
+
+    #[test]
+    fn new_picture_names_do_not_clash() {
+        let mut src = pdf(&[&["q 1 0 0 1 0 0 cm /NQImg0 Do Q q 1 0 0 1 0 0 cm /Im1 Do Q"]]);
+        // The page already uses /NQImg0.
+        let doc = {
+            let mut d = lopdf::Document::load_mem(&src).unwrap();
+            let page = d.get_pages()[&1];
+            let res = d.get_dictionary_mut(page).unwrap().get_mut(b"Resources").unwrap().as_dict_mut().unwrap();
+            res.set("XObject", lopdf::dictionary! { "NQImg0" => lopdf::Object::Null });
+            d
+        };
+        src.clear();
+        let mut doc = doc;
+        doc.save_to(&mut src).unwrap();
+        let removal = PageRemoval { page: 0, objects: vec![picture(), picture()], remove: vec![], replace: vec![replacement(1, false)] };
+        let out = apply_removals(&src, &[removal]).unwrap();
+        let content = page_content(&out, 1);
+        assert!(content.contains("/NQImg0 Do Q q 1 0 0 1 0 0 cm q 1 0 0 0.5 0 0.25 cm /NQImg1 Do Q Q"), "{content}");
+    }
+
+    #[test]
+    fn inherited_resources_are_copied_onto_the_page() {
+        let mut d = lopdf::Document::load_mem(&pdf(&[&["q 5 0 0 5 0 0 cm /Im0 Do Q"]])).unwrap();
+        let page = d.get_pages()[&1];
+        let res = d.get_dictionary_mut(page).unwrap().remove(b"Resources").unwrap();
+        let parent = d.get_dictionary(page).unwrap().get(b"Parent").unwrap().as_reference().unwrap();
+        d.get_dictionary_mut(parent).unwrap().set("Resources", res);
+        let mut src = Vec::new();
+        d.save_to(&mut src).unwrap();
+        let removal = PageRemoval { page: 0, objects: vec![picture()], remove: vec![], replace: vec![replacement(0, false)] };
+        let out = apply_removals(&src, &[removal]).unwrap();
+        let doc = lopdf::Document::load_mem(&out).unwrap();
+        let res = doc.get_dictionary(doc.get_pages()[&1]).unwrap().get(b"Resources").unwrap().as_dict().unwrap().clone();
+        assert!(res.get(b"Font").is_ok() && res.get(b"XObject").unwrap().as_dict().unwrap().has(b"NQImg0"));
+    }
+
+    #[test]
+    fn a_replacement_that_is_not_a_picture_fails_the_page() {
+        let src = pdf(&[&[S1, S2]]);
+        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![], replace: vec![replacement(0, false)] };
+        assert!(matches!(apply_removals(&src, &[removal]), Err(RemovalError::Pages(p)) if p == [0]));
+        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0)], remove: vec![], replace: vec![replacement(4, false)] };
+        assert!(matches!(apply_removals(&src, &[removal]), Err(RemovalError::Pages(p)) if p == [0]));
+    }
+
     #[test]
     fn unreadable_documents_are_a_document_error() {
-        let removal = PageRemoval { page: 0, objects: vec![], remove: vec![] };
+        let removal = PageRemoval { page: 0, objects: vec![], remove: vec![], replace: vec![] };
         assert!(matches!(
             apply_removals(b"%PDF-1.7\ngarbage", &[removal]),
             Err(RemovalError::Document(_))

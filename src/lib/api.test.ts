@@ -18,7 +18,7 @@ const req = (extra: Partial<RenderRequest> = {}): RenderRequest => ({
 
 describe("api", () => {
   it("passes command names and argument names the Rust side expects", async () => {
-    for (const cmd of ["open_with_dialog", "open_dropped", "word_import_available", "pick_word_files", "import_word", "take_launch_files", "close_document", "extract_page", "find_watermarks", "save_with_dialog", "layout_text", "list_fonts", "get_outline", "check_update", "download_update", "discard_update", "install_update", "set_menu_state", "list_home", "set_home_recent", "choose_home_folder", "open_home", "release_cover_hold"]) {
+    for (const cmd of ["open_with_dialog", "open_dropped", "word_import_available", "pick_word_files", "import_word", "take_launch_files", "close_document", "extract_page", "find_watermarks", "save_with_dialog", "layout_text", "list_fonts", "get_outline", "check_update", "download_update", "discard_update", "install_update", "set_menu_state", "list_home", "set_home_recent", "choose_home_folder", "open_home", "release_cover_hold", "pick_image", "release_images"]) {
       tauriMock.handle(cmd, () => "ok");
     }
     await api.openWithDialog();
@@ -47,6 +47,8 @@ describe("api", () => {
     await api.chooseHomeFolder();
     await api.openHome(5);
     await api.releaseCoverHold();
+    await api.pickImage();
+    await api.releaseImages([4, 5]);
 
     expect(tauriMock.calls("check_update")).toHaveLength(1);
     expect(tauriMock.calls("download_update")).toHaveLength(1);
@@ -69,6 +71,8 @@ describe("api", () => {
     expect(tauriMock.calls("choose_home_folder")).toEqual([{}]);
     expect(tauriMock.calls("open_home")).toEqual([{ id: 5 }]);
     expect(tauriMock.calls("release_cover_hold")).toEqual([{}]);
+    expect(tauriMock.calls("pick_image")).toEqual([{}]);
+    expect(tauriMock.calls("release_images")).toEqual([{ ids: [4, 5] }]);
   });
 
   it("renderCover reads the page count before the image", async () => {

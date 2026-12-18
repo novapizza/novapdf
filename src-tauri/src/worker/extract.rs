@@ -1,22 +1,29 @@
 //! Reads a page's text objects and groups them into editable paragraphs.
 
+use std::collections::HashMap;
 use std::ffi::{c_int, c_ulong};
+use std::sync::Arc;
 
 use pdfium_render::prelude::{FPDF_PAGEOBJECT, PdfiumLibraryBindings};
 
-use super::edit::Writer;
-use super::fonts::{Fonts, guess_from_pdf};
+use super::edit::{EQUATION_MARK, Writer, decode_latex};
+use super::fonts::{Fonts, guess_from_pdf, is_cjk};
+use super::math::{self, Bar, Glyph};
 use super::pdf::{
-    Doc, FPDF_ANNOT_WATERMARK, FPDF_OBJECT_NAME, FPDF_PAGEOBJ_TEXT, FPDF_TEXTRENDERMODE_INVISIBLE, Page, TextPage,
+    Doc, FPDF_ANNOT_WATERMARK, FPDF_OBJECT_NAME, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_TEXT, FPDF_TEXTRENDERMODE_INVISIBLE, Page, TextPage,
     obj_bounds, obj_fill, obj_matrix, read_cstr, read_utf16, read_utf16_out, upright,
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
-    Align, FontSpec, LooseText, MAX_WM_CANDIDATES, MAX_WM_KEY_CHARS, PageText, PageWatermarks, Paragraph,
-    Rect, WatermarkCandidate, WatermarkScan,
+    Align, EquationInfo, FontSpec, ImageInfo, LooseText, MAX_EQUATIONS_PER_PAGE, MAX_LATEX_CHARS, MAX_LISTED_IMAGES, MAX_WM_CANDIDATES, MAX_WM_KEY_CHARS, PageText,
+    PageWatermarks, Paragraph, Rect, WatermarkCandidate, WatermarkScan,
 };
 
 const MAX_TEXT_OBJECTS: i32 = 50_000;
+/// Most thin rules (fraction bars) a page's equations are read with.
+const MAX_BARS: usize = 4_000;
+/// Most characters of a page read one by one for its equations.
+const MAX_GLYPHS: i32 = 200_000;
 
 pub struct TextObj {
     pub index: u32,
@@ -192,6 +199,92 @@ pub(crate) fn read_text_obj(
     })
 }
 
+/// What one path object of an equation NovaQuire drew says about it: the equation's
+/// id, and on its first part the LaTeX, size and box (page space).
+struct EquationPart {
+    id: String,
+    first: Option<(String, f32, [f32; 4])>,
+}
+
+fn equation_part(b: &dyn PdfiumLibraryBindings, obj: FPDF_PAGEOBJECT) -> Option<EquationPart> {
+    if unsafe { b.FPDFPageObj_GetType(obj) } != FPDF_PAGEOBJ_PATH {
+        return None;
+    }
+    let n = unsafe { b.FPDFPageObj_CountMarks(obj) }.clamp(0, 64);
+    for i in 0..n {
+        let mark = unsafe { b.FPDFPageObj_GetMark(obj, i as c_ulong) };
+        if mark.is_null() {
+            continue;
+        }
+        let name = read_utf16_out(|buf, len, out| unsafe { b.FPDFPageObjMark_GetName(mark, buf, len, out) != 0 });
+        if name.as_deref() != Some(EQUATION_MARK) {
+            continue;
+        }
+        let param = |key: &str| {
+            read_utf16_out(|buf, len, out| unsafe { b.FPDFPageObjMark_GetParamStringValue(mark, key, buf, len, out) != 0 })
+        };
+        let id = param("Id")?;
+        let first = (|| {
+            let latex = decode_latex(&param("Latex")?)?;
+            let size: f32 = param("Size")?.parse().ok()?;
+            let nums: Vec<f32> = param("Box")?.split(' ').filter_map(|v| v.parse().ok()).collect();
+            let rect: [f32; 4] = nums.try_into().ok()?;
+            (size.is_finite() && rect.iter().all(|v| v.is_finite())).then_some((latex, size, rect))
+        })();
+        return Some(EquationPart { id, first });
+    }
+    None
+}
+
+/// Adds one path object to the equation it belongs to (by id, in page order).
+fn add_equation_part(
+    equations: &mut Vec<(String, EquationInfo)>,
+    part: EquationPart,
+    index: u32,
+    b: &dyn PdfiumLibraryBindings,
+    obj: FPDF_PAGEOBJECT,
+    display: &Matrix,
+) {
+    if equations.len() >= MAX_EQUATIONS_PER_PAGE * 4 && !equations.iter().any(|(id, _)| *id == part.id) {
+        return;
+    }
+    let at = match equations.iter().position(|(id, _)| *id == part.id) {
+        Some(at) => at,
+        None => {
+            let [cr, cg, cb, _] = obj_fill(b, obj);
+            let info = EquationInfo {
+                object_indices: Vec::new(),
+                bounds: Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+                latex: String::new(),
+                size: 0.0,
+                color: [cr, cg, cb],
+                baseline: None,
+                rebuilt: false,
+            };
+            equations.push((part.id.clone(), info));
+            equations.len() - 1
+        }
+    };
+    let eq = &mut equations[at].1;
+    eq.object_indices.push(index);
+    if let Some((latex, size, [l, bt, r, t])) = part.first {
+        let (x0, y0, x1, y1) = display.apply_rect(l, bt, r, t);
+        eq.bounds = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+        eq.latex = latex;
+        eq.size = size;
+    }
+}
+
+/// A picture on the page: its box in display space, and whether it is drawn turned.
+fn image_info(b: &dyn PdfiumLibraryBindings, display: &Matrix, index: i32, obj: FPDF_PAGEOBJECT) -> Option<ImageInfo> {
+    let [l, bt, r, t] = obj_bounds(b, obj)?;
+    let (x0, y0, x1, y1) = display.apply_rect(l, bt, r, t);
+    let m = obj_matrix(b, obj)?.then(display);
+    let bounds = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+    (bounds.width > 0.0 && bounds.height > 0.0 && bounds.width.is_finite() && bounds.height.is_finite())
+        .then(|| ImageInfo { object_index: index as u32, bounds, rotated: off_axis_deg(m.a, m.b) > 0.5 })
+}
+
 pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<PageText, String> {
     let page = doc.page(page_index)?;
     let (width, height) = page.size();
@@ -202,9 +295,35 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
     let watermarks = watermark_flags(doc, page_index, &page, count);
     let mut items = Vec::new();
     let mut loose = Vec::new();
+    let mut images = Vec::new();
+    let mut equations: Vec<(String, EquationInfo)> = Vec::new();
+    let mut bars: Vec<Bar> = Vec::new();
     for i in 0..count {
         let obj = page.object(i);
         if obj.is_null() {
+            continue;
+        }
+        if let Some(part) = equation_part(page.b(), obj) {
+            add_equation_part(&mut equations, part, i as u32, page.b(), obj, &display);
+            continue;
+        }
+        if unsafe { page.b().FPDFPageObj_GetType(obj) } == FPDF_PAGEOBJ_PATH {
+            if bars.len() < MAX_BARS
+                && let Some([l, bt, r, t]) = obj_bounds(page.b(), obj)
+            {
+                let (x0, y0, x1, y1) = display.apply_rect(l, bt, r, t);
+                if math::is_bar(x0, y0, x1, y1) {
+                    bars.push(Bar { index: i as u32, x0, y0, x1, y1 });
+                }
+            }
+            continue;
+        }
+        if unsafe { page.b().FPDFPageObj_GetType(obj) } == FPDF_PAGEOBJ_IMAGE {
+            if images.len() < MAX_LISTED_IMAGES
+                && let Some(info) = image_info(page.b(), &display, i, obj)
+            {
+                images.push(info);
+            }
             continue;
         }
         let Some(t) = read_text_obj(&page, &tp, &display, i, obj, watermarks[i as usize]) else {
@@ -228,7 +347,36 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
         }
     }
 
+    // Equations. A math font's characters are read one by one, with what the glyphs
+    // Word leaves unmapped draw; display equations come out of the paragraphs and
+    // are listed with LaTeX rebuilt from where their characters sit.
+    let math_page = items.iter().any(|t| math::is_math_font(&t.font_name));
+    let glyphs = if math_page { read_glyphs(&page, &tp, &display, &items, fonts) } else { HashMap::new() };
+    for (&k, gs) in &glyphs {
+        if math::is_math_font(&items[k].font_name) {
+            let text = normalize_text(&gs.iter().map(|g| g.ch).collect::<String>());
+            if !text.trim().is_empty() {
+                items[k].text = text;
+            }
+        }
+    }
     let lines = build_lines(&items);
+    let mut in_equation = vec![false; lines.len()];
+    let mut rebuilt = Vec::new();
+    if math_page {
+        for group in math::find(&lines, &items, &bars) {
+            if equations.len() + rebuilt.len() >= MAX_EQUATIONS_PER_PAGE {
+                break;
+            }
+            if let Some(eq) = rebuilt_equation(&group, &lines, &items, &bars, &glyphs) {
+                for &l in &group {
+                    in_equation[l] = true;
+                }
+                rebuilt.push(eq);
+            }
+        }
+    }
+    let lines: Vec<Line> = lines.into_iter().zip(in_equation).filter(|(_, e)| !e).map(|(l, _)| l).collect();
     let groups = group_paragraphs(&lines, &items);
     let mut built: Vec<(Paragraph, Vec<(String, f32)>)> = groups
         .into_iter()
@@ -241,12 +389,127 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
     if let Ok(scratch) = Doc::new_empty(doc.lib) {
         let mut writer = Writer::new(&scratch, fonts);
         for (para, line_widths) in &mut built {
-            calibrate(&mut writer, para, line_widths);
+            // A paragraph in one font keeps that font when edited (`SourceFont`), so it
+            // is measured in that font: what is left is the run's own horizontal
+            // scaling and spacing.
+            let texts: Vec<&str> = line_widths.iter().map(|(t, _)| t.as_str()).collect();
+            let source = para.source_object.map(|o| unsafe { page.b().FPDFTextObj_GetFont(page.object(o as i32)) });
+            let natural = match source.filter(|f| !f.is_null()) {
+                Some(font) => Ok(texts.iter().map(|t| pdf_font_width(page.b(), font, para.size, t)).collect()),
+                None => writer.text_widths(&para.font, para.size, &texts),
+            };
+            if let Ok(natural) = natural {
+                calibrate(para, line_widths, &natural);
+            }
         }
     }
     let paragraphs = built.into_iter().map(|(p, _)| p).collect();
 
-    Ok(PageText { width, height, paragraphs, loose })
+    let mut equations: Vec<EquationInfo> = equations.into_iter().map(|(_, e)| e).filter(|e| !e.latex.is_empty()).collect();
+    equations.extend(rebuilt);
+    Ok(PageText { width, height, paragraphs, loose, images, equations })
+}
+
+/// The characters of a page's text objects one by one, by index into `items`. A
+/// character with no mapping in a math font is looked up in the installed font:
+/// PDFium reports its code, which in the Identity-encoded fonts Word embeds is the
+/// glyph id.
+fn read_glyphs(page: &Page, tp: &TextPage, display: &Matrix, items: &[TextObj], fonts: &mut Fonts) -> HashMap<usize, Vec<Glyph>> {
+    let b = page.b();
+    let by_object: HashMap<usize, usize> = items.iter().enumerate().map(|(k, t)| (page.object(t.index as i32) as usize, k)).collect();
+    let mut maps: HashMap<String, Option<Arc<HashMap<u16, char>>>> = HashMap::new();
+    let mut out: HashMap<usize, Vec<Glyph>> = HashMap::new();
+    let count = unsafe { b.FPDFText_CountChars(tp.h) }.clamp(0, MAX_GLYPHS);
+    let mut next = 0;
+    while next < count {
+        let at = next;
+        next += 1;
+        let obj = unsafe { b.FPDFText_GetTextObject(tp.h, at) };
+        let Some(&k) = by_object.get(&(obj as usize)) else { continue };
+        if unsafe { b.FPDFText_IsGenerated(tp.h, at) } == 1 {
+            continue;
+        }
+        let t = &items[k];
+        let code = unsafe { b.FPDFText_GetUnicode(tp.h, at) };
+        // PDFium flags most codes it found no character for, but not one that lands
+        // in a right-to-left script (glyph 1877 reads as Arabic U+0755): in a math
+        // font, a character of a script mathematics never uses is a glyph number too.
+        let unmapped = unsafe { b.FPDFText_HasUnicodeMapError(tp.h, at) } == 1
+            || (math::is_math_font(&t.font_name) && char::from_u32(code).is_some_and(|c| !math::in_math_font(c)));
+        let ch = if unmapped {
+            let map = maps
+                .entry(t.font_name.clone())
+                .or_insert_with(|| if math::is_math_font(&t.font_name) { fonts.glyph_chars(&t.font_spec.family) } else { None });
+            match map {
+                Some(m) => u16::try_from(code).ok().and_then(|g| m.get(&g).copied()).unwrap_or('\u{FFFD}'),
+                None => char::from_u32(code).unwrap_or('\u{FFFD}'),
+            }
+        } else if (0xD800..0xDC00).contains(&code) && next < count {
+            // Past U+FFFF, as a surrogate pair.
+            let low = unsafe { b.FPDFText_GetUnicode(tp.h, next) };
+            if (0xDC00..0xE000).contains(&low) {
+                next += 1;
+                char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)).unwrap_or('\u{FFFD}')
+            } else {
+                '\u{FFFD}'
+            }
+        } else {
+            char::from_u32(code).unwrap_or('\u{FFFD}')
+        };
+        let (mut l, mut r, mut bt, mut top) = (0f64, 0f64, 0f64, 0f64);
+        unsafe { b.FPDFText_GetCharBox(tp.h, at, &mut l, &mut r, &mut bt, &mut top) };
+        let (x0, y0, x1, y1) = display.apply_rect(l as f32, bt as f32, r as f32, top as f32);
+        let (mut ox, mut oy) = (0f64, 0f64);
+        unsafe { b.FPDFText_GetCharOrigin(tp.h, at, &mut ox, &mut oy) };
+        let (_, baseline) = display.apply(ox as f32, oy as f32);
+        let style = math::style_of(&t.font_name, t.font_spec.italic);
+        out.entry(k).or_default().push(Glyph { ch, style, x0, y0, x1, y1, baseline, size: t.size });
+    }
+    out
+}
+
+/// A display equation (lines of `lines`) with its LaTeX rebuilt, or `None` when
+/// nothing could be rebuilt.
+fn rebuilt_equation(group: &[usize], lines: &[Line], items: &[TextObj], bars: &[Bar], glyphs: &HashMap<usize, Vec<Glyph>>) -> Option<EquationInfo> {
+    let members: Vec<usize> = group.iter().flat_map(|&l| lines[l].items.iter().copied()).collect();
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &k in &members {
+        let t = &items[k];
+        (x0, y0, x1, y1) = (x0.min(t.x0), y0.min(t.y0), x1.max(t.x1), y1.max(t.y1));
+    }
+    let size = members.iter().map(|&k| items[k].size).fold(0.0, f32::max);
+    // Rules within the equation's box, not wider than it (a table's rules are).
+    let near: Vec<Bar> = bars
+        .iter()
+        .filter(|b| b.x0 >= x0 - size && b.x1 <= x1 + size && b.y0 >= y0 - 0.5 * size && b.y1 <= y1 + 0.5 * size)
+        .copied()
+        .collect();
+    let gs: Vec<Glyph> = members.iter().flat_map(|k| glyphs.get(k).into_iter().flatten().cloned()).collect();
+    let r = math::rebuild(&gs, &near)?;
+    if r.latex.chars().count() > MAX_LATEX_CHARS {
+        return None;
+    }
+    let mut object_indices: Vec<u32> = members.iter().map(|&k| items[k].index).collect();
+    for b in near.iter().filter(|b| r.bars.contains(&b.index)) {
+        (x0, y0, x1, y1) = (x0.min(b.x0), y0.min(b.y0), x1.max(b.x1), y1.max(b.y1));
+        object_indices.push(b.index);
+    }
+    object_indices.sort_unstable();
+    // The colour most of its characters are drawn in.
+    let mut colors: HashMap<[u8; 3], usize> = HashMap::new();
+    for &k in &members {
+        *colors.entry(items[k].color).or_default() += items[k].text.chars().count();
+    }
+    let color = colors.into_iter().max_by_key(|&(c, n)| (n, c)).map(|(c, _)| c).unwrap_or([0, 0, 0]);
+    Some(EquationInfo {
+        object_indices,
+        bounds: Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 },
+        latex: r.latex,
+        size: r.size,
+        color,
+        baseline: Some(r.baseline),
+        rebuilt: true,
+    })
 }
 
 // ---------- lines ----------
@@ -323,7 +586,7 @@ fn make_line(seg: Vec<usize>, items: &[TextObj]) -> Line {
         if let Some(px1) = prev_x1 {
             let gap = it.ox - px1;
             let boundary_space = text.ends_with(char::is_whitespace) || it.text.starts_with(char::is_whitespace);
-            if gap > 0.18 * it.size && !boundary_space {
+            if gap > 0.18 * it.size && !boundary_space && !cjk_join(&text, &it.text) {
                 text.push(' ');
             }
         }
@@ -364,6 +627,12 @@ fn make_line(seg: Vec<usize>, items: &[TextObj]) -> Line {
         style: best,
         mixed,
     }
+}
+
+/// Whether `before` and `after` meet between two CJK characters, where a gap or a
+/// line break is not a space: CJK text has no spaces between words.
+fn cjk_join(before: &str, after: &str) -> bool {
+    before.chars().next_back().is_some_and(is_cjk) && after.chars().next().is_some_and(is_cjk)
 }
 
 fn collapse_spaces(s: &str) -> String {
@@ -442,17 +711,13 @@ pub fn group_paragraphs(lines: &[Line], items: &[TextObj]) -> Vec<Vec<usize>> {
     paras.into_iter().map(|p| p.lines).collect()
 }
 
-/// Sets `h_scale` so every original line, measured in the substitute font, fits in
-/// the width it had on the page. Justified lines are stretched, so the tightest line
+/// Sets `h_scale` so every original line, measured in the font an edit draws with
+/// (`natural`, one width per line), fits in the width it had on the page. Justified lines are stretched, so the tightest line
 /// is the best estimate of the natural ratio.
-fn calibrate(writer: &mut Writer, para: &mut Paragraph, lines: &[(String, f32)]) {
-    let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
-    let Ok(natural) = writer.text_widths(&para.font, para.size, &texts) else {
-        return;
-    };
+fn calibrate(para: &mut Paragraph, lines: &[(String, f32)], natural: &[f32]) {
     let mut ratio = f32::MAX;
     for ((text, actual), natural) in lines.iter().zip(natural) {
-        if text.chars().count() < 8 || natural <= 0.0 || *actual <= 0.0 {
+        if text.chars().count() < 8 || *natural <= 0.0 || *actual <= 0.0 {
             continue;
         }
         ratio = ratio.min(actual / natural);
@@ -480,7 +745,7 @@ fn make_paragraph(
 
     let mut text = String::new();
     for (i, l) in ls.iter().enumerate() {
-        if i > 0 && !text.ends_with('-') {
+        if i > 0 && !text.ends_with('-') && !cjk_join(&text, l.text.trim()) {
             text.push(' ');
         }
         text.push_str(l.text.trim());
@@ -529,7 +794,7 @@ fn make_paragraph(
     };
 
     let mixed = ls.iter().any(|l| l.mixed);
-    let font = fonts.resolve_display(&style.font_spec, style.font_flags);
+    let font = fonts.resolve_display(&style.font_spec, style.font_flags, &text);
 
     let line_widths = ls.iter().map(|l| (l.text.trim().to_string(), l.x1 - l.x0)).collect();
     let para = Paragraph {
@@ -552,8 +817,20 @@ fn make_paragraph(
         indent,
         h_scale: 1.0,
         mixed_styles: mixed,
+        source_object: (!mixed).then_some(style.index),
     };
     (para, line_widths)
+}
+
+/// Width of `text` in a font of the page, as PDFium measures it.
+fn pdf_font_width(b: &dyn PdfiumLibraryBindings, font: pdfium_render::prelude::FPDF_FONT, size: f32, text: &str) -> f32 {
+    text.chars()
+        .map(|c| {
+            let mut w = 0f32;
+            unsafe { b.FPDFFont_GetGlyphWidth(font, c as u32, size, &mut w) };
+            w
+        })
+        .sum()
 }
 
 // ---------- watermark detection ----------

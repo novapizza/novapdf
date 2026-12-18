@@ -5,7 +5,7 @@ import { cssFamily, estimateBlockBox } from "../lib/fontCss";
 import { loadPageText } from "../lib/pageText";
 import type { RenderRequest } from "../lib/api";
 import { cached, requestRender } from "../lib/renderCache";
-import type { LooseText, NewAnnot, PageEdits, PageText, Paragraph, TextBlock, Watermark } from "../lib/types";
+import type { Equation, EquationInfo, ImageInfo, LooseText, NewAnnot, PageEdits, PageText, Paragraph, TextBlock, Watermark } from "../lib/types";
 import { editsAreEmpty, viewEdits } from "../lib/types";
 import type { PageItem } from "../state/workspace";
 import {
@@ -24,6 +24,7 @@ import { MessageBox } from "./nova/MessageBox";
 import { BUTTON } from "./nova/button-classes";
 import { useInterfaceSize } from "../lib/interfaceSize";
 import { deltaToUnrotated, rotationTransform, toUnrotated } from "../lib/textSelect";
+import { composing } from "../lib/keys";
 
 /**
  * Device pixels per CSS pixel for a page render. The window is zoomed by the interface
@@ -45,7 +46,11 @@ const RENDER_DELAY_MS = 90;
 export type Selection =
   | { kind: "block"; id: string }
   | { kind: "para"; para: Paragraph }
-  | { kind: "loose"; loose: LooseText };
+  | { kind: "loose"; loose: LooseText }
+  | { kind: "image"; image: ImageInfo }
+  /** An equation added in the app (by id) or one in the file. */
+  | { kind: "equation"; id: string }
+  | { kind: "fileEquation"; eq: EquationInfo };
 
 export interface Editing {
   draft: TextBlock;
@@ -67,6 +72,9 @@ export interface SurfaceActions {
   finishEditing(cancel: boolean): void;
   /** Narrow the glyphs slightly so the edited text fits its line budget. */
   fitDraft(): void;
+  /** Opens the equation editor on an equation. */
+  editEquation(pageId: string, target: { kind: "new"; eq: Equation } | { kind: "file"; eq: EquationInfo }): void;
+  moveEquation(pageId: string, eq: Equation, dx: number, dy: number): void;
   /** A form field was filled in: the page's new edits. Changes with the same
    *  `merge` key are one undo step. */
   fillField(pageId: string, edits: PageEdits, merge: string): void;
@@ -88,7 +96,7 @@ interface Props {
   comments: boolean;
   /** New comments can be added (Read only). */
   addable: boolean;
-  tool: "select" | "text";
+  tool: "select" | "text" | "equation";
   watermark: Watermark | null;
   edits: PageEdits;
   selection: Selection | null;
@@ -215,6 +223,14 @@ export const PageSurface = memo(function PageSurface(p: Props) {
     () => (pageText?.paragraphs ?? []).filter((x) => !x.objectIndices.some((i) => removed.has(i))),
     [pageText, removed],
   );
+  const images = useMemo(
+    () => (pageText?.images ?? []).filter((im) => !removed.has(im.objectIndex)),
+    [pageText, removed],
+  );
+  const fileEquations = useMemo(
+    () => (pageText?.equations ?? []).filter((eq) => !eq.objectIndices.some((i) => removed.has(i))),
+    [pageText, removed],
+  );
   const loose = useMemo(
     () => (pageText?.loose ?? []).filter((l) => !removed.has(l.objectIndex)),
     [pageText, removed],
@@ -239,7 +255,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
     <div
       className={`page-surface absolute bg-white${
         editMode ? ` tool-${p.tool}` : ""
-      }${p.tool === "text" && editMode ? " cursor-add" : ""}${p.pickTarget ? " pick-target" : ""}`}
+      }${(p.tool === "text" || p.tool === "equation") && editMode ? " cursor-add" : ""}${p.pickTarget ? " pick-target" : ""}`}
       style={{ top: p.top, left: p.left, width: cssW, height: cssH }}
       data-page={p.number}
       onClick={(e) => {
@@ -277,8 +293,14 @@ export const PageSurface = memo(function PageSurface(p: Props) {
           editMode && interactive && p.tool === "select"
             ? (pt) => {
                 const para = paragraphs.find((x) => inside(x.bounds, pt));
-                if (!para) return false;
-                actions.clickParagraph(page.id, para);
+                if (para) {
+                  actions.clickParagraph(page.id, para);
+                  return true;
+                }
+                // Not on text: the topmost picture there (drawn last, listed last).
+                const pic = [...images].reverse().find((im) => inside(im.bounds, pt));
+                if (!pic) return false;
+                actions.select(page.id, { kind: "image", image: pic });
                 return true;
               }
             : undefined
@@ -335,6 +357,28 @@ export const PageSurface = memo(function PageSurface(p: Props) {
             }}
           />
         ))}
+
+      {editMode &&
+        p.tool === "select" &&
+        !p.pickTarget &&
+        images
+          .filter((im) => sel?.kind === "image" && sel.image.objectIndex === im.objectIndex)
+          .map((im) => (
+            // Only the picked picture is outlined, so a page full of pictures stays
+            // readable. It takes no presses: a click picks it through the page (see
+            // `onTextClick`), so text drawn over a picture still opens and selects.
+            <div
+              key={`i${im.objectIndex}`}
+              className={`ov ov-image ${ovLook(true, false)}`}
+              style={{
+                left: px(im.bounds.x),
+                top: px(im.bounds.y),
+                width: px(im.bounds.width),
+                height: px(im.bounds.height),
+                pointerEvents: "none",
+              }}
+            />
+          ))}
 
       {editMode &&
         p.tool === "select" &&
@@ -400,6 +444,68 @@ export const PageSurface = memo(function PageSurface(p: Props) {
                 actions.editBlock(page.id, b);
               }}
               data-tip={linked ? "Linked" : undefined}
+            />
+          );
+        })}
+
+      {editMode &&
+        p.tool === "select" &&
+        !p.pickTarget &&
+        fileEquations.map((eq) => (
+          <div
+            key={`fe${eq.objectIndices[0]}`}
+            className={`ov ov-eq ${ovLook(sel?.kind === "fileEquation" && sel.eq.objectIndices[0] === eq.objectIndices[0], false)} cursor-pointer`}
+            style={{
+              left: px(eq.bounds.x),
+              top: px(eq.bounds.y),
+              width: px(eq.bounds.width),
+              height: px(eq.bounds.height),
+              pointerEvents: interactive ? "auto" : "none",
+            }}
+            data-tip="Equation"
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.select(page.id, { kind: "fileEquation", eq });
+              actions.editEquation(page.id, { kind: "file", eq });
+            }}
+          />
+        ))}
+
+      {editMode &&
+        (edits.equations ?? []).map((eq) => {
+          const moving = drag?.id === eq.id;
+          const moved = moving ? deltaToUnrotated(drag!.dx, drag!.dy, rotation) : null;
+          const picked = sel?.kind === "equation" && sel.id === eq.id;
+          return (
+            <div
+              key={eq.id}
+              className={`ov ov-eq touch-none ${ovLook(picked, false)} ${moving ? "cursor-grabbing" : "cursor-grab"}${picked ? " selected" : ""}`}
+              style={{
+                left: px(eq.x),
+                top: px(eq.y),
+                width: px(eq.width * eq.size),
+                height: px(eq.height * eq.size),
+                transform: moved ? `translate(${moved.dx}px, ${moved.dy}px)` : undefined,
+                pointerEvents: interactive && p.tool === "select" ? "auto" : "none",
+              }}
+              data-tip="Equation"
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.stopPropagation();
+                actions.select(page.id, { kind: "equation", id: eq.id });
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                setDrag({ id: eq.id, x0: e.clientX, y0: e.clientY, dx: 0, dy: 0 });
+              }}
+              onPointerMove={(e) => drag && setDrag({ ...drag, dx: e.clientX - drag.x0, dy: e.clientY - drag.y0 })}
+              onPointerUp={() => {
+                if (!drag) return;
+                const { dx, dy } = deltaToUnrotated(drag.dx, drag.dy, rotation);
+                setDrag(null);
+                // A drag moves it; a click opens it for editing.
+                if (Math.hypot(dx, dy) > 2) actions.moveEquation(page.id, eq, dx / scale, dy / scale);
+                else actions.editEquation(page.id, { kind: "new", eq });
+              }}
+              onClick={(e) => e.stopPropagation()}
             />
           );
         })}
@@ -488,7 +594,9 @@ function InlineEditor(props: {
         // Both close the box by blurring it first: macOS only takes down its
         // autocomplete pop-up on a blur, and a box removed while focused left it
         // on screen.
-        if (e.key === "Escape") {
+        if (composing(e)) {
+          // An input method's Enter or Esc: leave it to the input method.
+        } else if (e.key === "Escape") {
           e.preventDefault();
           cancelling.current = true;
           e.currentTarget.blur();
