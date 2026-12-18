@@ -425,3 +425,23 @@ mod more_tests {
         assert!(rest.windows(2).all(|w| w[0] <= w[1]), "rest is sorted case-insensitively");
     }
 }
+
+#[test]
+fn glyph_maps_read_substituted_and_size_variant_glyphs() {
+    let mut fonts = Fonts::new();
+    assert!(fonts.glyph_chars("No Such Font Family").is_none());
+    // Cached, missing or not.
+    assert!(fonts.glyph_chars("No Such Font Family").is_none());
+    if !fonts.has_family("Cambria Math") {
+        eprintln!("Cambria Math is not installed, skipped");
+        return;
+    }
+    let map = fonts.glyph_chars("Cambria Math").unwrap();
+    let forms = |c: char| map.values().filter(|&&m| m == c).count();
+    // 𝑡 has its own glyph and a script size (`ssty`); ∑ has display sizes (MATH);
+    // ⟨ has stretched sizes.
+    assert!(forms('𝑡') >= 2, "{}", forms('𝑡'));
+    assert!(forms('∑') >= 2, "{}", forms('∑'));
+    assert!(forms('⟨') >= 2, "{}", forms('⟨'));
+    assert!(std::sync::Arc::ptr_eq(&map, &fonts.glyph_chars("Cambria Math").unwrap()));
+}

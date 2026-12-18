@@ -1,8 +1,10 @@
 // Equations: typed as LaTeX with the Equation tool, drawn on the page, saved, and
-// opened again in a fresh app instance with their LaTeX to edit.
+// opened again in a fresh app instance with their LaTeX to edit. An equation Word
+// drew opens with LaTeX rebuilt from the page.
 import type { Page } from "@playwright/test";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { MATH } from "./fixtures/make-pdfs.mjs";
 import { FIXTURES, WORK_DIR } from "./paths";
 import { type App, docBar, expect, launchApp, pageField, pickTool, showView, test, toast, unsavedDot } from "./app";
 
@@ -61,6 +63,49 @@ test.describe("equations", () => {
       await eq.click();
       await expect(latexBox(fresh.page)).toHaveValue("\\frac{a}{b} + \\sqrt{x}");
       await expect(fresh.page.getByRole("button", { name: "Update" })).toBeEnabled();
+    } finally {
+      await fresh.close();
+    }
+  });
+});
+
+test.describe("equations Word drew", () => {
+  const saved = outPath("word-equation");
+  test.use({ appOptions: { grants: [FIXTURES.math], saveTo: saved } });
+
+  test("opens with LaTeX rebuilt from the page, and an update replaces it", async ({ app }) => {
+    test.skip(!existsSync(FIXTURES.math), "Cambria Math is not installed");
+    const { page } = app;
+    await openInEdit(app, FIXTURES.math);
+    // The equation is not a paragraph: only the line of prose is.
+    await expect(surface(page).locator(".ov-para")).toHaveCount(1);
+    const eq = surface(page).locator(".ov-eq");
+    await expect(eq).toHaveCount(1);
+    await eq.click();
+    await expect(latexBox(page)).toHaveValue(MATH.latex);
+    await expect(page.getByText(/Read from the page/)).toBeVisible();
+
+    await latexBox(page).fill("y = \\frac{1}{N+1}");
+    await expect(page.getByRole("img", { name: "Preview" })).toBeVisible();
+    const img = surface(page).locator("img.page-image");
+    const before = await img.getAttribute("src");
+    await page.getByRole("button", { name: "Update" }).click();
+    await expect(latexBox(page)).toHaveCount(0);
+    await expect(img).not.toHaveAttribute("src", before!);
+    await expect(surface(page).locator(".ov-eq")).toHaveCount(1);
+
+    await page.getByRole("button", { name: /Save as/ }).click();
+    await expect(toast(page, /^Saved to/)).toBeVisible();
+
+    const fresh = await launchApp({ grants: [saved] });
+    try {
+      await openInEdit(fresh, saved);
+      const again = surface(fresh.page).locator(".ov-eq");
+      await expect(again).toHaveCount(1);
+      await again.click();
+      // Now NovaQuire's own: its LaTeX, as typed.
+      await expect(latexBox(fresh.page)).toHaveValue("y = \\frac{1}{N+1}");
+      await expect(fresh.page.getByText(/Read from the page/)).toHaveCount(0);
     } finally {
       await fresh.close();
     }

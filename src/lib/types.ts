@@ -114,12 +114,17 @@ export interface Equation {
 
 /** An equation in the file that NovaQuire added, with its LaTeX. */
 export interface EquationInfo {
-  /** Its path objects, removed when it is edited or deleted. */
+  /** The objects that draw it, removed when it is edited or deleted. */
   objectIndices: number[];
   bounds: Rect;
   latex: string;
   size: number;
   color: RGB;
+  /** An equation Word or LaTeX drew: its LaTeX was rebuilt from where its
+   *  characters sit, a best guess for the user to check, and `baseline` is its
+   *  main baseline, where an edit puts the new one's. */
+  rebuilt?: boolean;
+  baseline?: number;
 }
 
 /** A picture of the page swapped for one the user picked: it keeps the old one's

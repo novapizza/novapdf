@@ -1,22 +1,29 @@
 //! Reads a page's text objects and groups them into editable paragraphs.
 
+use std::collections::HashMap;
 use std::ffi::{c_int, c_ulong};
+use std::sync::Arc;
 
 use pdfium_render::prelude::{FPDF_PAGEOBJECT, PdfiumLibraryBindings};
 
 use super::edit::{EQUATION_MARK, Writer, decode_latex};
 use super::fonts::{Fonts, guess_from_pdf, is_cjk};
+use super::math::{self, Bar, Glyph};
 use super::pdf::{
     Doc, FPDF_ANNOT_WATERMARK, FPDF_OBJECT_NAME, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_TEXT, FPDF_TEXTRENDERMODE_INVISIBLE, Page, TextPage,
     obj_bounds, obj_fill, obj_matrix, read_cstr, read_utf16, read_utf16_out, upright,
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
-    Align, EquationInfo, FontSpec, ImageInfo, LooseText, MAX_EQUATIONS_PER_PAGE, MAX_LISTED_IMAGES, MAX_WM_CANDIDATES, MAX_WM_KEY_CHARS, PageText, PageWatermarks, Paragraph,
-    Rect, WatermarkCandidate, WatermarkScan,
+    Align, EquationInfo, FontSpec, ImageInfo, LooseText, MAX_EQUATIONS_PER_PAGE, MAX_LATEX_CHARS, MAX_LISTED_IMAGES, MAX_WM_CANDIDATES, MAX_WM_KEY_CHARS, PageText,
+    PageWatermarks, Paragraph, Rect, WatermarkCandidate, WatermarkScan,
 };
 
 const MAX_TEXT_OBJECTS: i32 = 50_000;
+/// Most thin rules (fraction bars) a page's equations are read with.
+const MAX_BARS: usize = 4_000;
+/// Most characters of a page read one by one for its equations.
+const MAX_GLYPHS: i32 = 200_000;
 
 pub struct TextObj {
     pub index: u32,
@@ -251,6 +258,8 @@ fn add_equation_part(
                 latex: String::new(),
                 size: 0.0,
                 color: [cr, cg, cb],
+                baseline: None,
+                rebuilt: false,
             };
             equations.push((part.id.clone(), info));
             equations.len() - 1
@@ -288,6 +297,7 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
     let mut loose = Vec::new();
     let mut images = Vec::new();
     let mut equations: Vec<(String, EquationInfo)> = Vec::new();
+    let mut bars: Vec<Bar> = Vec::new();
     for i in 0..count {
         let obj = page.object(i);
         if obj.is_null() {
@@ -295,6 +305,17 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
         }
         if let Some(part) = equation_part(page.b(), obj) {
             add_equation_part(&mut equations, part, i as u32, page.b(), obj, &display);
+            continue;
+        }
+        if unsafe { page.b().FPDFPageObj_GetType(obj) } == FPDF_PAGEOBJ_PATH {
+            if bars.len() < MAX_BARS
+                && let Some([l, bt, r, t]) = obj_bounds(page.b(), obj)
+            {
+                let (x0, y0, x1, y1) = display.apply_rect(l, bt, r, t);
+                if math::is_bar(x0, y0, x1, y1) {
+                    bars.push(Bar { index: i as u32, x0, y0, x1, y1 });
+                }
+            }
             continue;
         }
         if unsafe { page.b().FPDFPageObj_GetType(obj) } == FPDF_PAGEOBJ_IMAGE {
@@ -326,7 +347,36 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
         }
     }
 
+    // Equations. A math font's characters are read one by one, with what the glyphs
+    // Word leaves unmapped draw; display equations come out of the paragraphs and
+    // are listed with LaTeX rebuilt from where their characters sit.
+    let math_page = items.iter().any(|t| math::is_math_font(&t.font_name));
+    let glyphs = if math_page { read_glyphs(&page, &tp, &display, &items, fonts) } else { HashMap::new() };
+    for (&k, gs) in &glyphs {
+        if math::is_math_font(&items[k].font_name) {
+            let text = normalize_text(&gs.iter().map(|g| g.ch).collect::<String>());
+            if !text.trim().is_empty() {
+                items[k].text = text;
+            }
+        }
+    }
     let lines = build_lines(&items);
+    let mut in_equation = vec![false; lines.len()];
+    let mut rebuilt = Vec::new();
+    if math_page {
+        for group in math::find(&lines, &items, &bars) {
+            if equations.len() + rebuilt.len() >= MAX_EQUATIONS_PER_PAGE {
+                break;
+            }
+            if let Some(eq) = rebuilt_equation(&group, &lines, &items, &bars, &glyphs) {
+                for &l in &group {
+                    in_equation[l] = true;
+                }
+                rebuilt.push(eq);
+            }
+        }
+    }
+    let lines: Vec<Line> = lines.into_iter().zip(in_equation).filter(|(_, e)| !e).map(|(l, _)| l).collect();
     let groups = group_paragraphs(&lines, &items);
     let mut built: Vec<(Paragraph, Vec<(String, f32)>)> = groups
         .into_iter()
@@ -355,8 +405,111 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
     }
     let paragraphs = built.into_iter().map(|(p, _)| p).collect();
 
-    let equations = equations.into_iter().map(|(_, e)| e).filter(|e| !e.latex.is_empty()).collect();
+    let mut equations: Vec<EquationInfo> = equations.into_iter().map(|(_, e)| e).filter(|e| !e.latex.is_empty()).collect();
+    equations.extend(rebuilt);
     Ok(PageText { width, height, paragraphs, loose, images, equations })
+}
+
+/// The characters of a page's text objects one by one, by index into `items`. A
+/// character with no mapping in a math font is looked up in the installed font:
+/// PDFium reports its code, which in the Identity-encoded fonts Word embeds is the
+/// glyph id.
+fn read_glyphs(page: &Page, tp: &TextPage, display: &Matrix, items: &[TextObj], fonts: &mut Fonts) -> HashMap<usize, Vec<Glyph>> {
+    let b = page.b();
+    let by_object: HashMap<usize, usize> = items.iter().enumerate().map(|(k, t)| (page.object(t.index as i32) as usize, k)).collect();
+    let mut maps: HashMap<String, Option<Arc<HashMap<u16, char>>>> = HashMap::new();
+    let mut out: HashMap<usize, Vec<Glyph>> = HashMap::new();
+    let count = unsafe { b.FPDFText_CountChars(tp.h) }.clamp(0, MAX_GLYPHS);
+    let mut next = 0;
+    while next < count {
+        let at = next;
+        next += 1;
+        let obj = unsafe { b.FPDFText_GetTextObject(tp.h, at) };
+        let Some(&k) = by_object.get(&(obj as usize)) else { continue };
+        if unsafe { b.FPDFText_IsGenerated(tp.h, at) } == 1 {
+            continue;
+        }
+        let t = &items[k];
+        let code = unsafe { b.FPDFText_GetUnicode(tp.h, at) };
+        // PDFium flags most codes it found no character for, but not one that lands
+        // in a right-to-left script (glyph 1877 reads as Arabic U+0755): in a math
+        // font, a character of a script mathematics never uses is a glyph number too.
+        let unmapped = unsafe { b.FPDFText_HasUnicodeMapError(tp.h, at) } == 1
+            || (math::is_math_font(&t.font_name) && char::from_u32(code).is_some_and(|c| !math::in_math_font(c)));
+        let ch = if unmapped {
+            let map = maps
+                .entry(t.font_name.clone())
+                .or_insert_with(|| if math::is_math_font(&t.font_name) { fonts.glyph_chars(&t.font_spec.family) } else { None });
+            match map {
+                Some(m) => u16::try_from(code).ok().and_then(|g| m.get(&g).copied()).unwrap_or('\u{FFFD}'),
+                None => char::from_u32(code).unwrap_or('\u{FFFD}'),
+            }
+        } else if (0xD800..0xDC00).contains(&code) && next < count {
+            // Past U+FFFF, as a surrogate pair.
+            let low = unsafe { b.FPDFText_GetUnicode(tp.h, next) };
+            if (0xDC00..0xE000).contains(&low) {
+                next += 1;
+                char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)).unwrap_or('\u{FFFD}')
+            } else {
+                '\u{FFFD}'
+            }
+        } else {
+            char::from_u32(code).unwrap_or('\u{FFFD}')
+        };
+        let (mut l, mut r, mut bt, mut top) = (0f64, 0f64, 0f64, 0f64);
+        unsafe { b.FPDFText_GetCharBox(tp.h, at, &mut l, &mut r, &mut bt, &mut top) };
+        let (x0, y0, x1, y1) = display.apply_rect(l as f32, bt as f32, r as f32, top as f32);
+        let (mut ox, mut oy) = (0f64, 0f64);
+        unsafe { b.FPDFText_GetCharOrigin(tp.h, at, &mut ox, &mut oy) };
+        let (_, baseline) = display.apply(ox as f32, oy as f32);
+        let style = math::style_of(&t.font_name, t.font_spec.italic);
+        out.entry(k).or_default().push(Glyph { ch, style, x0, y0, x1, y1, baseline, size: t.size });
+    }
+    out
+}
+
+/// A display equation (lines of `lines`) with its LaTeX rebuilt, or `None` when
+/// nothing could be rebuilt.
+fn rebuilt_equation(group: &[usize], lines: &[Line], items: &[TextObj], bars: &[Bar], glyphs: &HashMap<usize, Vec<Glyph>>) -> Option<EquationInfo> {
+    let members: Vec<usize> = group.iter().flat_map(|&l| lines[l].items.iter().copied()).collect();
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &k in &members {
+        let t = &items[k];
+        (x0, y0, x1, y1) = (x0.min(t.x0), y0.min(t.y0), x1.max(t.x1), y1.max(t.y1));
+    }
+    let size = members.iter().map(|&k| items[k].size).fold(0.0, f32::max);
+    // Rules within the equation's box, not wider than it (a table's rules are).
+    let near: Vec<Bar> = bars
+        .iter()
+        .filter(|b| b.x0 >= x0 - size && b.x1 <= x1 + size && b.y0 >= y0 - 0.5 * size && b.y1 <= y1 + 0.5 * size)
+        .copied()
+        .collect();
+    let gs: Vec<Glyph> = members.iter().flat_map(|k| glyphs.get(k).into_iter().flatten().cloned()).collect();
+    let r = math::rebuild(&gs, &near)?;
+    if r.latex.chars().count() > MAX_LATEX_CHARS {
+        return None;
+    }
+    let mut object_indices: Vec<u32> = members.iter().map(|&k| items[k].index).collect();
+    for b in near.iter().filter(|b| r.bars.contains(&b.index)) {
+        (x0, y0, x1, y1) = (x0.min(b.x0), y0.min(b.y0), x1.max(b.x1), y1.max(b.y1));
+        object_indices.push(b.index);
+    }
+    object_indices.sort_unstable();
+    // The colour most of its characters are drawn in.
+    let mut colors: HashMap<[u8; 3], usize> = HashMap::new();
+    for &k in &members {
+        *colors.entry(items[k].color).or_default() += items[k].text.chars().count();
+    }
+    let color = colors.into_iter().max_by_key(|&(c, n)| (n, c)).map(|(c, _)| c).unwrap_or([0, 0, 0]);
+    Some(EquationInfo {
+        object_indices,
+        bounds: Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 },
+        latex: r.latex,
+        size: r.size,
+        color,
+        baseline: Some(r.baseline),
+        rebuilt: true,
+    })
 }
 
 // ---------- lines ----------

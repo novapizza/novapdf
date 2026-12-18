@@ -17,11 +17,16 @@
 //             about 300 ppi (for Compress), see PHOTO.
 // form.pdf    1 Letter page with a form (AcroForm), see FORM: a text field under a
 //             parent field, a check box, a radio group and a dropdown.
+// math.pdf    2 Letter pages. Page 1: a line of prose and an equation set as Word sets
+//             one, see MATH: Cambria Math (cut out of the installed cambria.ttc)
+//             embedded with Identity-H and no ToUnicode, so every character reads
+//             as its glyph number; the fraction's bar a filled rectangle. Only
+//             written where Cambria Math is installed (Windows).
 // not-a.pdf   Text with a .pdf name (must be rejected).
 // letter.docx  A two-page Word file (Letter size, a page break between two paragraphs),
 //             see LETTER. A stored zip written by hand, like the PDFs.
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 
@@ -320,6 +325,134 @@ export const SAMPLE = {
 
 /** form.pdf: field names, the values in the file, and where the fields are (PDF
  *  points from the page's top-left). */
+/** math.pdf: y = 1/N, and the LaTeX the app rebuilds from it. */
+export const MATH = { prose: "The share of requests is", latex: "y = \\frac{1}{N}" };
+
+/** One face of a font collection (.ttc) as a font file of its own: its table
+ *  directory and a copy of each of its tables. */
+function collectionFace(data, wanted) {
+  if (data.toString("latin1", 0, 4) !== "ttcf") return data;
+  for (let i = 0; i < data.readUInt32BE(8); i++) {
+    const dir = data.readUInt32BE(12 + 4 * i);
+    const tables = data.readUInt16BE(dir + 4);
+    const records = [];
+    const bodies = [];
+    let at = 12 + 16 * tables;
+    for (let k = 0; k < tables; k++) {
+      const r = dir + 12 + 16 * k;
+      const offset = data.readUInt32BE(r + 8);
+      const length = data.readUInt32BE(r + 12);
+      const record = Buffer.alloc(16);
+      data.copy(record, 0, r, r + 8);
+      record.writeUInt32BE(at, 8);
+      record.writeUInt32BE(length, 12);
+      const body = Buffer.alloc((length + 3) & ~3);
+      data.copy(body, 0, offset, offset + length);
+      records.push(record);
+      bodies.push(body);
+      at += body.length;
+    }
+    const face = Buffer.concat([data.subarray(dir, dir + 12), ...records, ...bodies]);
+    if (fontName(face) === wanted) return face;
+  }
+  return null;
+}
+
+function fontTable(font, tag) {
+  for (let k = 0; k < font.readUInt16BE(4); k++) {
+    const r = 12 + 16 * k;
+    if (font.toString("latin1", r, r + 4) === tag) return font.subarray(font.readUInt32BE(r + 8), font.readUInt32BE(r + 8) + font.readUInt32BE(r + 12));
+  }
+  throw new Error(`no ${tag} table`);
+}
+
+/** The font's full name (name 4, Windows platform). */
+function fontName(font) {
+  const t = fontTable(font, "name");
+  const strings = t.readUInt16BE(4);
+  for (let k = 0; k < t.readUInt16BE(2); k++) {
+    const r = 6 + 12 * k;
+    if (t.readUInt16BE(r) === 3 && t.readUInt16BE(r + 6) === 4) {
+      const start = strings + t.readUInt16BE(r + 10);
+      return Buffer.from(t.subarray(start, start + t.readUInt16BE(r + 8))).swap16().toString("utf16le");
+    }
+  }
+  return null;
+}
+
+/** The glyph a character maps to, from the font's format 12 (full Unicode) cmap. */
+function glyphOf(font, ch) {
+  const cp = ch.codePointAt(0);
+  const t = fontTable(font, "cmap");
+  for (let k = 0; k < t.readUInt16BE(2); k++) {
+    const r = 4 + 8 * k;
+    const sub = t.readUInt32BE(r + 4);
+    if (t.readUInt16BE(r) !== 3 || t.readUInt16BE(r + 2) !== 10 || t.readUInt16BE(sub) !== 12) continue;
+    for (let g = 0; g < t.readUInt32BE(sub + 12); g++) {
+      const at = sub + 16 + 12 * g;
+      if (cp >= t.readUInt32BE(at) && cp <= t.readUInt32BE(at + 4)) return t.readUInt32BE(at + 8) + cp - t.readUInt32BE(at);
+    }
+  }
+  throw new Error(`no glyph for ${ch}`);
+}
+
+/** math.pdf, or null without Cambria Math. */
+function buildMathPdf() {
+  const ttc = join(process.env.WINDIR ?? "C:\\Windows", "Fonts", "cambria.ttc");
+  if (!existsSync(ttc)) return null;
+  const font = collectionFace(readFileSync(ttc), "Cambria Math");
+  if (!font) return null;
+  const glyph = (size, x, y, ch) => `BT /F3 ${size} Tf 1 0 0 1 ${x} ${y} Tm <${glyphOf(font, ch).toString(16).padStart(4, "0")}> Tj ET`;
+  const page1 = [
+    `BT /F1 12 Tf 72 720 Td (${MATH.prose}) Tj ET`,
+    glyph(10, 250, 650, "𝑦"),
+    glyph(10, 258, 650, "="),
+    glyph(10, 272, 657.6, "1"),
+    "269.5 653 10.5 0.6 re f",
+    glyph(10, 270.5, 643.7, "𝑁"),
+  ].join("\n");
+  const page2 = "BT /F1 12 Tf 72 720 Td (Second page.) Tj ET";
+  const objs = [];
+  const add = (body) => objs.push(body) && objs.length;
+  const stream = (dict, bytes) => add([dict.replace(">>", ` /Length ${bytes.length} >>`), bytes]);
+  const catalog = add(null);
+  const pages = add(null);
+  const f1 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+  const file = stream(`<< /Length1 ${font.length} >>`, font);
+  const descriptor = add(
+    `<< /Type /FontDescriptor /FontName /ABCDEF+CambriaMath /Flags 4 /FontBBox [-1475 -2463 3000 3000] /ItalicAngle 0 ` +
+      `/Ascent 950 /Descent -222 /CapHeight 667 /StemV 80 /FontFile2 ${file} 0 R >>`,
+  );
+  const cid = add(
+    `<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+CambriaMath /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> ` +
+      `/FontDescriptor ${descriptor} 0 R /CIDToGIDMap /Identity /DW 1000 >>`,
+  );
+  const f3 = add(`<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+CambriaMath /Encoding /Identity-H /DescendantFonts [${cid} 0 R] >>`);
+  const kids = [page1, page2].map((content) => {
+    const c = stream("<< >>", Buffer.from(content, "latin1"));
+    return add(`<< /Type /Page /Parent ${pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${f1} 0 R /F3 ${f3} 0 R >> >> /Contents ${c} 0 R >>`);
+  });
+  objs[catalog - 1] = `<< /Type /Catalog /Pages ${pages} 0 R >>`;
+  objs[pages - 1] = `<< /Type /Pages /Kids [${kids.map((k) => `${k} 0 R`).join(" ")}] /Count ${kids.length} >>`;
+
+  const parts = [Buffer.from("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n", "latin1")];
+  let size = parts[0].length;
+  const offsets = [];
+  objs.forEach((body, i) => {
+    offsets.push(size);
+    const chunk = Array.isArray(body)
+      ? Buffer.concat([Buffer.from(`${i + 1} 0 obj\n${body[0]}\nstream\n`, "latin1"), body[1], Buffer.from("\nendstream\nendobj\n", "latin1")])
+      : Buffer.from(`${i + 1} 0 obj\n${body}\nendobj\n`, "latin1");
+    parts.push(chunk);
+    size += chunk.length;
+  });
+  let tail = `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (const o of offsets) tail += `${String(o).padStart(10, "0")} 00000 n \n`;
+  tail += `trailer\n<< /Size ${objs.length + 1} /Root ${catalog} 0 R >>\nstartxref\n${size}\n%%EOF\n`;
+  parts.push(Buffer.from(tail, "latin1"));
+  return Buffer.concat(parts);
+}
+
 export const FORM = {
   name: { label: "applicant.name", value: "Old name" },
   agree: { label: "agree" },
@@ -423,6 +556,8 @@ export function writeFixtures(dir) {
     }),
   );
   writeFileSync(join(dir, "form.pdf"), buildFormPdf());
+  const math = buildMathPdf();
+  if (math) writeFileSync(join(dir, "math.pdf"), math);
   writeFileSync(join(dir, "red.png"), solidPng(64, [230, 20, 20]));
   writeFileSync(join(dir, "not-a.pdf"), "This is plain text pretending to be a PDF.\n");
   writeFileSync(
@@ -442,6 +577,7 @@ export function writeFixtures(dir) {
     protected: join(dir, "protected.pdf"),
     photo: join(dir, "photo.pdf"),
     letter: join(dir, "letter.docx"),
+    math: math ? join(dir, "math.pdf") : null,
   };
 }
 

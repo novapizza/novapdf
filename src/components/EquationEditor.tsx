@@ -28,6 +28,8 @@ export function EquationEditor(props: {
   onCancel: () => void;
   /** An equation already on the page can be deleted from here. */
   onDelete?: () => void;
+  /** The LaTeX was rebuilt from the page, for the user to check. */
+  rebuilt?: boolean;
 }) {
   const [draft, setDraft] = useState(props.initial);
   const [result, setResult] = useState<{ latex: string; t: Typeset } | { latex: string; error: string } | null>(null);
@@ -103,6 +105,11 @@ export function EquationEditor(props: {
       {error && (
         <p role="alert" className="equation-error text-xs text-danger">
           {error}
+        </p>
+      )}
+      {props.rebuilt && (
+        <p className="equation-rebuilt text-xs text-fg-secondary">
+          Read from the page. Check it against the equation before you update.
         </p>
       )}
       <div className="flex items-center gap-1.5">

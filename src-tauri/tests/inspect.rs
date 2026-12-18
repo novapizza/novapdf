@@ -1,6 +1,6 @@
 //! Developer tool: renders and extracts a PDF given in NOVAPDF_INSPECT.
 //!   NOVAPDF_INSPECT=path/to/file.pdf cargo test --test inspect -- --ignored --nocapture
-//! Writes target/inspect-<n>.png and prints the paragraphs found on each page.
+//! Writes target/inspect-<n>.png and prints the paragraphs and equations found on each page.
 
 use std::path::PathBuf;
 
@@ -27,6 +27,9 @@ fn inspect() {
         let text = extract::extract_page(&doc, i, &mut fonts).unwrap();
         for p in &text.paragraphs {
             println!("  [{} {:.1}pt] {}", p.font.family, p.size, p.text);
+        }
+        for e in &text.equations {
+            println!("  {{equation{} {:.1}pt}} {}", if e.rebuilt { ", rebuilt" } else { "" }, e.size, e.latex);
         }
         for l in &text.loose {
             println!("  (loose{}) {}", if l.watermark_mark { ", watermark" } else { "" }, l.text);

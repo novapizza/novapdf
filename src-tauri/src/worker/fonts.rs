@@ -179,6 +179,7 @@ pub enum FontSource {
 pub struct Fonts {
     db: Option<fontdb::Database>,
     data: HashMap<fontdb::ID, Option<Arc<Vec<u8>>>>,
+    glyph_maps: HashMap<String, Option<Arc<HashMap<u16, char>>>>,
 }
 
 impl Default for Fonts {
@@ -189,7 +190,7 @@ impl Default for Fonts {
 
 impl Fonts {
     pub fn new() -> Self {
-        Self { db: None, data: HashMap::new() }
+        Self { db: None, data: HashMap::new(), glyph_maps: HashMap::new() }
     }
 
     fn db(&mut self) -> &fontdb::Database {
@@ -307,6 +308,30 @@ impl Fonts {
         ))
     }
 
+    /// Which character each glyph of an installed font draws, for reading text
+    /// whose file maps glyphs to no character: Word embeds Cambria Math so, and its
+    /// equations' script-size letters and stretched brackets read as glyph numbers.
+    /// Cached per family; `None` when the family is not installed.
+    pub fn glyph_chars(&mut self, family: &str) -> Option<Arc<HashMap<u16, char>>> {
+        if let Some(map) = self.glyph_maps.get(family) {
+            return map.clone();
+        }
+        let map = self.installed_name(family).and_then(|name| {
+            let query = fontdb::Query {
+                families: &[fontdb::Family::Name(&name)],
+                weight: fontdb::Weight::NORMAL,
+                stretch: fontdb::Stretch::Normal,
+                style: fontdb::Style::Normal,
+            };
+            let id = self.db().query(&query)?;
+            self.db()
+                .with_face_data(id, |data, index| ttf_parser::Face::parse(data, index).ok().map(|face| Arc::new(glyph_map(&face))))
+                .flatten()
+        });
+        self.glyph_maps.insert(family.to_string(), map.clone());
+        map
+    }
+
     fn load_face(&mut self, family: &str, bold: bool, italic: bool) -> Option<(fontdb::ID, Arc<Vec<u8>>)> {
         let family = self.installed_name(family)?;
         let query = fontdb::Query {
@@ -332,7 +357,7 @@ impl Fonts {
 /// most CJK system fonts ship) is cut down to that face: its table directory, and a
 /// copy of each table it uses. `None` if the file is malformed, the face does not
 /// exist, or the result would be over `MAX_FONT_FILE_BYTES`.
-pub(crate) fn face_file(data: &[u8], index: u32) -> Option<Vec<u8>> {
+pub fn face_file(data: &[u8], index: u32) -> Option<Vec<u8>> {
     if data.get(..4)? != b"ttcf" {
         return (index == 0 && data.len() <= MAX_FONT_FILE_BYTES).then(|| data.to_vec());
     }
@@ -364,6 +389,88 @@ pub(crate) fn face_file(data: &[u8], index: u32) -> Option<Vec<u8>> {
     }
     out.extend_from_slice(&body);
     Some(out)
+}
+
+/// Most glyphs a glyph map holds (a font has at most 65 536).
+const MAX_GLYPH_MAP: usize = 65_536;
+
+/// Which character each glyph of a font draws: the glyphs its character map
+/// names, then the forms its single and alternate substitutions make of those
+/// (script sizes, `ssty`), then its MATH size variants (big operators, stretched
+/// brackets), each drawing its source's character.
+pub(crate) fn glyph_map(face: &ttf_parser::Face) -> HashMap<u16, char> {
+    use ttf_parser::GlyphId;
+    use ttf_parser::gsub::{SingleSubstitution, SubstitutionSubtable};
+
+    let mut map: HashMap<u16, char> = HashMap::new();
+    if let Some(cmap) = face.tables().cmap {
+        for sub in cmap.subtables {
+            if !sub.is_unicode() {
+                continue;
+            }
+            let mut found: Vec<(u16, char)> = Vec::new();
+            sub.codepoints(|cp| {
+                if let (Some(c), Some(g)) = (char::from_u32(cp), sub.glyph_index(cp)) {
+                    found.push((g.0, c));
+                }
+            });
+            // A glyph several characters map to reads as the lowest of them.
+            found.sort_unstable();
+            for (g, c) in found {
+                map.entry(g).or_insert(c);
+            }
+        }
+    }
+
+    let gsub = face.tables().gsub;
+    let variants = face.tables().math.and_then(|m| m.variants);
+    let mut queue: Vec<u16> = map.keys().copied().collect();
+    queue.sort_unstable();
+    let mut at = 0;
+    while at < queue.len() && map.len() < MAX_GLYPH_MAP {
+        let g = GlyphId(queue[at]);
+        at += 1;
+        let c = map[&g.0];
+        let mut made: Vec<GlyphId> = Vec::new();
+        if let Some(gsub) = gsub {
+            for lookup in gsub.lookups {
+                for k in 0..lookup.subtables.len() {
+                    match lookup.subtables.get::<SubstitutionSubtable>(k) {
+                        Some(SubstitutionSubtable::Single(SingleSubstitution::Format1 { coverage, delta })) => {
+                            if coverage.contains(g) {
+                                made.push(GlyphId((i32::from(g.0) + i32::from(delta)) as u16));
+                            }
+                        }
+                        Some(SubstitutionSubtable::Single(SingleSubstitution::Format2 { coverage, substitutes })) => {
+                            if let Some(v) = coverage.get(g).and_then(|ix| substitutes.get(ix)) {
+                                made.push(v);
+                            }
+                        }
+                        Some(SubstitutionSubtable::Alternate(alt)) => {
+                            if let Some(set) = alt.coverage.get(g).and_then(|ix| alt.alternate_sets.get(ix)) {
+                                made.extend(set.alternates);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(v) = variants {
+            for constructions in [v.vertical_constructions, v.horizontal_constructions] {
+                if let Some(construction) = constructions.get(g) {
+                    made.extend(construction.variants.into_iter().map(|v| v.variant_glyph));
+                }
+            }
+        }
+        for v in made {
+            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(v.0) {
+                e.insert(c);
+                queue.push(v.0);
+            }
+        }
+    }
+    map
 }
 
 /// The CJK writing systems, each with its own fonts: the same character is drawn

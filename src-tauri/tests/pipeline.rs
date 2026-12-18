@@ -1059,6 +1059,176 @@ not really".to_vec();
     // ---- 28. Equations: drawn as path objects tagged with their LaTeX, read back for
     // editing, and replaced by an edit.
     equation_section(&lib, &mut fonts);
+
+    // ---- 29. Equations Word drew: Cambria Math embedded with a ToUnicode map that
+    // leaves out its script-size and display-size glyphs. Found apart from the prose,
+    // read with those glyphs' characters, rebuilt as LaTeX, and removed by an edit.
+    word_equation_section(&lib, &mut fonts);
+}
+
+/// Cambria Math, cut out of its collection, when it is installed (Windows).
+fn cambria_math() -> Option<Vec<u8>> {
+    let windir = std::env::var_os("WINDIR")?;
+    let data = std::fs::read(PathBuf::from(windir).join("Fonts").join("cambria.ttc")).ok()?;
+    let faces = ttf_parser::fonts_in_collection(&data)?;
+    (0..faces).find_map(|i| {
+        let face = ttf_parser::Face::parse(&data, i).ok()?;
+        let family = face.names().into_iter().find(|n| n.name_id == ttf_parser::name_id::FULL_NAME && n.is_unicode())?.to_string()?;
+        (family == "Cambria Math").then(|| novapdf_lib::worker::fonts::face_file(&data, i)).flatten()
+    })
+}
+
+/// A page laid out as Word sets ST-EX = 1/|B_ST| ∑_{i∈B_ST} EX_i: Times for the
+/// name, every other character a glyph of Cambria Math (`codes`: font size, x, y,
+/// glyph id), the fraction's bar a filled rectangle. The ToUnicode map has only
+/// `mapped`. Prose above, and a prose line with 𝑥 and a script-size t in it.
+fn word_equation_pdf(math: &[u8], codes: &[(f32, f32, f32, u16)], bar: [f32; 4], mapped: &[(u16, char)], inline: &[(f32, f32, f32, u16)]) -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let times = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Times-Roman", "Encoding" => "WinAnsiEncoding" });
+    let file = doc.add_object(Stream::new(dictionary! { "Length1" => math.len() as i64 }, math.to_vec()));
+    let descriptor = doc.add_object(dictionary! {
+        "Type" => "FontDescriptor", "FontName" => "ABCDEF+CambriaMath", "Flags" => 4,
+        "FontBBox" => vec![(-1475).into(), (-2463).into(), 3000.into(), 3000.into()], "ItalicAngle" => 0,
+        "Ascent" => 950, "Descent" => (-222), "CapHeight" => 667, "StemV" => 80, "FontFile2" => file,
+    });
+    let cid = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "ABCDEF+CambriaMath",
+        "CIDSystemInfo" => dictionary! { "Registry" => Object::string_literal("Adobe"), "Ordering" => Object::string_literal("Identity"), "Supplement" => 0 },
+        "FontDescriptor" => descriptor, "CIDToGIDMap" => "Identity", "DW" => 1000,
+    });
+    let mut cmap = String::from("/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /Adobe-Identity-UCS def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange\n");
+    cmap += &format!("{} beginbfchar\n", mapped.len());
+    for (g, c) in mapped {
+        let units: String = c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("{u:04X}")).collect();
+        cmap += &format!("<{g:04X}> <{units}>\n");
+    }
+    cmap += "endbfchar endcmap CMapName currentdict /CMap defineresource pop end end";
+    let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+    let math_font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "ABCDEF+CambriaMath", "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![cid.into()], "ToUnicode" => to_unicode,
+    });
+    let mut content = String::from("BT /F1 10 Tf 72 700 Td (Accuracy is the share of benign requests whose results match the reference:) Tj ET\n");
+    content += "BT /F1 10 Tf 200 650 Td (ST-EX) Tj ET\n";
+    for (size, x, y, g) in codes {
+        content += &format!("BT /F2 {size} Tf 1 0 0 1 {x} {y} Tm <{g:04X}> Tj ET\n");
+    }
+    content += &format!("{} {} {} {} re f\n", bar[0], bar[1], bar[2], bar[3]);
+    content += "BT /F1 10 Tf 72 600 Td (Here ) Tj ET\n";
+    for (size, x, y, g) in inline {
+        content += &format!("BT /F2 {size} Tf 1 0 0 1 {x} {y} Tm <{g:04X}> Tj ET\n");
+    }
+    content += "BT /F1 10 Tf 110 600 Td ( is inline mathematics in a line of prose.) Tj ET\n";
+    let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => times, "F2" => math_font } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn word_equation_section(lib: &Lib, fonts: &mut Fonts) {
+    let Some(math) = cambria_math() else {
+        eprintln!("word equations: Cambria Math is not installed, skipped");
+        return;
+    };
+    let face = ttf_parser::Face::parse(&math, 0).unwrap();
+    let em = f32::from(face.units_per_em());
+    let map = fonts.glyph_chars("Cambria Math").expect("Cambria Math's glyph map");
+    let gid = |c: char| face.glyph_index(c).unwrap().0;
+    // A form of `c` other than its own glyph: the script size of a letter, the
+    // tallest size of an operator.
+    let variant = |c: char| {
+        let own = gid(c);
+        let mut forms: Vec<u16> = map.iter().filter(|&(&g, &m)| m == c && g != own).map(|(&g, _)| g).collect();
+        forms.sort_by_key(|&g| std::cmp::Reverse(face.glyph_bounding_box(ttf_parser::GlyphId(g)).map_or(0, |b| b.height())));
+        forms.into_iter().next().expect("a variant")
+    };
+    let advance = |g: u16, size: f32| f32::from(face.glyph_hor_advance(ttf_parser::GlyphId(g)).unwrap_or(0)) * size / em;
+
+    let mut codes: Vec<(f32, f32, f32, u16)> = Vec::new();
+    let run = |x: &mut f32, y: f32, size: f32, glyphs: &[u16], codes: &mut Vec<(f32, f32, f32, u16)>| {
+        for &g in glyphs {
+            codes.push((size, *x, y, g));
+            *x += advance(g, size);
+        }
+    };
+    let (s_script, t_script) = (variant('𝑆'), variant('𝑇'));
+    let mut x = 232.0;
+    run(&mut x, 650.0, 10.0, &[gid('=')], &mut codes);
+    // The fraction: the denominator laid out, the numerator centred over it.
+    let start = x + 3.0;
+    let mut dx = start;
+    run(&mut dx, 643.7, 10.0, &[gid('|'), gid('𝐵')], &mut codes);
+    run(&mut dx, 641.3, 7.0, &[s_script, t_script], &mut codes);
+    run(&mut dx, 643.7, 10.0, &[gid('|')], &mut codes);
+    let width = dx - start;
+    let mut nx = start + (width - advance(gid('1'), 10.0)) / 2.0;
+    run(&mut nx, 657.6, 10.0, &[gid('1')], &mut codes);
+    let bar = [start - 1.0, 653.0, width + 2.0, 0.6];
+    // The display ∑ with its limits under it, then EX_i.
+    let sum = variant('∑');
+    let sum_x = dx + 4.0;
+    let sum_w = advance(sum, 10.0);
+    let bottom = 650.0 + f32::from(face.glyph_bounding_box(ttf_parser::GlyphId(sum)).unwrap().y_min) * 10.0 / em;
+    let limit = [gid('𝑖'), gid('∈'), gid('𝐵')];
+    let limit_w: f32 = limit.iter().map(|&g| advance(g, 7.0)).sum::<f32>() + advance(s_script, 6.0) + advance(t_script, 6.0);
+    let mut sx = sum_x;
+    run(&mut sx, 650.0, 10.0, &[sum], &mut codes);
+    let mut lx = sum_x + (sum_w - limit_w) / 2.0;
+    run(&mut lx, bottom - 6.5, 7.0, &limit, &mut codes);
+    run(&mut lx, bottom - 8.0, 6.0, &[s_script, t_script], &mut codes);
+    let mut ex = sx.max(lx) + 1.0;
+    run(&mut ex, 650.0, 10.0, &[gid('𝐸'), gid('𝑋')], &mut codes);
+    run(&mut ex, 648.0, 7.0, &[gid('𝑖')], &mut codes);
+
+    let t_script_small = variant('𝑡');
+    let inline = [(10.0, 96.0, 600.0, gid('𝑥')), (7.0, 101.5, 598.2, t_script_small)];
+    let mapped: Vec<(u16, char)> = ['=', '1', '|', '𝐵', '𝑖', '∈', '𝐸', '𝑋', '𝑥'].into_iter().map(|c| (gid(c), c)).collect();
+    let pdf = word_equation_pdf(&math, &codes, bar, &mapped, &inline);
+
+    let doc = Doc::load(lib, pdf).unwrap();
+    let read = extract::extract_page(&doc, 0, fonts).unwrap();
+    let rebuilt: Vec<_> = read.equations.iter().filter(|e| e.rebuilt).collect();
+    assert_eq!(rebuilt.len(), 1, "one equation, got {:?}", read.equations.iter().map(|e| &e.latex).collect::<Vec<_>>());
+    let eq = rebuilt[0];
+    assert_eq!(eq.latex, "\\text{ST-EX} = \\frac{1}{|B_{ST}|} \\sum_{i \\in B_{ST}} EX_i");
+    assert!((eq.baseline.unwrap() - (792.0 - 650.0)).abs() < 0.5, "baseline {:?}", eq.baseline);
+    assert!((eq.size - 10.0).abs() < 0.01);
+    // Every object it is drawn with: the name, each glyph, and the bar.
+    assert_eq!(eq.object_indices.len(), 1 + codes.len() + 1);
+    // The prose stays prose, and nothing of the equation is in it. The inline t
+    // reads as 𝑡 (its script-size glyph), not as its glyph number.
+    let texts: Vec<&str> = read.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert!(texts.iter().any(|t| t.starts_with("Accuracy is the share")), "{texts:?}");
+    assert!(read.paragraphs.iter().all(|p| p.object_indices.iter().all(|o| !eq.object_indices.contains(o))));
+    let inline_text = texts.iter().find(|t| t.starts_with("Here")).expect("the inline line");
+    assert!(inline_text.contains("𝑥𝑡"), "{inline_text}");
+
+    // Replacing it: its objects go, a new equation is drawn, and the prose stays.
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, doc.save().unwrap()).unwrap());
+    let edits = PageEdits {
+        removed_objects: eq.object_indices.clone(),
+        equations: vec![equation("q1", "\\frac{1}{|B|}", eq.bounds.x, eq.bounds.y)],
+        ..Default::default()
+    };
+    let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+    let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap().bytes;
+    let out = Doc::load(lib, saved).unwrap();
+    let again = extract::extract_page(&out, 0, fonts).unwrap();
+    assert!(again.equations.iter().all(|e| !e.rebuilt), "{:?}", again.equations);
+    assert_eq!(again.equations.len(), 1);
+    assert_eq!(again.equations[0].latex, "\\frac{1}{|B|}");
+    assert!(again.paragraphs.iter().any(|p| p.text.starts_with("Accuracy is the share")));
 }
 
 /// An equation of two parts in a 3 x 2 em box that overlap (overlapping parts must

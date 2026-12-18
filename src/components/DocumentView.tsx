@@ -658,7 +658,11 @@ export function DocumentView(props: DocumentViewProps) {
     if (!open || !page) return setEqEdit(null);
     const { target } = open;
     const id = target?.kind === "new" ? target.eq.id : newBlockId("eq");
-    const eq = makeEquation(id, draft.latex, t, round2(open.at.x), round2(open.at.y), draft.size, draft.color);
+    // One Word or LaTeX drew is replaced on its own baseline, so the line it sits
+    // in does not move.
+    const baseline = target?.kind === "file" ? target.eq.baseline : undefined;
+    const y = baseline != null ? baseline - t.baseline * draft.size : open.at.y;
+    const eq = makeEquation(id, draft.latex, t, round2(open.at.x), round2(y), draft.size, draft.color);
     const edits = page.edits;
     const rest = (edits.equations ?? []).filter((q) => q.id !== id);
     setPageEdits(page.id, {
@@ -1549,6 +1553,7 @@ export function DocumentView(props: DocumentViewProps) {
                   onCommit={commitEquation}
                   onCancel={() => setEqEdit(null)}
                   onDelete={eqEdit.target ? deleteEquation : undefined}
+                  rebuilt={eqEdit.target?.kind === "file" && !!eqEdit.target.eq.rebuilt}
                 />
               </TextCallout>
             )}

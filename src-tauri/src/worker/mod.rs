@@ -17,6 +17,7 @@ pub mod encrypt;
 pub mod extract;
 pub mod fonts;
 pub mod image;
+pub mod math;
 pub mod forms;
 pub mod outline;
 pub mod pdf;

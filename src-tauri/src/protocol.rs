@@ -464,8 +464,9 @@ pub struct PageText {
     pub equations: Vec<EquationInfo>,
 }
 
-/// An equation in the file that NovaQuire added: its LaTeX, and the path objects
-/// that draw it (removed when it is edited or deleted).
+/// An equation in the file: one NovaQuire added, with its LaTeX, or one Word or
+/// LaTeX drew, with LaTeX rebuilt from where its characters sit (`rebuilt`). The
+/// objects that draw it are removed when it is edited or deleted.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EquationInfo {
@@ -475,6 +476,13 @@ pub struct EquationInfo {
     pub latex: String,
     pub size: f32,
     pub color: [u8; 3],
+    /// For a rebuilt equation: its main baseline (display space), where an edit
+    /// puts the new one's baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<f32>,
+    /// The LaTeX was rebuilt from the page, a best guess for the user to check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebuilt: bool,
 }
 
 /// A picture on the page, which Edit can replace or delete.

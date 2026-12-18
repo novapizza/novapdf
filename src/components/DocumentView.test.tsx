@@ -886,6 +886,39 @@ describe("DocumentView: the text callout, the side panel and Restore page", () =
       expect(surface(1).querySelectorAll(".ov-eq")).toHaveLength(1);
     }, 20_000);
 
+    it("an equation Word drew opens with its rebuilt LaTeX and a note; updating it keeps its baseline", async () => {
+      const fileEq = {
+        objectIndices: [40, 41, 42],
+        bounds: { x: 300, y: 400, width: 60, height: 20 },
+        latex: "x^2",
+        size: 10,
+        color: [0, 0, 0] as [number, number, number],
+        rebuilt: true,
+        baseline: 415,
+      };
+      const { edits } = setup({ text: [{ ...TEXT[0], equations: [fileEq] }, TEXT[1]] });
+      await waitFor(() => expect(surface(1).querySelector(".ov-eq")).not.toBeNull());
+      fireEvent.click(surface(1).querySelector(".ov-eq")!);
+      expect(latexBox()).toHaveValue("x^2");
+      expect(screen.getByText(/Read from the page/)).toBeInTheDocument();
+      await typeLatex("x^3");
+      await userEvent.click(screen.getByRole("button", { name: "Update" }));
+      expect(edits(0).removedObjects).toEqual(expect.arrayContaining([40, 41, 42]));
+      const [eq] = edits(0).equations!;
+      // The new one's baseline (its top plus its typeset baseline) is the old one's.
+      expect(eq.x).toBe(300);
+      expect(eq.y).toBeLessThan(415);
+      expect(eq.y).toBeGreaterThan(400);
+    }, 20_000);
+
+    it("an equation NovaQuire added shows no note", async () => {
+      const fileEq = { objectIndices: [30], bounds: { x: 300, y: 400, width: 40, height: 20 }, latex: "x", size: 18, color: [0, 0, 0] as [number, number, number] };
+      setup({ text: [{ ...TEXT[0], equations: [fileEq] }, TEXT[1]] });
+      await waitFor(() => expect(surface(1).querySelector(".ov-eq")).not.toBeNull());
+      fireEvent.click(surface(1).querySelector(".ov-eq")!);
+      expect(screen.queryByText(/Read from the page/)).toBeNull();
+    });
+
     it("an equation in the file can be deleted from its editor", async () => {
       const fileEq = { objectIndices: [30], bounds: { x: 300, y: 400, width: 40, height: 20 }, latex: "x", size: 18, color: [0, 0, 0] as [number, number, number] };
       const { edits } = setup({ text: [{ ...TEXT[0], equations: [fileEq] }, TEXT[1]] });
