@@ -13,6 +13,14 @@ use super::extract::{Line, TextObj};
 
 /// Nesting deeper than this (fractions in fractions…) is read as plain characters.
 const MAX_DEPTH: u32 = 12;
+/// Most lines `find` looks at, and most of them with mathematics: its joins compare
+/// lines pairwise. A page past either is left as paragraphs.
+const MAX_FIND_LINES: usize = 5_000;
+const MAX_MATH_LINES: usize = 1_000;
+/// Most glyphs one equation is rebuilt from: `build` compares glyphs pairwise.
+pub const MAX_EQUATION_GLYPHS: usize = 1_500;
+/// Most big operators on one level whose limits are looked for.
+const MAX_OPERATORS: usize = 64;
 /// Scripts are set smaller than what they belong to: 0.7 of it in TeX and Word,
 /// and Word's second level (a limit's subscript) 0.85.
 const SMALL: f32 = 0.9;
@@ -136,6 +144,9 @@ fn is_math_char(c: char) -> bool {
 /// is inline mathematics and stays with its paragraph.
 pub fn find(lines: &[Line], items: &[TextObj], bars: &[Bar]) -> Vec<Vec<usize>> {
     let n = lines.len();
+    if n > MAX_FIND_LINES {
+        return Vec::new();
+    }
     let counts: Vec<(usize, usize)> = lines
         .iter()
         .map(|l| l.items.iter().map(|&i| char_counts(&items[i])).fold((0, 0), |(m, p), (a, b)| (m + a, p + b)))
@@ -154,6 +165,9 @@ pub fn find(lines: &[Line], items: &[TextObj], bars: &[Bar]) -> Vec<Vec<usize>> 
             j != i && wordy(j) && level && d >= 0.8 * l.size && d <= 1.6 * l.size
         })
     };
+    if counts.iter().filter(|c| c.0 > 0).count() > MAX_MATH_LINES {
+        return Vec::new();
+    }
     let candidate: Vec<bool> = (0..n)
         .map(|i| {
             let (m, p) = counts[i];
@@ -781,7 +795,7 @@ pub struct Rebuilt {
 /// when there is nothing to rebuild.
 pub fn rebuild(glyphs: &[Glyph], bars: &[Bar]) -> Option<Rebuilt> {
     let gs: Vec<&Glyph> = glyphs.iter().filter(|g| !g.ch.is_whitespace() && g.x1 >= g.x0 && g.y1 >= g.y0).collect();
-    if gs.is_empty() {
+    if gs.is_empty() || gs.len() > MAX_EQUATION_GLYPHS {
         return None;
     }
     let bs: Vec<&Bar> = bars.iter().collect();
@@ -789,7 +803,7 @@ pub fn rebuild(glyphs: &[Glyph], bars: &[Bar]) -> Option<Rebuilt> {
     let atoms = build(&gs, &bs, &mut used, 0);
     let size = atoms.iter().map(|a| a.size).fold(0.0, f32::max);
     let baseline = main_baseline(&atoms, size);
-    let latex = layout(atoms);
+    let latex = layout(atoms, 0);
     (!latex.is_empty()).then_some(Rebuilt { latex, bars: used, baseline, size })
 }
 
@@ -853,7 +867,7 @@ fn build(gs: &[&Glyph], bars: &[&Bar], used: &mut Vec<u32>, depth: u32) -> Vec<A
         }
         let sub_gs: Vec<&Glyph> = sel.iter().map(|&i| gs[i]).collect();
         let sub_bars: Vec<&Bar> = inner.iter().map(|&j| bars[j]).collect();
-        layout(build(&sub_gs, &sub_bars, used, depth + 1))
+        layout(build(&sub_gs, &sub_bars, used, depth + 1), depth + 1)
     };
 
     if depth < MAX_DEPTH {
@@ -943,8 +957,16 @@ fn build(gs: &[&Glyph], bars: &[&Bar], used: &mut Vec<u32>, depth: u32) -> Vec<A
             });
         }
 
-        // Big operators with limits under and over them.
-        for o in 0..gs.len() {
+        // Big operators with limits under and over them. Each glyph's limits belong
+        // to the operator nearest it (∏'s beside ∑'s), worked out once.
+        let ops: Vec<usize> = (0..gs.len()).filter(|&i| !taken[i] && big_op(gs[i].ch).is_some()).take(MAX_OPERATORS).collect();
+        let owner: Vec<Option<usize>> = (0..gs.len())
+            .map(|i| {
+                let cx = center(gs[i]).0;
+                ops.iter().copied().filter(|&p| p != i).min_by(|&a, &b| (cx - center(gs[a]).0).abs().total_cmp(&(cx - center(gs[b]).0).abs()))
+            })
+            .collect();
+        for &o in &ops {
             let g = gs[o];
             let Some(op) = big_op(g.ch) else { continue };
             if taken[o] {
@@ -954,13 +976,7 @@ fn build(gs: &[&Glyph], bars: &[&Bar], used: &mut Vec<u32>, depth: u32) -> Vec<A
                 let (cx, _) = center(gs[i]);
                 i != o && cx >= g.x0 - 0.6 * size && cx <= g.x1 + 0.6 * size
             };
-            // Another operator's limits (∏ beside ∑) are nearer that operator.
-            let mine = |i: usize| {
-                let cx = center(gs[i]).0;
-                let d = (cx - center(g).0).abs();
-                !(0..gs.len()).any(|p| p != o && !taken[p] && big_op(gs[p].ch).is_some() && (cx - center(gs[p]).0).abs() < d)
-            };
-            let not_mine: Vec<bool> = (0..gs.len()).map(|i| taken[i] || !mine(i)).collect();
+            let not_mine: Vec<bool> = (0..gs.len()).map(|i| taken[i] || owner[i] != Some(o)).collect();
             let below = grow(gs, &not_mine, (0..gs.len()).filter(|&i| !not_mine[i] && near(i) && center(gs[i]).1 > g.y1 && gs[i].y0 <= g.y1 + 1.5 * size).collect(), size);
             let above = grow(gs, &not_mine, (0..gs.len()).filter(|&i| !not_mine[i] && near(i) && center(gs[i]).1 < g.y0 && gs[i].y1 >= g.y0 - 1.5 * size).collect(), size);
             if below.is_empty() && above.is_empty() {
@@ -1066,11 +1082,15 @@ struct Node {
 
 /// Lays out one level: atoms on the main baseline in order, each with the raised
 /// and lowered atoms after it as its superscript and subscript.
-fn layout(mut atoms: Vec<Atom>) -> String {
+fn layout(mut atoms: Vec<Atom>, depth: u32) -> String {
     if atoms.is_empty() {
         return String::new();
     }
     atoms.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    // Scripts of scripts this deep are read flat.
+    if depth >= MAX_DEPTH {
+        return atoms.iter().map(|a| a.tex.as_str()).collect::<Vec<_>>().join(" ");
+    }
     let size = atoms.iter().map(|a| a.size).fold(0.0, f32::max);
     let main = main_baseline(&atoms, size);
     let mut nodes: Vec<Node> = Vec::new();
@@ -1089,7 +1109,7 @@ fn layout(mut atoms: Vec<Atom>) -> String {
         let last = nodes.last_mut().unwrap();
         if off < 0.0 { last.sup.push(a) } else { last.sub.push(a) }
     }
-    serialize(nodes, size)
+    serialize(nodes, size, depth)
 }
 
 /// LaTeX output that spaces itself: around relations and binary operators, after
@@ -1133,12 +1153,12 @@ fn group(s: &str) -> String {
     if s.chars().count() == 1 && s.chars().all(|c| c.is_ascii_alphanumeric()) { s.to_string() } else { format!("{{{s}}}") }
 }
 
-fn scripts(out: &mut Out, sub: Vec<Atom>, sup: Vec<Atom>) {
+fn scripts(out: &mut Out, sub: Vec<Atom>, sup: Vec<Atom>, depth: u32) {
     if !sub.is_empty() {
-        out.raw(&format!("_{}", group(&layout(sub))));
+        out.raw(&format!("_{}", group(&layout(sub, depth + 1))));
     }
     if !sup.is_empty() {
-        let s = layout(sup);
+        let s = layout(sup, depth + 1);
         if !s.is_empty() && s.chars().all(|c| c == '\'') {
             out.raw(&s);
         } else {
@@ -1147,7 +1167,7 @@ fn scripts(out: &mut Out, sub: Vec<Atom>, sup: Vec<Atom>) {
     }
 }
 
-fn serialize(nodes: Vec<Node>, size: f32) -> String {
+fn serialize(nodes: Vec<Node>, size: f32, depth: u32) -> String {
     let mut out = Out::default();
     // Tall brackets that pair up become \left … \right.
     let mut pair: Vec<Option<&'static str>> = vec![None; nodes.len()];
@@ -1201,7 +1221,7 @@ fn serialize(nodes: Vec<Node>, size: f32) -> String {
                 out.push(&format!("\\text{{{before}{}{after}}}", s.trim()), Kind::Ord);
                 let last = nodes[j - 1].take().unwrap();
                 last_x1 = Some(last.atom.x1);
-                scripts(&mut out, last.sub, last.sup);
+                scripts(&mut out, last.sub, last.sup, depth);
                 i = j;
                 continue;
             }
@@ -1223,7 +1243,7 @@ fn serialize(nodes: Vec<Node>, size: f32) -> String {
             out.push(&tex, Kind::Ord);
             let last = nodes[j - 1].take().unwrap();
             last_x1 = Some(last.atom.x1);
-            scripts(&mut out, last.sub, last.sup);
+            scripts(&mut out, last.sub, last.sup, depth);
             i = j;
             continue;
         }
@@ -1234,7 +1254,7 @@ fn serialize(nodes: Vec<Node>, size: f32) -> String {
             None => n.atom.tex,
         };
         out.push(&tex, n.atom.kind);
-        scripts(&mut out, n.sub, n.sup);
+        scripts(&mut out, n.sub, n.sup, depth);
         i += 1;
     }
     out.s

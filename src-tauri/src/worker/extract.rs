@@ -22,6 +22,8 @@ use crate::protocol::{
 const MAX_TEXT_OBJECTS: i32 = 50_000;
 /// Most thin rules (fraction bars) a page's equations are read with.
 const MAX_BARS: usize = 4_000;
+/// Most glyphs a page's equations are rebuilt from, all together.
+const MAX_PAGE_EQUATION_GLYPHS: usize = 20_000;
 /// Most characters of a page read one by one for its equations.
 const MAX_GLYPHS: i32 = 200_000;
 
@@ -364,10 +366,16 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
     let mut in_equation = vec![false; lines.len()];
     let mut rebuilt = Vec::new();
     if math_page {
+        let mut budget = MAX_PAGE_EQUATION_GLYPHS;
         for group in math::find(&lines, &items, &bars) {
             if equations.len() + rebuilt.len() >= MAX_EQUATIONS_PER_PAGE {
                 break;
             }
+            let n: usize = group.iter().flat_map(|&l| &lines[l].items).map(|k| glyphs.get(k).map_or(0, Vec::len)).sum();
+            if n > budget {
+                break;
+            }
+            budget -= n;
             if let Some(eq) = rebuilt_equation(&group, &lines, &items, &bars, &glyphs) {
                 for &l in &group {
                     in_equation[l] = true;
