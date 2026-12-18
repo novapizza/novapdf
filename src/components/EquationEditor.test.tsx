@@ -31,7 +31,7 @@ describe("EquationEditor", () => {
       expect.objectContaining({ latex: "x^2", size: 20 }),
       expect.objectContaining({ cmds: expect.any(Array) }),
     );
-    expect(p.onCommit.mock.calls[0][0].color).not.toEqual([0, 0, 0]);
+    expect(vi.mocked(p.onCommit).mock.calls[0][0].color).not.toEqual([0, 0, 0]);
   }, 20_000);
 
   it("Ctrl+Enter inserts once typeset; Esc cancels; keys of an input method are left alone", async () => {
