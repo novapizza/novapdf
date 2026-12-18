@@ -578,3 +578,26 @@ fn characters_a_math_font_never_draws() {
         assert!(!in_math_font(c), "{c}");
     }
 }
+
+#[test]
+fn hostile_sizes_are_refused_or_read_flat() {
+    // Too many glyphs for one equation: not rebuilt.
+    let many: Vec<Glyph> = (0..MAX_EQUATION_GLYPHS + 1).map(|k| it('𝑥', k as f32 * 6.0, 20.0, S)).collect();
+    assert_eq!(rebuild(&many, &[]), None);
+    // Scripts nested past MAX_DEPTH (each a little higher and smaller) come out
+    // flat rather than recursing without end.
+    let mut size = S;
+    let mut base = 100.0;
+    let deep: Vec<Glyph> = (0..200)
+        .map(|k| {
+            let glyph = it('𝑥', k as f32 * 4.0, base, size);
+            base -= 0.5 * size;
+            size = (size * 0.8).max(0.5);
+            glyph
+        })
+        .collect();
+    assert!(rebuild(&deep, &[]).is_some());
+    // Too many lines of mathematics on a page: left as paragraphs.
+    let items: Vec<TextObj> = (0..MAX_MATH_LINES as u32 + 1).map(|k| obj(k, "𝑥=𝑦", MATH, 100.0, 20.0 + 15.0 * k as f32, 20.0, S)).collect();
+    assert!(found(&items, &[]).is_empty());
+}
