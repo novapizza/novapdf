@@ -385,7 +385,7 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
         }
     }
     let lines: Vec<Line> = lines.into_iter().zip(in_equation).filter(|(_, e)| !e).map(|(l, _)| l).collect();
-    let groups = group_paragraphs(&lines, &items);
+    let groups = group_paragraphs(&lines, &items, &bars);
     let mut built: Vec<(Paragraph, Vec<(String, f32)>)> = groups
         .into_iter()
         .enumerate()
@@ -656,7 +656,22 @@ fn collapse_spaces(s: &str) -> String {
 
 // ---------- paragraphs ----------
 
-pub fn group_paragraphs(lines: &[Line], items: &[TextObj]) -> Vec<Vec<usize>> {
+/// Whether a rule is drawn between two lines, the upper one first: a table's row
+/// border, so the lines are in two cells. The rule reaches past both lines' text
+/// on each side, as a border does past a cell's padding; an underline ends with its
+/// text.
+fn ruled_apart(upper: &Line, lower: &Line, rules: &[Bar]) -> bool {
+    const PAST: f32 = 1.0;
+    let (x0, x1) = (upper.x0.min(lower.x0), upper.x1.max(lower.x1));
+    rules.iter().any(|r| {
+        let mid = (r.y0 + r.y1) / 2.0;
+        mid > upper.baseline && mid < lower.baseline - 0.5 * lower.size && r.x0 <= x0 - PAST && r.x1 >= x1 + PAST
+    })
+}
+
+/// Groups lines into paragraphs. `rules`: the page's thin horizontal rules; lines
+/// with one between them (rows of a table) never join.
+pub fn group_paragraphs(lines: &[Line], items: &[TextObj], rules: &[Bar]) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..lines.len()).collect();
     order.sort_by(|&a, &b| {
         lines[a]
@@ -701,6 +716,10 @@ pub fn group_paragraphs(lines: &[Line], items: &[TextObj]) -> Vec<Vec<usize>> {
             // Second line of a paragraph whose first line is indented.
             let indent_ok = p.lines.len() == 1 && last.x0 - l.x0 > 0.0 && last.x0 - l.x0 <= 4.0 * l.size;
             if !(left_ok || center_ok || right_ok || indent_ok) {
+                continue;
+            }
+            // Last, as it looks at every rule: few lines get this far.
+            if ruled_apart(last, l, rules) {
                 continue;
             }
             if best.is_none_or(|(_, d)| delta < d) {
