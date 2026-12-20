@@ -384,6 +384,73 @@ fn lines_of_an_algorithm_are_separate_equations() {
 }
 
 #[test]
+fn a_step_that_calls_a_long_name_is_an_equation() {
+    // "𝐶_t ← BuildResourceContract(𝑍_t, 𝑃, 𝑟)": more prose than mathematics, but
+    // the prose is one name. Its subscripts are on its line (`attach_scripts`).
+    let step = |i: u32, y: f32| {
+        vec![
+            obj(i, "𝐶", MATH, 93.4, y, 5.9, S),
+            obj(i + 1, "𝑡", MATH, 99.3, y + 2.1, 3.1, SCRIPT),
+            obj(i + 2, "←", MATH, 106.0, y, 8.4, S),
+            obj(i + 3, "BuildResourceContract", TIMES, 117.2, y, 93.9, S),
+            obj(i + 4, "(𝑍, 𝑃, 𝑟)", MATH, 211.1, y, 36.0, S),
+        ]
+    };
+    assert_eq!(found(&step(0, 221.6), &[]), vec![vec![0, 1, 2, 3, 4]]);
+    // A sentence with as much mathematics is not: its prose is several words.
+    let items = vec![
+        obj(0, "if the value of ", TIMES, 93.4, 221.6, 70.0, S),
+        obj(1, "𝑍 =", MATH, 163.4, 221.6, 16.0, S),
+        obj(2, " is false then", TIMES, 180.0, 221.6, 60.0, S),
+    ];
+    assert!(found(&items, &[]).is_empty());
+}
+
+#[test]
+fn a_line_that_starts_with_a_relation_is_not_an_equation() {
+    // "= ValidPolicyRefs(𝑍, 𝑟, 𝑃)": the second line of a formula whose first line
+    // is prose.
+    let items = vec![obj(0, "=", MATH, 93.4, 221.6, 6.0, S), obj(1, " ValidPolicyRefs", TIMES, 100.0, 221.6, 60.0, S), obj(2, "(𝑍, 𝑟, 𝑃)", MATH, 160.0, 221.6, 36.0, S)];
+    assert!(found(&items, &[]).is_empty());
+}
+
+#[test]
+fn steps_under_each_other_are_not_lines_of_a_sentence() {
+    // Two steps that start level, the upper one prose with a variable. The lower
+    // starts with its number, so it is no wrapped line of the upper.
+    let items = vec![
+        obj(0, "8: compute the evidence for ", TIMES, 65.5, 127.5, 120.0, S),
+        obj(1, "𝑒", MATH, 185.5, 127.5, 5.0, S),
+        obj(2, "9: ", TIMES, 65.5, 139.5, 10.0, S),
+        obj(3, "𝑑 ← 𝐸𝑣𝑎𝑙𝑢𝑎𝑡𝑒(𝑒, 𝑐)", MATH, 75.6, 139.5, 110.0, S),
+    ];
+    assert_eq!(found(&items, &[]), vec![vec![2, 3]]);
+    // Unnumbered, with the upper line reaching the right edge, it is the sentence's
+    // wrapped end.
+    let items = vec![
+        obj(0, "where the evidence for it is ", TIMES, 65.5, 127.5, 120.0, S),
+        obj(1, "𝑒", MATH, 185.5, 127.5, 5.0, S),
+        obj(2, "𝑑 ← 𝐸𝑣𝑎𝑙𝑢𝑎𝑡𝑒(𝑒, 𝑐)", MATH, 65.5, 139.5, 110.0, S),
+    ];
+    assert!(found(&items, &[]).is_empty());
+}
+
+#[test]
+fn a_table_border_is_not_a_fraction_bar() {
+    // A limit at the foot of one cell and an equation at the head of the next,
+    // with the row's border between them: far wider than either.
+    let items = vec![
+        obj(0, "∑𝑥", MATH, 130.0, 152.5, 15.0, S),
+        obj(1, "𝑖=1", MATH, 130.9, 164.0, 11.0, SCRIPT),
+        obj(2, "𝑙 = 𝑛", MATH, 125.0, 180.0, 25.0, S),
+    ];
+    let border = [bar(9, 90.0, 280.0, 168.3)];
+    assert_eq!(found(&items, &border), vec![vec![0, 1], vec![2]]);
+    // A bar of the lines' own width joins them.
+    assert_eq!(found(&items, &[bar(9, 124.0, 151.0, 168.3)]), vec![vec![0, 1, 2]]);
+}
+
+#[test]
 fn limits_join_their_operator_line() {
     // A limit line set well below the operator's baseline, and a bar between a
     // fraction's parts that do not otherwise touch.

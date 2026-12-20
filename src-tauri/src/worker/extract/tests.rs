@@ -142,6 +142,59 @@ fn baseline_tolerance_is_three_tenths_of_an_em() {
     assert_eq!(texts(&build_lines(&items)), ["high", "low"]);
 }
 
+// ---------- scripts ----------
+
+/// A 7 pt script `width` wide at `x`, its baseline `lowered` under a 10 pt line's at 100.
+fn script(index: u32, text: &str, x: f32, lowered: f32, width: f32) -> TextObj {
+    run(index, text, x, 100.0 + lowered, width, 7.0)
+}
+
+#[test]
+fn scripts_stay_on_their_line() {
+    // "q" with a subscript lowered past the row's tolerance and a raised "final"
+    // drawn as two runs, then more of the line.
+    let items = [
+        run(0, "SQL q", 72.0, 100.0, 30.0, 10.0),
+        script(1, "t", 102.0, 2.5, 3.0),
+        script(2, "f", 102.3, -5.0, 3.0),
+        script(3, "inal", 105.3, -5.0, 12.0),
+        run(4, ", answer", 118.0, 100.0, 40.0, 10.0),
+    ];
+    let lines = build_lines(&items);
+    assert_eq!(texts(&lines), ["SQL qtfinal, answer"]);
+    // The line keeps its own size, baseline and height.
+    let l = &lines[0];
+    assert_eq!((l.size, l.baseline, l.style), (10.0, 100.0, 0));
+    assert_eq!((l.top, l.bottom), (92.5, 102.5));
+    assert!(l.mixed);
+}
+
+#[test]
+fn a_script_of_several_runs_on_two_rows_is_one_script() {
+    // "l" with the subscript "(⌈0.95n⌉)": its first run shares the row, the rest
+    // sit a little lower and carry on from it, one after the other.
+    let items = [
+        run(0, "l", 72.0, 100.0, 3.0, 10.0),
+        script(1, "(", 75.0, 1.5, 3.0),
+        script(2, "0.95n", 78.2, 2.4, 16.0),
+        script(3, ")", 94.4, 2.4, 3.0),
+    ];
+    assert_eq!(texts(&build_lines(&items)), ["l(0.95n)"]);
+}
+
+#[test]
+fn what_is_not_a_script_keeps_its_row() {
+    // A limit under an operator sits lower than a subscript does.
+    let items = [run(0, "S", 72.0, 100.0, 8.0, 10.0), script(1, "i=1", 72.5, 11.0, 7.0)];
+    assert_eq!(texts(&build_lines(&items)), ["S", "i=1"]);
+    // Small text that starts well after the larger text is not its script.
+    let items = [run(0, "Body", 72.0, 100.0, 30.0, 10.0), script(1, "note", 110.0, -5.0, 14.0)];
+    assert_eq!(texts(&build_lines(&items)), ["note", "Body"]);
+    // Nor is text of the line's own size on the next line.
+    let items = [run(0, "one", 72.0, 100.0, 30.0, 10.0), run(1, "two", 72.0, 104.0, 30.0, 10.0)];
+    assert_eq!(build_lines(&items).len(), 2);
+}
+
 #[test]
 fn dominant_style_covers_most_characters() {
     let items = [run(0, "Hi", 72.0, 100.0, 12.0, 12.0), run(1, "much longer text", 86.0, 100.0, 60.0, 8.0)];
@@ -240,13 +293,13 @@ fn columns_stay_separate() {
 
 #[test]
 fn a_rule_between_lines_keeps_table_cells_apart() {
-    // One column of a table: three cells, the second of two lines. Borders at
-    // 104, 118 and 146 reach past the text on both sides.
+    // One column of a table: three cells, the second of two lines, every line as
+    // wide as the cell. Borders at 104 and 132 reach past the text on both sides.
     let items = lines_of(&[
-        ("Roles", 72.0, 100.0, 100.0),
-        ("Student contexts", 72.0, 160.0, 114.0),
-        ("and more", 72.0, 120.0, 128.0),
-        ("Row filters", 72.0, 130.0, 142.0),
+        ("Roles", 72.0, 160.0, 100.0),
+        ("Student-contexts", 72.0, 160.0, 114.0),
+        ("and-more", 72.0, 160.0, 128.0),
+        ("Row-filters", 72.0, 160.0, 142.0),
     ]);
     let lines = build_lines(&items);
     let borders = [rule(66.0, 170.0, 104.0), rule(66.0, 170.0, 132.0)];
@@ -256,6 +309,43 @@ fn a_rule_between_lines_keeps_table_cells_apart() {
     // A rule in another column, or one over the first line, is not between them.
     let elsewhere = [rule(200.0, 300.0, 104.0), rule(66.0, 170.0, 88.0)];
     assert_eq!(group_paragraphs(&lines, &items, &elsewhere), [vec![0, 1, 2, 3]]);
+}
+
+#[test]
+fn a_break_made_on_purpose_starts_a_paragraph() {
+    // Steps of a list: the second line's first word would have fitted on the line
+    // above, before where the longest line ends. After the longest line nothing
+    // fits, so a short line under it reads as its wrapped end.
+    let items = lines_of(&[
+        ("pour the water", 72.0, 150.0, 100.0),
+        ("stir it for a long while", 72.0, 300.0, 114.0),
+        ("serve", 72.0, 100.0, 128.0),
+    ]);
+    assert_eq!(paragraphs(&items).1, [vec![0], vec![1, 2]]);
+    // A sentence wraps where the next word does not fit: "wrapped" is 56 pt wide
+    // and the line above ends 28 pt before the edge.
+    let items = lines_of(&[
+        ("a first line that is full", 72.0, 300.0, 100.0),
+        ("and one that is", 72.0, 272.0, 114.0),
+        ("wrapped here", 72.0, 168.0, 128.0),
+    ]);
+    assert_eq!(paragraphs(&items).1, [vec![0, 1, 2]]);
+    // A numbered step starts a paragraph however full the line above is.
+    let items = lines_of(&[("1: the first step is long", 72.0, 300.0, 100.0), ("2: next", 72.0, 110.0, 114.0)]);
+    assert_eq!(paragraphs(&items).1, [vec![0], vec![1]]);
+    // Centred lines are not set from a left edge: they stay together.
+    let items = lines_of(&[("Short", 172.0, 228.0, 100.0), ("A longer centred line", 100.0, 300.0, 114.0)]);
+    assert_eq!(paragraphs(&items).1, [vec![0, 1]]);
+}
+
+#[test]
+fn step_numbers_are_told_from_other_text() {
+    for t in ["1: a", "12. b", "3) c", "100:"] {
+        assert!(numbered(t), "{t}");
+    }
+    for t in ["a: b", "1.5 times", "2024: a year", "12 apples", ": x", ""] {
+        assert!(!numbered(t), "{t}");
+    }
 }
 
 #[test]

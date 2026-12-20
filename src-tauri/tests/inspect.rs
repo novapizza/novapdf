@@ -1,4 +1,4 @@
-//! Developer tool: renders and extracts a PDF given in NOVAPDF_INSPECT.
+//! Developer tool: renders and extracts a PDF (or a Word file) given in NOVAPDF_INSPECT.
 //!   NOVAPDF_INSPECT=path/to/file.pdf cargo test --test inspect -- --ignored --nocapture
 //! Writes target/inspect-<n>.png and prints the paragraphs and equations found on each page.
 
@@ -20,7 +20,13 @@ fn inspect() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lib = Lib::load(Some(&root.join("pdfium"))).unwrap();
     let mut fonts = Fonts::new();
-    let doc = Doc::load(&lib, std::fs::read(&path).unwrap()).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    // A Word file is converted as Import Word file does.
+    #[cfg(feature = "docx")]
+    if bytes.starts_with(b"PK") {
+        bytes = novapdf_lib::worker::docx::convert(&bytes).unwrap().1;
+    }
+    let doc = Doc::load(&lib, bytes).unwrap();
     for i in 0..doc.page_count() {
         let (w, h) = doc.page_size(i).unwrap();
         println!("--- page {} ({w:.0} x {h:.0} pt)", i + 1);
