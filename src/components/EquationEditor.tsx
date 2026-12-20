@@ -31,7 +31,8 @@ export function EquationEditor(props: {
   /** The LaTeX was rebuilt from the page, for the user to check. */
   rebuilt?: boolean;
 }) {
-  const [draft, setDraft] = useState(props.initial);
+  // A size read from the page (10.02) shows to one decimal.
+  const [draft, setDraft] = useState(() => ({ ...props.initial, size: Math.round(props.initial.size * 10) / 10 }));
   const [result, setResult] = useState<{ latex: string; t: Typeset } | { latex: string; error: string } | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -135,6 +136,10 @@ export function EquationEditor(props: {
             <Icon name="trash" className="text-[16px]" />
           </button>
         )}
+      </div>
+      {/* The actions get a row of their own: beside the size, colours and Delete
+          they are wider than the editor. */}
+      <div className="flex items-center justify-end gap-1.5">
         <button type="button" className={BUTTON} onClick={props.onCancel}>
           Cancel
         </button>
