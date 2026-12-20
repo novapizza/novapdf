@@ -30,6 +30,18 @@ fn prices_and_lone_dollars_are_text() {
 }
 
 #[test]
+fn a_long_line_of_openers_is_scanned_once() {
+    // As long as a block's text may be, every `$` an opener and none a closer:
+    // each must not look through the rest of the line again.
+    let text = "$a ".repeat(crate::protocol::MAX_TEXT_CHARS / 3);
+    let started = std::time::Instant::now();
+    assert!(spans(&text).is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    // The next line is still looked at.
+    assert_eq!(latex("$a $b $c\nthen $x$"), ["x"]);
+}
+
+#[test]
 fn prose_leaves_the_mathematics_out() {
     assert_eq!(prose("and $q_t$ is $x$."), "and  is .");
     assert_eq!(prose("no maths"), "no maths");

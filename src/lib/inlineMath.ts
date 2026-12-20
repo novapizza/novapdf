@@ -44,7 +44,11 @@ export function mathSpans(text: string): MathSpan[] {
       }
     }
     if (close < 0) {
-      i++;
+      // What closes does not depend on what opened: with no closer for this `$` on
+      // its line there is none for a later one either, so the rest of the line is
+      // skipped and the scan stays linear in the text.
+      const end = text.indexOf("\n", i + 1);
+      i = end < 0 ? text.length : end + 1;
       continue;
     }
     out.push({ start: i, end: close + 1, latex: text.slice(i + 1, close) });

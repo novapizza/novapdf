@@ -49,7 +49,10 @@ pub fn spans(text: &str) -> Vec<Span<'_>> {
                 out.push(Span { start, end: chars[j].0 + 1, latex: &text[start + 1..chars[j].0] });
                 i = j + 1;
             }
-            None => i += 1,
+            // What closes does not depend on what opened: with no closer for this
+            // `$` on its line there is none for a later one either, so the rest of
+            // the line is skipped and the scan stays linear in the text.
+            None => i = (i + 1..chars.len()).find(|&k| chars[k].1 == '\n').map_or(chars.len(), |k| k + 1),
         }
     }
     out

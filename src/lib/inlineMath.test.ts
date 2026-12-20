@@ -27,6 +27,17 @@ describe("mathSpans", () => {
   });
 });
 
+describe("mathSpans on a long line", () => {
+  it("scans a line of openers with no closer once", () => {
+    const text = "$a ".repeat(66_000);
+    const started = performance.now();
+    expect(mathSpans(text)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(2000);
+    // The next line is still looked at.
+    expect(latex("$a $b $c\nthen $x$")).toEqual(["x"]);
+  });
+});
+
 describe("typesetting", () => {
   it("typesets each piece once, in text style, and keeps its LaTeX", async () => {
     const set = vi.fn(async () => ({ width: 2, height: 1, baseline: 0.8, cmds: [0, 0, 0] }));
