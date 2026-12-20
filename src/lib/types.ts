@@ -31,6 +31,19 @@ export interface TextBlock {
   /** The original paragraph this block replaces: its own font is kept while it has
    *  every character typed and `font` is still the paragraph's. */
   source?: SourceFont;
+  /** The mathematics in the text (`$…$`), typeset. Only on what is sent to the
+   *  worker (`editsWithMath` in inlineMath.ts): the text is all the workspace keeps. */
+  math?: InlineMath[];
+}
+
+/** One `$…$` of a text box, typeset: its box and baseline (down from the top) in
+ *  ems, and its outlines as `Equation.cmds` has them. */
+export interface InlineMath {
+  latex: string;
+  width: number;
+  height: number;
+  baseline: number;
+  cmds: number[];
 }
 
 /** A font of the page to write a block with (`Paragraph.sourceObject`). */

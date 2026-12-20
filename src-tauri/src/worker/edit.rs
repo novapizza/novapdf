@@ -18,6 +18,7 @@ use super::content;
 use super::forms;
 use super::subset;
 use super::image::{self as picture, Picture, Pictures};
+use super::inline;
 use super::fonts::{FontSource, Fonts, is_cjk};
 use super::pdf::{
     Doc, FPDF_ANNOT_FILEATTACHMENT, FPDF_ANNOT_LINK, FPDF_ANNOT_MOVIE, FPDF_ANNOT_RICHMEDIA,
@@ -26,7 +27,7 @@ use super::pdf::{
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
-    Align, DocId, Equation, FontSpec, ImageFormat, OutputPage, PageEdits, SourceFont, TextBlock, Watermark,
+    Align, DocId, Equation, FontSpec, ImageFormat, InlineMath, InlineSize, OutputPage, PageEdits, SourceFont, TextBlock, Watermark,
 };
 
 pub const MAX_RENDER_WIDTH: i32 = 4000;
@@ -245,6 +246,26 @@ fn starts_paragraph(text: &str, lines: &[LaidLine], i: usize) -> bool {
 
 // ---------- writing text into a document ----------
 
+/// A block's text ready for layout, with what its mathematics needs.
+struct Inline {
+    text: inline::Prepared,
+    /// The width in points of each piece of mathematics in `text`, in order.
+    widths: Vec<f32>,
+    /// The text without its mathematics: what the font must have the characters of.
+    prose: String,
+}
+
+impl Inline {
+    /// `math`: the LaTeX and width in ems of each piece sent with the text.
+    fn new<'a>(text: &str, math: impl Iterator<Item = (&'a str, f32)>, size: f32) -> Self {
+        let (latex, ems): (Vec<&str>, Vec<f32>) = math.unzip();
+        let text = inline::prepare(text, &latex);
+        let widths = text.math.iter().map(|&k| ems[k] * size).collect();
+        let prose = text.text.chars().filter(|c| inline::stands_for(*c).is_none()).collect();
+        Inline { text, widths, prose }
+    }
+}
+
 enum Metrics {
     Pdf(FPDF_FONT),
     Ttf { advances: HashMap<char, f32>, data: std::sync::Arc<Vec<u8>> },
@@ -362,7 +383,9 @@ impl<'a, 'l> Writer<'a, 'l> {
         }
     }
 
-    /// Lays out text with the same fonts and metrics used to draw it.
+    /// Lays out text with the same fonts and metrics used to draw it. `math`: the
+    /// mathematics in the text (`$…$`), each as wide as it will be drawn.
+    #[allow(clippy::too_many_arguments)]
     pub fn measure_lines(
         &mut self,
         text: &str,
@@ -371,10 +394,21 @@ impl<'a, 'l> Writer<'a, 'l> {
         width: Option<f32>,
         indent: f32,
         h_scale: f32,
+        math: &[InlineSize],
     ) -> Result<Vec<LaidLine>, String> {
-        let (_, mut metrics) = self.font_for(font, if text.is_empty() { " " } else { text })?;
-        let mut measure = |s: &str| self.measure(&mut metrics, size, s) * h_scale;
-        Ok(layout(text, width, indent, &mut measure))
+        let set = Inline::new(text, math.iter().map(|m| (m.latex.as_str(), m.width)), size);
+        let (_, metrics) = self.font_for(font, if set.prose.is_empty() { " " } else { &set.prose })?;
+        Ok(self.lay_out(&set, metrics, size, width, indent, h_scale))
+    }
+
+    /// Lines of prepared text, their starts as offsets into the text it was made from.
+    fn lay_out(&self, set: &Inline, mut metrics: Metrics, size: f32, width: Option<f32>, indent: f32, h_scale: f32) -> Vec<LaidLine> {
+        let mut measure = |s: &str| inline::measure(s, &set.widths, &mut |t| self.measure(&mut metrics, size, t) * h_scale);
+        let mut lines = layout(&set.text.text, width, indent, &mut measure);
+        for l in &mut lines {
+            l.start = set.text.original(l.start);
+        }
+        lines
     }
 
     /// Like `measure_lines`, for text drawn in the font of `src` on `page` when it has
@@ -390,13 +424,13 @@ impl<'a, 'l> Writer<'a, 'l> {
         width: Option<f32>,
         indent: f32,
         h_scale: f32,
+        math: &[InlineSize],
     ) -> Result<Vec<LaidLine>, String> {
-        let Some(f) = self.source_font(page, src, font, text) else {
-            return self.measure_lines(text, font, size, width, indent, h_scale);
+        let set = Inline::new(text, math.iter().map(|m| (m.latex.as_str(), m.width)), size);
+        let Some(f) = self.source_font(page, src, font, &set.prose) else {
+            return self.measure_lines(text, font, size, width, indent, h_scale, math);
         };
-        let mut metrics = Metrics::Pdf(f);
-        let mut measure = |s: &str| self.measure(&mut metrics, size, s) * h_scale;
-        Ok(layout(text, width, indent, &mut measure))
+        Ok(self.lay_out(&set, Metrics::Pdf(f), size, width, indent, h_scale))
     }
 
     /// The font of the original text `src` on `page` (a copy of the original page in
@@ -516,7 +550,11 @@ impl<'a, 'l> Writer<'a, 'l> {
         let sources: Vec<Option<FPDF_FONT>> = edits
             .blocks
             .iter()
-            .map(|bl| bl.source.as_ref().and_then(|s| self.source_font(page, s, &bl.font, &bl.text)))
+            .map(|bl| {
+                // The font must have the characters drawn as text, not the LaTeX's.
+                let set = Inline::new(&bl.text, bl.math.iter().map(|m| (m.latex.as_str(), m.width)), bl.size);
+                bl.source.as_ref().and_then(|s| self.source_font(page, s, &bl.font, &set.prose))
+            })
             .collect();
         for (block, source) in edits.blocks.iter().zip(sources) {
             self.draw_block(page, &inv, block, source)?;
@@ -632,13 +670,16 @@ impl<'a, 'l> Writer<'a, 'l> {
 
     /// Draws a block, in `source` (a font of the page, see `source_font`) when given.
     fn draw_block(&mut self, page: &Page, inv: &Matrix, block: &TextBlock, source: Option<FPDF_FONT>) -> Result<(), String> {
-        let text = block.text.replace("\r\n", "\n").replace('\r', "\n");
-        if text.trim().is_empty() {
+        let typed = block.text.replace("\r\n", "\n").replace('\r', "\n");
+        if typed.trim().is_empty() {
             return Ok(());
         }
+        // Each `$…$` with outlines is one character from here on, as wide as they are.
+        let set = Inline::new(&typed, block.math.iter().map(|m| (m.latex.as_str(), m.width)), block.size);
+        let text = set.text.text.as_str();
         let (font, mut metrics) = match source {
             Some(f) => (f, Metrics::Pdf(f)),
-            None => self.font_for(&block.font, &text)?,
+            None => self.font_for(&block.font, if set.prose.trim().is_empty() { " " } else { &set.prose })?,
         };
         let size = block.size;
         let hs = block.h_scale;
@@ -647,24 +688,26 @@ impl<'a, 'l> Writer<'a, 'l> {
 
         // Work out every run first, so the borrow of `self` by `measure` ends before drawing.
         let mut runs: Vec<(f32, usize, String)> = Vec::new();
+        // The runs as what is drawn: text, or the nth piece of mathematics.
+        let mut drawn: Vec<(f32, usize, Result<String, usize>)> = Vec::new();
         {
-            let mut measure = |s: &str| self.measure(&mut metrics, size, s) * hs;
-            let lines = layout(&text, block.width, block.indent, &mut measure);
+            let mut measure = |s: &str| inline::measure(s, &set.widths, &mut |t| self.measure(&mut metrics, size, t) * hs);
+            let lines = layout(text, block.width, block.indent, &mut measure);
             let widest = lines
                 .iter()
                 .enumerate()
-                .map(|(i, l)| l.width + if starts_paragraph(&text, &lines, i) { block.indent } else { 0.0 })
+                .map(|(i, l)| l.width + if starts_paragraph(text, &lines, i) { block.indent } else { 0.0 })
                 .fold(0.0, f32::max);
             let box_width = block.width.unwrap_or(widest);
             for (i, line) in lines.iter().enumerate() {
                 if line.text.is_empty() {
                     continue;
                 }
-                let indent = if starts_paragraph(&text, &lines, i) { block.indent } else { 0.0 };
+                let indent = if starts_paragraph(text, &lines, i) { block.indent } else { 0.0 };
                 let left = block.x + indent;
                 let avail = box_width - indent;
                 let last_line = i + 1 == lines.len();
-                let last_of_paragraph = last_line || starts_paragraph(&text, &lines, i + 1);
+                let last_of_paragraph = last_line || starts_paragraph(text, &lines, i + 1);
                 let justify = block.align == Align::Justify
                     && block.width.is_some()
                     && (!last_of_paragraph || (last_line && block.continues));
@@ -697,13 +740,60 @@ impl<'a, 'l> Writer<'a, 'l> {
                 };
                 runs.push((x, i, line.text.clone()));
             }
+            for (x, i, t) in runs {
+                let mut x = x;
+                for piece in inline::pieces(&t) {
+                    match piece {
+                        inline::Piece::Text(s) => {
+                            drawn.push((x, i, Ok(s.to_string())));
+                            x += measure(s);
+                        }
+                        inline::Piece::Math(n) => {
+                            drawn.push((x, i, Err(n)));
+                            x += set.widths.get(n).copied().unwrap_or(0.0);
+                        }
+                    }
+                }
+            }
         }
-        for (x, i, t) in runs {
+        for (x, i, what) in drawn {
             let y = block.baseline + i as f32 * line_step;
-            let m = scale.then(&Matrix::glyph_to_display(x, y, 0.0)).then(inv);
-            self.add_run(page, font, size, &t, m, block.color, 255)?;
+            match what {
+                Ok(t) => {
+                    let m = scale.then(&Matrix::glyph_to_display(x, y, 0.0)).then(inv);
+                    self.add_run(page, font, size, &t, m, block.color, 255)?;
+                }
+                Err(n) => {
+                    let Some(math) = set.text.math.get(n).and_then(|&k| block.math.get(k)) else { continue };
+                    self.draw_inline(page, inv, block, n, math, x, y)?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Draws one piece of a block's mathematics with its baseline on the line's, as
+    /// an equation of its own: the block's nth, in the block's size and colour.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline(&self, page: &Page, inv: &Matrix, block: &TextBlock, n: usize, math: &InlineMath, x: f32, baseline: f32) -> Result<(), String> {
+        let id: String = block.id.chars().take(100).collect();
+        let eq = Equation {
+            id: format!("{id}~{n}"),
+            latex: math.latex.clone(),
+            x,
+            y: baseline - math.baseline * block.size,
+            size: block.size,
+            color: block.color,
+            width: math.width,
+            height: math.height,
+            cmds: math.cmds.clone(),
+        };
+        // An equation's size has narrower limits than a block's: past them the
+        // mathematics is left out, and its room stays.
+        if eq.validate().is_err() {
+            return Ok(());
+        }
+        self.draw_equation(page, inv, &eq)
     }
 
     /// Draws a watermark centred on the page and tags it as a PDF watermark artifact,

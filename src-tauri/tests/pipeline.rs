@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use novapdf_lib::protocol::{
     Align, AnnotChange, AnnotShape, CompressLevel, FieldEdit, FieldInfo, FontSpec, ImageFormat, NewAnnot,
-    Equation, ImageReplace, OutputPage, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
+    Equation, ImageReplace, InlineMath, InlineSize, OutputPage, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
 };
 use novapdf_lib::shared::Backing;
 use novapdf_lib::worker::annots;
@@ -42,6 +42,7 @@ fn block(id: &str, x: f32, baseline: f32, width: Option<f32>, text: &str) -> Tex
         h_scale: 1.0,
         continues: false,
         source: None,
+        math: Vec::new(),
     }
 }
 
@@ -218,7 +219,7 @@ fn full_pipeline() {
                 lines and the rest flows into the box on the next page, measured with the same \
                 font metrics that draw it, so the split always matches the rendered result.";
     let scratch = Doc::new_empty(&lib).unwrap();
-    let lines = Writer::new(&scratch, &mut fonts).measure_lines(long, &helvetica(), 12.0, Some(220.0), 0.0, 1.0).unwrap();
+    let lines = Writer::new(&scratch, &mut fonts).measure_lines(long, &helvetica(), 12.0, Some(220.0), 0.0, 1.0, &[]).unwrap();
     assert!(lines.len() >= 4, "expected several lines, got {}", lines.len());
     let starts = edit::line_starts_in_chars(long, &lines);
     assert_eq!(starts[0], 0);
@@ -280,7 +281,7 @@ fn full_pipeline() {
     // Re-typeset exactly as the editor does for an unchanged paragraph.
     let width = para.bounds.width + 0.5;
     let relaid = Writer::new(&scratch, &mut fonts)
-        .measure_lines(&para.text, &para.font, para.size, Some(width), para.indent, para.h_scale)
+        .measure_lines(&para.text, &para.font, para.size, Some(width), para.indent, para.h_scale, &[])
         .unwrap();
     assert_eq!(relaid.len() as u32, para.line_count, "re-typeset text gained lines");
 
@@ -403,14 +404,14 @@ fn full_pipeline() {
 
     // ---- 15. Layout through the worker's measuring path.
     let lines = Writer::new(&scratch, &mut fonts)
-        .measure_lines("", &helvetica(), 12.0, Some(100.0), 0.0, 1.0)
+        .measure_lines("", &helvetica(), 12.0, Some(100.0), 0.0, 1.0, &[])
         .unwrap();
     assert_eq!(lines.len(), 1);
     let narrow = Writer::new(&scratch, &mut fonts)
-        .measure_lines("Hello world", &helvetica(), 12.0, Some(100.0), 0.0, 0.5)
+        .measure_lines("Hello world", &helvetica(), 12.0, Some(100.0), 0.0, 0.5, &[])
         .unwrap();
     let wide = Writer::new(&scratch, &mut fonts)
-        .measure_lines("Hello world", &helvetica(), 12.0, Some(100.0), 0.0, 1.0)
+        .measure_lines("Hello world", &helvetica(), 12.0, Some(100.0), 0.0, 1.0, &[])
         .unwrap();
     assert!((narrow[0].width * 2.0 - wide[0].width).abs() < 0.01, "h_scale scales widths");
 
@@ -1068,6 +1069,68 @@ not really".to_vec();
     // ---- 30. Tables: cells stacked in a column are lines one under the other, and
     // only the border drawn between them says they are not one paragraph.
     table_section(&lib, &mut fonts);
+
+    // ---- 31. Mathematics in a text block: each `$…$` sent with its outlines takes
+    // the room they need in the line, never breaks, and is drawn on the baseline.
+    inline_math_section(&lib, &mut fonts);
+}
+
+fn inline_math_section(lib: &Lib, fonts: &mut Fonts) {
+    // A box one em wide and 0.6 high, its baseline 0.5 down from its top.
+    let boxed = |latex: &str, width: f32| InlineMath {
+        latex: latex.into(),
+        width,
+        height: 0.6,
+        baseline: 0.5,
+        cmds: vec![0.0, 0.0, 0.0, 1.0, width, 0.0, 1.0, width, 0.6, 1.0, 0.0, 0.6, 3.0],
+    };
+    let size = |latex: &str, width: f32| InlineSize { latex: latex.into(), width };
+    let scratch = Doc::new_empty(lib).unwrap();
+    let mut w = Writer::new(&scratch, fonts);
+    fn width(w: &mut Writer, text: &str, math: &[InlineSize]) -> f32 {
+        w.measure_lines(text, &helvetica(), 12.0, None, 0.0, 1.0, math).unwrap()[0].width
+    }
+
+    // Measured: the text around it, and the mathematics as wide as it is drawn.
+    let around = width(&mut w, "a  b", &[]);
+    assert!((width(&mut w, "a $x_t$ b", &[size("x_t", 1.0)]) - (around + 12.0)).abs() < 0.01);
+    assert!((width(&mut w, "a $x_t$ b", &[size("x_t", 5.0)]) - (around + 60.0)).abs() < 0.01);
+    // Without its size, or with another's, it is the text it is.
+    let typed = width(&mut w, "a $x_t$ b", &[]);
+    assert!(typed > around + 12.0);
+    assert_eq!(width(&mut w, "a $x_t$ b", &[size("y", 5.0)]), typed);
+
+    // A line never breaks inside one, and line starts count the text as typed.
+    let text = "aaaa $a + b + c$ zz";
+    let lines = w.measure_lines(text, &helvetica(), 12.0, Some(60.0), 0.0, 1.0, &[size("a + b + c", 4.0)]).unwrap();
+    assert_eq!(edit::line_starts_in_chars(text, &lines), [0, 5, 17]);
+
+    // "Value " with its space, which a line's own width leaves out at its end.
+    let before = width(&mut w, "Value a", &[]) - width(&mut w, "a", &[]);
+    drop(w);
+
+    // Drawn and saved: the text in runs around it, and the mathematics as an
+    // equation with its LaTeX, in the block's size, its baseline on the line's.
+    let blank = {
+        let doc = Doc::new_empty(lib).unwrap();
+        drop(doc.new_page(612.0, 792.0).unwrap());
+        doc.save().unwrap()
+    };
+    let block = TextBlock { math: vec![boxed("x_t", 1.0)], ..block("m", 72.0, 300.0, None, "Value $x_t$ and $nope$ end") };
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, blank).unwrap());
+    let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(PageEdits { blocks: vec![block], ..Default::default() }) };
+    let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap().bytes;
+    let read = extract::extract_page(&Doc::load(lib, saved).unwrap(), 0, fonts).unwrap();
+    assert_eq!(read.equations.len(), 1, "{:?}", read.equations);
+    let eq = &read.equations[0];
+    assert_eq!((eq.latex.as_str(), eq.size, eq.rebuilt), ("x_t", 12.0, false));
+    let r = &eq.bounds;
+    assert!((r.x - (72.0 + before)).abs() < 0.05 && (r.y - (300.0 - 6.0)).abs() < 0.05, "{r:?}");
+    assert!((r.width - 12.0).abs() < 0.05 && (r.height - 7.2).abs() < 0.05, "{r:?}");
+    let texts: Vec<&str> = read.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("and $nope$ end")), "the LaTeX with no outlines is text: {texts:?}");
+    assert!(texts.iter().all(|t| !t.contains("x_t")), "{texts:?}");
 }
 
 /// One column of a table with its borders stroked as lines (a cell of one line, a
@@ -1262,13 +1325,14 @@ fn word_equation_section(lib: &Lib, fonts: &mut Fonts) {
     assert!((eq.size - 10.0).abs() < 0.01);
     // Every object it is drawn with: the name, each glyph, and the bar.
     assert_eq!(eq.object_indices.len(), 1 + codes.len() + 1);
-    // The prose stays prose, and nothing of the equation is in it. The inline t
-    // reads as 𝑡 (its script-size glyph), not as its glyph number.
+    // The prose stays prose, and nothing of the equation is in it. The inline 𝑥 and
+    // its subscript (a script-size glyph, read as 𝑡 and not as its glyph number)
+    // are LaTeX between dollars in the line they sit in.
     let texts: Vec<&str> = read.paragraphs.iter().map(|p| p.text.as_str()).collect();
     assert!(texts.iter().any(|t| t.starts_with("Accuracy is the share")), "{texts:?}");
     assert!(read.paragraphs.iter().all(|p| p.object_indices.iter().all(|o| !eq.object_indices.contains(o))));
     let inline_text = texts.iter().find(|t| t.starts_with("Here")).expect("the inline line");
-    assert!(inline_text.contains("𝑥𝑡"), "{inline_text}");
+    assert_eq!(*inline_text, "Here $x_t$ is inline mathematics in a line of prose.");
 
     // Replacing it: its objects go, a new equation is drawn, and the prose stays.
     let mut docs = HashMap::new();
@@ -1552,13 +1616,13 @@ fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
     let page = scratch.page(0).unwrap();
     let src = SourceFont { object, font: para.font.clone() };
     let mut w = Writer::new(&scratch, fonts);
-    let own = w.measure_lines_from(&page, &src, text, &para.font, para.size, Some(400.0), 0.0, 1.0).unwrap();
+    let own = w.measure_lines_from(&page, &src, text, &para.font, para.size, Some(400.0), 0.0, 1.0, &[]).unwrap();
     assert_eq!(own.len(), 1, "fits on its line, as on the page");
-    let narrow = w.measure_lines_from(&page, &src, text, &para.font, para.size, Some(para.bounds.width * 0.6), 0.0, 1.0).unwrap();
+    let narrow = w.measure_lines_from(&page, &src, text, &para.font, para.size, Some(para.bounds.width * 0.6), 0.0, 1.0, &[]).unwrap();
     assert_eq!(narrow.len(), 2);
     // A character it lacks: measured with the installed font, as it is drawn.
-    let missing = w.measure_lines_from(&page, &src, "QZ", &para.font, para.size, None, 0.0, 1.0).unwrap();
-    let installed = w.measure_lines("QZ", &para.font, para.size, None, 0.0, 1.0).unwrap();
+    let missing = w.measure_lines_from(&page, &src, "QZ", &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
+    let installed = w.measure_lines("QZ", &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
     assert_eq!(missing[0].width, installed[0].width);
 }
 

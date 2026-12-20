@@ -23,6 +23,7 @@ fn block() -> TextBlock {
         h_scale: 1.0,
         continues: false,
         source: None,
+        math: Vec::new(),
     }
 }
 
@@ -35,7 +36,7 @@ fn watermark() -> Watermark {
 }
 
 fn layout_args() -> LayoutArgs {
-    LayoutArgs { text: "Hello world".into(), font: font(), size: 12.0, width: Some(200.0), indent: 0.0, h_scale: 1.0, source: None }
+    LayoutArgs { text: "Hello world".into(), font: font(), size: 12.0, width: Some(200.0), indent: 0.0, h_scale: 1.0, source: None, math: Vec::new() }
 }
 
 // ---------- PageEdits ----------
@@ -1107,4 +1108,59 @@ fn replaced_images_validate() {
     assert_eq!(save.image_ids(), [4, 9]);
     assert!(Request::Extract { doc_id: 1, page_index: 0 }.image_ids().is_empty());
     assert!(Request::LoadImage { id: 3 }.doc_ids().is_empty());
+}
+
+fn inline(latex: &str) -> InlineMath {
+    InlineMath { latex: latex.into(), width: 1.2, height: 0.9, baseline: 0.7, cmds: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 3.0] }
+}
+
+#[test]
+fn mathematics_in_a_block_validates() {
+    let with = |math: Vec<InlineMath>| edits_with(TextBlock { text: "so $x$ is".into(), math, ..block() });
+    assert!(with(vec![inline("x")]).validate().is_ok());
+    assert!(with(vec![inline("x"); MAX_INLINE_MATH]).validate().is_ok());
+    assert!(with(vec![inline("x"); MAX_INLINE_MATH + 1]).validate().is_err());
+    for bad in [
+        InlineMath { latex: "x".repeat(MAX_LATEX_CHARS + 1), ..inline("x") },
+        InlineMath { width: f32::NAN, ..inline("x") },
+        InlineMath { width: 1000.5, ..inline("x") },
+        InlineMath { height: -0.1, ..inline("x") },
+        InlineMath { baseline: f32::INFINITY, ..inline("x") },
+        InlineMath { cmds: vec![9.0], ..inline("x") },
+        InlineMath { cmds: vec![1.0, 2.0], ..inline("x") },
+        InlineMath { cmds: vec![0.0, 2000.0, 0.0], ..inline("x") },
+    ] {
+        let e = with(vec![bad.clone()]).validate();
+        assert!(e.as_ref().is_err_and(|m| m.starts_with("Mathematics in a text block")), "{bad:?}: {e:?}");
+    }
+    // The outlines of a page's blocks together are bounded too.
+    let big = InlineMath { cmds: [1.0, 0.0, 0.0].repeat(MAX_EQUATION_NUMBERS / 3), ..inline("x") };
+    assert!(big.validate().is_ok());
+    let blocks = |n: usize| PageEdits { blocks: vec![TextBlock { math: vec![big.clone()], ..block() }; n], ..Default::default() };
+    assert!(blocks(MAX_INLINE_NUMBERS / big.cmds.len()).validate().is_ok());
+    assert!(blocks(MAX_INLINE_NUMBERS / big.cmds.len() + 1).validate().is_err());
+
+    // On the wire: left out of a block without any, and read back when missing.
+    let v = serde_json::to_value(block()).unwrap();
+    assert!(v.get("math").is_none());
+    let back: TextBlock = serde_json::from_value(v).unwrap();
+    assert!(back.math.is_empty());
+    let v = serde_json::to_value(TextBlock { math: vec![inline("x")], ..block() }).unwrap();
+    assert_eq!(v["math"][0]["latex"], "x");
+}
+
+#[test]
+fn layout_takes_the_sizes_of_mathematics() {
+    let size = |latex: &str, width: f32| InlineSize { latex: latex.into(), width };
+    assert!(LayoutArgs { math: vec![size("x", 1.0); MAX_INLINE_MATH], ..layout_args() }.validate().is_ok());
+    for bad in [
+        vec![size("x", 1.0); MAX_INLINE_MATH + 1],
+        vec![size("x", f32::NAN)],
+        vec![size("x", -1.0)],
+        vec![size(&"x".repeat(MAX_LATEX_CHARS + 1), 1.0)],
+    ] {
+        assert!(LayoutArgs { math: bad, ..layout_args() }.validate().is_err());
+    }
+    let v = serde_json::to_value(layout_args()).unwrap();
+    assert!(v.get("math").is_none());
 }

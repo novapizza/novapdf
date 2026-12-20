@@ -8,6 +8,7 @@ use pdfium_render::prelude::{FPDF_PAGEOBJECT, PdfiumLibraryBindings};
 
 use super::edit::{EQUATION_MARK, Writer, decode_latex};
 use super::fonts::{Fonts, guess_from_pdf, is_cjk};
+use super::inline;
 use super::math::{self, Bar, Glyph};
 use super::pdf::{
     Doc, FPDF_ANNOT_WATERMARK, FPDF_OBJECT_NAME, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_TEXT, FPDF_TEXTRENDERMODE_INVISIBLE, Page, TextPage,
@@ -365,8 +366,9 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
     let lines = build_lines(&items);
     let mut in_equation = vec![false; lines.len()];
     let mut rebuilt = Vec::new();
+    // Glyphs left to rebuild equations from on this page, in lines or on their own.
+    let mut budget = MAX_PAGE_EQUATION_GLYPHS;
     if math_page {
-        let mut budget = MAX_PAGE_EQUATION_GLYPHS;
         for group in math::find(&lines, &items, &bars) {
             if equations.len() + rebuilt.len() >= MAX_EQUATIONS_PER_PAGE {
                 break;
@@ -384,7 +386,10 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
             }
         }
     }
-    let lines: Vec<Line> = lines.into_iter().zip(in_equation).filter(|(_, e)| !e).map(|(l, _)| l).collect();
+    let mut lines: Vec<Line> = lines.into_iter().zip(in_equation).filter(|(_, e)| !e).map(|(l, _)| l).collect();
+    if math_page {
+        inline_math(&mut lines, &items, &glyphs, &bars, &mut budget);
+    }
     let groups = group_paragraphs(&lines, &items, &bars);
     let mut built: Vec<(Paragraph, Vec<(String, f32)>)> = groups
         .into_iter()
@@ -534,6 +539,11 @@ pub struct Line {
     /// Index of the item whose style dominates the line.
     pub style: usize,
     pub mixed: bool,
+    /// The items that are scripts of another (`attach_scripts`).
+    pub scripts: Vec<usize>,
+    /// The text with its mathematics as LaTeX between dollars (`inline_math`), for a
+    /// line that has some.
+    pub source: Option<String>,
 }
 
 fn same_style(a: &TextObj, b: &TextObj) -> bool {
@@ -681,21 +691,34 @@ fn attach_scripts(rows: &mut Vec<Vec<usize>>, items: &[TextObj]) -> Vec<bool> {
 
 /// One line from the runs of a row segment. `script`: which items are scripts of
 /// another; the line's style, baseline and height are those of the rest.
-fn make_line(seg: Vec<usize>, items: &[TextObj], script: &[bool]) -> Line {
+/// The text of runs in x order, a space added where a gap between two is one.
+/// `other`: text to use in place of a run's own; an empty one leaves the run out.
+fn join_text(seg: &[usize], items: &[TextObj], other: &HashMap<usize, String>) -> String {
     let mut text = String::new();
     let mut prev_x1: Option<f32> = None;
-    let (mut x0, mut x1, mut top, mut bottom) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-    for &i in &seg {
+    for &i in seg {
         let it = &items[i];
-        if let Some(px1) = prev_x1 {
+        let t = other.get(&i).map_or(it.text.as_str(), String::as_str);
+        if let Some(px1) = prev_x1
+            && !t.is_empty()
+        {
             let gap = it.ox - px1;
-            let boundary_space = text.ends_with(char::is_whitespace) || it.text.starts_with(char::is_whitespace);
-            if gap > 0.18 * it.size && !boundary_space && !cjk_join(&text, &it.text) {
+            let boundary_space = text.ends_with(char::is_whitespace) || t.starts_with(char::is_whitespace);
+            if gap > 0.18 * it.size && !boundary_space && !cjk_join(&text, t) {
                 text.push(' ');
             }
         }
-        text.push_str(&it.text);
+        text.push_str(t);
         prev_x1 = Some(prev_x1.map_or(it.x1, |p| p.max(it.x1)));
+    }
+    text
+}
+
+fn make_line(seg: Vec<usize>, items: &[TextObj], script: &[bool]) -> Line {
+    let text = join_text(&seg, items, &HashMap::new());
+    let (mut x0, mut x1, mut top, mut bottom) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for &i in &seg {
+        let it = &items[i];
         x0 = x0.min(it.ox);
         x1 = x1.max(it.x1);
         top = top.min(it.y0);
@@ -727,7 +750,6 @@ fn make_line(seg: Vec<usize>, items: &[TextObj], script: &[bool]) -> Line {
         bottom = body.iter().map(|&i| items[i].y1).fold(f32::MIN, f32::max);
     }
     Line {
-        items: seg,
         x0,
         x1,
         top,
@@ -737,6 +759,89 @@ fn make_line(seg: Vec<usize>, items: &[TextObj], script: &[bool]) -> Line {
         text: collapse_spaces(text.trim_end()),
         style: best,
         mixed,
+        scripts: seg.iter().copied().filter(|&i| script[i]).collect(),
+        items: seg,
+        source: None,
+    }
+}
+
+// ---------- mathematics in a line ----------
+
+/// Most runs of mathematics in the lines of one page that are rebuilt as LaTeX.
+const MAX_INLINE_RUNS: usize = 600;
+
+/// Punctuation at the ends of a run of mathematics that belongs to the sentence.
+fn sentence_mark(c: char) -> bool {
+    matches!(c, ',' | '.' | ';' | ':')
+}
+
+/// Whether a run reads as words set in a math font ("For each request"), which
+/// rebuilt as LaTeX would lose their spaces.
+fn worded(text: &str) -> bool {
+    text.split_whitespace().filter(|w| w.chars().filter(char::is_ascii_alphabetic).count() >= 4).count() >= 2
+}
+
+/// Gives each line of prose that has mathematics in it (𝑞 with a subscript and a
+/// raised "final", a Σ) its text with that mathematics as LaTeX between dollars:
+/// "…the scope and $q_t^{final}$ is…". A run of mathematics is runs in a math font,
+/// one after the other, with their scripts; it is rebuilt from where its
+/// characters sit, as a display equation is. A run that does not rebuild stays as
+/// its characters. `budget`: the glyphs left to rebuild from on this page.
+fn inline_math(lines: &mut [Line], items: &[TextObj], glyphs: &HashMap<usize, Vec<Glyph>>, bars: &[Bar], budget: &mut usize) {
+    let mut runs_left = MAX_INLINE_RUNS;
+    for line in lines.iter_mut() {
+        if !line.items.iter().any(|&i| math::is_math_font(&items[i].font_name)) {
+            continue;
+        }
+        // Runs of the line's items (by place in `line.items`).
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        let mut open = false;
+        for &i in &line.items {
+            let mathy = math::is_math_font(&items[i].font_name) || (open && line.scripts.contains(&i));
+            match (mathy, open) {
+                (true, true) => runs.last_mut().unwrap().push(i),
+                (true, false) => runs.push(vec![i]),
+                _ => {}
+            }
+            open = mathy;
+        }
+        let mut other: HashMap<usize, String> = HashMap::new();
+        for run in runs {
+            if runs_left == 0 {
+                break;
+            }
+            let flat = join_text(&run, items, &HashMap::new());
+            let core = flat.trim_matches(|c: char| c.is_whitespace() || sentence_mark(c));
+            if core.is_empty() || worded(core) || !run.iter().any(|&i| math::has_sign(&items[i])) {
+                continue;
+            }
+            let mut gs: Vec<Glyph> = run.iter().flat_map(|i| glyphs.get(i).into_iter().flatten().cloned()).filter(|g| !g.ch.is_whitespace()).collect();
+            gs.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+            let lead = gs.iter().take_while(|g| sentence_mark(g.ch)).count();
+            let trail = gs[lead..].iter().rev().take_while(|g| sentence_mark(g.ch)).count();
+            let gs = &gs[lead..gs.len() - trail];
+            if gs.is_empty() || gs.len() > *budget {
+                continue;
+            }
+            *budget -= gs.len();
+            runs_left -= 1;
+            let (x0, y0, x1, y1) = gs.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(x0, y0, x1, y1), g| (x0.min(g.x0), y0.min(g.y0), x1.max(g.x1), y1.max(g.y1)));
+            let near: Vec<Bar> = bars.iter().filter(|b| b.x0 >= x0 - 1.0 && b.x1 <= x1 + 1.0 && b.y0 >= y0 && b.y1 <= y1).copied().collect();
+            let Some(latex) = math::rebuild(gs, &near).map(|r| r.latex) else { continue };
+            // It must read back as the one piece of mathematics it is.
+            let written = format!("${latex}$");
+            if latex.chars().count() > MAX_LATEX_CHARS || !matches!(inline::spans(&written)[..], [s] if s.latex == latex) {
+                continue;
+            }
+            let start = flat.len() - flat.trim_start_matches(|c: char| c.is_whitespace() || sentence_mark(c)).len();
+            other.insert(run[0], format!("{}{written}{}", &flat[..start], &flat[start + core.len()..]));
+            for &i in &run[1..] {
+                other.insert(i, String::new());
+            }
+        }
+        if !other.is_empty() {
+            line.source = Some(collapse_spaces(join_text(&line.items, items, &other).trim_end()));
+        }
     }
 }
 
@@ -899,13 +1004,20 @@ fn make_paragraph(
     let top = ls.iter().map(|l| l.top).fold(f32::MAX, f32::min);
     let bottom = ls.iter().map(|l| l.bottom).fold(f32::MIN, f32::max);
 
-    let mut text = String::new();
-    for (i, l) in ls.iter().enumerate() {
-        if i > 0 && !text.ends_with('-') && !cjk_join(&text, l.text.trim()) {
-            text.push(' ');
+    // The lines joined: as their characters, and with mathematics as `$…$`.
+    let joined = |of: &dyn Fn(&Line) -> &str| {
+        let mut text = String::new();
+        for (i, l) in ls.iter().enumerate() {
+            let t = of(l).trim();
+            if i > 0 && !text.ends_with('-') && !cjk_join(&text, t) {
+                text.push(' ');
+            }
+            text.push_str(t);
         }
-        text.push_str(l.text.trim());
-    }
+        text
+    };
+    let flat = joined(&|l| &l.text);
+    let text = if ls.iter().any(|l| l.source.is_some()) { joined(&|l| l.source.as_deref().unwrap_or(&l.text)) } else { flat.clone() };
 
     let spread = |f: &dyn Fn(&Line) -> f32, range: std::ops::Range<usize>| {
         let vals: Vec<f32> = ls[range].iter().map(|l| f(l)).collect();
@@ -950,9 +1062,10 @@ fn make_paragraph(
     };
 
     let mixed = ls.iter().any(|l| l.mixed);
-    let font = fonts.resolve_display(&style.font_spec, style.font_flags, &text);
+    let font = fonts.resolve_display(&style.font_spec, style.font_flags, &flat);
 
-    let line_widths = ls.iter().map(|l| (l.text.trim().to_string(), l.x1 - l.x0)).collect();
+    // A line with mathematics is not measured: its width is not its text's.
+    let line_widths = ls.iter().map(|l| (if l.source.is_some() { String::new() } else { l.text.trim().to_string() }, l.x1 - l.x0)).collect();
     let para = Paragraph {
         id,
         object_indices: ls

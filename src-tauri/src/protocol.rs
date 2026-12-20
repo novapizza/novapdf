@@ -84,6 +84,38 @@ pub struct TextBlock {
     /// character of the new text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceFont>,
+    /// The mathematics in the text (`$…$`), typeset by the UI, in the order it is
+    /// in the text. A `$…$` whose LaTeX is not here is drawn as text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub math: Vec<InlineMath>,
+}
+
+/// One `$…$` of a block's text, typeset: its LaTeX, its box and baseline (down from
+/// the top) in ems, and its outlines as `Equation.cmds` has them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct InlineMath {
+    pub latex: String,
+    pub width: f32,
+    pub height: f32,
+    pub baseline: f32,
+    pub cmds: Vec<f32>,
+}
+
+/// Most `$…$` drawn as mathematics in one block.
+pub const MAX_INLINE_MATH: usize = 64;
+/// Most numbers in the outlines of all the mathematics in one page's blocks.
+pub const MAX_INLINE_NUMBERS: usize = 1_000_000;
+
+impl InlineMath {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.latex.chars().count() > MAX_LATEX_CHARS {
+            return Err("Mathematics in a text block is too long".into());
+        }
+        if !finite_in(self.width, 0.0, 1000.0) || !finite_in(self.height, 0.0, 1000.0) || !finite_in(self.baseline, -1000.0, 1000.0) {
+            return Err("Mathematics in a text block has invalid geometry".into());
+        }
+        validate_outlines(&self.cmds).map_err(|m| format!("Mathematics in a text block {m}"))
+    }
 }
 
 /// A font of the page to write new text with, instead of an installed one.
@@ -228,32 +260,39 @@ impl Equation {
         if !finite_in(self.width, 0.0, 1000.0) || !finite_in(self.height, 0.0, 1000.0) {
             return bad("has invalid geometry");
         }
-        if self.cmds.len() > MAX_EQUATION_NUMBERS {
-            return bad("is too large");
-        }
-        let (mut i, mut parts) = (0, 1);
-        while i < self.cmds.len() {
-            let n = match self.cmds[i] {
-                op if op == 0.0 || op == 1.0 => 2,
-                op if op == 2.0 => 6,
-                op if op == 3.0 => 0,
-                op if op == 4.0 => {
-                    parts += 1;
-                    0
-                }
-                _ => return bad("has an unknown drawing command"),
-            };
-            let args = self.cmds.get(i + 1..i + 1 + n).ok_or("Equation drawing is cut short")?;
-            if args.iter().any(|v| !finite_in(*v, -1000.0, 1000.0)) {
-                return bad("has invalid geometry");
-            }
-            i += 1 + n;
-        }
-        if parts > MAX_EQUATION_PARTS {
-            return bad("is too large");
-        }
-        Ok(())
+        validate_outlines(&self.cmds).map_err(|m| format!("Equation {m}"))
     }
+}
+
+/// Checks drawing commands (`Equation.cmds`): known commands, each with its
+/// numbers, all in range, in no more than the most parts. The error says what is
+/// wrong, to follow the name of what was drawn.
+fn validate_outlines(cmds: &[f32]) -> Result<(), &'static str> {
+    if cmds.len() > MAX_EQUATION_NUMBERS {
+        return Err("is too large");
+    }
+    let (mut i, mut parts) = (0, 1);
+    while i < cmds.len() {
+        let n = match cmds[i] {
+            op if op == 0.0 || op == 1.0 => 2,
+            op if op == 2.0 => 6,
+            op if op == 3.0 => 0,
+            op if op == 4.0 => {
+                parts += 1;
+                0
+            }
+            _ => return Err("has an unknown drawing command"),
+        };
+        let args = cmds.get(i + 1..i + 1 + n).ok_or("drawing is cut short")?;
+        if args.iter().any(|v| !finite_in(*v, -1000.0, 1000.0)) {
+            return Err("has invalid geometry");
+        }
+        i += 1 + n;
+    }
+    if parts > MAX_EQUATION_PARTS {
+        return Err("is too large");
+    }
+    Ok(())
 }
 
 /// A picture of the page swapped for one the user picked. The new picture keeps the
@@ -904,6 +943,17 @@ pub struct LayoutArgs {
     /// Measure with this page's font, as a block with `source` is drawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<LayoutSource>,
+    /// The mathematics in the text (`$…$`): the LaTeX and width, in ems, of each,
+    /// as `TextBlock.math` has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub math: Vec<InlineSize>,
+}
+
+/// How wide one `$…$` of a text is, in ems.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct InlineSize {
+    pub latex: String,
+    pub width: f32,
 }
 
 /// Where the font of a `SourceFont` is: a page of an open document.
@@ -933,6 +983,11 @@ impl LayoutArgs {
                 return Err("Layout settings are out of range".into());
             }
             validate_font(&s.font.font)?;
+        }
+        if self.math.len() > MAX_INLINE_MATH
+            || self.math.iter().any(|m| m.latex.chars().count() > MAX_LATEX_CHARS || !finite_in(m.width, 0.0, 1000.0))
+        {
+            return Err("Layout settings are out of range".into());
         }
         validate_font(&self.font)
     }
@@ -1140,7 +1195,16 @@ impl PageEdits {
         if self.blocks.len() > MAX_BLOCKS_PER_PAGE {
             return Err("Too many text blocks on one page".into());
         }
+        if self.blocks.iter().flat_map(|b| &b.math).map(|m| m.cmds.len()).sum::<usize>() > MAX_INLINE_NUMBERS {
+            return Err("Too much mathematics in the text of one page".into());
+        }
         for b in &self.blocks {
+            if b.math.len() > MAX_INLINE_MATH {
+                return Err("Too much mathematics in one text block".into());
+            }
+            for m in &b.math {
+                m.validate()?;
+            }
             if b.text.chars().count() > MAX_TEXT_CHARS {
                 return Err("Text block is too long".into());
             }

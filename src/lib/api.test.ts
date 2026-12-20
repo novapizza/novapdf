@@ -98,6 +98,39 @@ describe("api", () => {
   });
 });
 
+describe("mathematics in a text box", () => {
+  const maths = block("m", { text: "so $x_t$ is" });
+
+  it("is typeset on its way to a render, a save and a layout", async () => {
+    tauriMock.handle("render_page", () => JPEG_BYTES);
+    tauriMock.handle("save_with_dialog", () => null);
+    tauriMock.handle("layout_text", () => ({ lineStarts: [0] }));
+    const edits = { ...EMPTY_EDITS, blocks: [maths] };
+
+    await api.renderPage(req({ edits }));
+    const drawn = (tauriMock.calls("render_page")[0].args as RenderRequest).edits!.blocks[0];
+    expect(drawn.text).toBe("so $x_t$ is");
+    expect(drawn.math).toHaveLength(1);
+    expect(drawn.math![0].latex).toBe("x_t");
+    expect(drawn.math![0].cmds.length).toBeGreaterThan(0);
+    // What the workspace holds is the text alone.
+    expect(maths.math).toBeUndefined();
+
+    const page = { docId: 1, pageIndex: 0, rotation: 0 as const };
+    await api.saveWithDialog({ pages: [{ ...page, edits }, { ...page, edits: null }], watermark: null, sanitize: true, suggestedName: "x.pdf" });
+    const saved = (tauriMock.calls("save_with_dialog")[0].args as { pages: { edits: typeof edits | null }[] }).pages;
+    expect(saved[0].edits!.blocks[0].math).toHaveLength(1);
+    expect(saved[1].edits).toBeNull();
+
+    const font = { family: "Helvetica", bold: false, italic: false };
+    await api.layoutText({ text: maths.text, font, size: 12, width: 100 });
+    await api.layoutText({ text: "costs $5", font, size: 12, width: 100 });
+    const [withMath, plain] = tauriMock.calls("layout_text").map((c) => c.args as { math?: { latex: string; width: number }[] });
+    expect(withMath.math).toEqual([{ latex: "x_t", width: drawn.math![0].width }]);
+    expect(plain.math).toBeUndefined();
+  }, 20_000);
+});
+
 describe("errorMessage", () => {
   it("reads strings, Errors and falls back otherwise", () => {
     expect(errorMessage("boom")).toBe("boom");
