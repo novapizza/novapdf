@@ -1064,6 +1064,63 @@ not really".to_vec();
     // leaves out its script-size and display-size glyphs. Found apart from the prose,
     // read with those glyphs' characters, rebuilt as LaTeX, and removed by an edit.
     word_equation_section(&lib, &mut fonts);
+
+    // ---- 30. Tables: cells stacked in a column are lines one under the other, and
+    // only the border drawn between them says they are not one paragraph.
+    table_section(&lib, &mut fonts);
+}
+
+/// One column of a table with its borders stroked as lines (a cell of one line, a
+/// cell of two, a cell of one, every line 12 pt under the last), and under it a
+/// paragraph of two lines.
+fn table_pdf() -> Vec<u8> {
+    let text = |y: u32, t: &str| format!("BT /F1 10 Tf 1 0 0 1 80 {y} Tm ({t}) Tj ET");
+    let rule = |y: u32| format!("0.5 w 74 {y} m 260 {y} l S");
+    let content = [
+        rule(712),
+        text(700, "Roles"),
+        rule(696),
+        text(688, "Student contexts and"),
+        text(676, "their enrolled classes"),
+        rule(672),
+        text(664, "Row filters"),
+        rule(660),
+        "0.5 w 74 660 m 74 712 l S 260 660 m 260 712 l S".to_string(),
+        text(600, "A paragraph of two lines"),
+        text(588, "stays one paragraph."),
+    ]
+    .join("\n");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len() + 1),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).into_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for off in offsets {
+        pdf.extend(format!("{off:010} 00000 n \n").into_bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).into_bytes());
+    pdf
+}
+
+fn table_section(lib: &Lib, fonts: &mut Fonts) {
+    let doc = Doc::load(lib, table_pdf()).unwrap();
+    let text = extract::extract_page(&doc, 0, fonts).unwrap();
+    let read: Vec<&str> = text.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(
+        read,
+        ["Roles", "Student contexts and their enrolled classes", "Row filters", "A paragraph of two lines stays one paragraph."],
+        "each cell is its own paragraph"
+    );
 }
 
 /// Cambria Math, cut out of its collection, when it is installed (Windows).

@@ -40,8 +40,13 @@ fn texts(lines: &[Line]) -> Vec<&str> {
 
 fn paragraphs(items: &[TextObj]) -> (Vec<Line>, Vec<Vec<usize>>) {
     let lines = build_lines(items);
-    let groups = group_paragraphs(&lines, items);
+    let groups = group_paragraphs(&lines, items, &[]);
     (lines, groups)
+}
+
+/// A thin horizontal rule from `x0` to `x1` at `y`.
+fn rule(x0: f32, x1: f32, y: f32) -> Bar {
+    Bar { index: 0, x0, y0: y - 0.25, x1, y1: y + 0.25 }
 }
 
 /// Builds the single paragraph the items form (asserts there is exactly one).
@@ -231,6 +236,35 @@ fn columns_stay_separate() {
         let t: Vec<&str> = g.iter().map(|&i| lines[i].text.as_str()).collect();
         assert!(t == ["L1", "L2"] || t == ["R1", "R2"], "{t:?}");
     }
+}
+
+#[test]
+fn a_rule_between_lines_keeps_table_cells_apart() {
+    // One column of a table: three cells, the second of two lines. Borders at
+    // 104, 118 and 146 reach past the text on both sides.
+    let items = lines_of(&[
+        ("Roles", 72.0, 100.0, 100.0),
+        ("Student contexts", 72.0, 160.0, 114.0),
+        ("and more", 72.0, 120.0, 128.0),
+        ("Row filters", 72.0, 130.0, 142.0),
+    ]);
+    let lines = build_lines(&items);
+    let borders = [rule(66.0, 170.0, 104.0), rule(66.0, 170.0, 132.0)];
+    assert_eq!(group_paragraphs(&lines, &items, &borders), [vec![0], vec![1, 2], vec![3]]);
+    // Without them the cells read as one paragraph.
+    assert_eq!(group_paragraphs(&lines, &items, &[]), [vec![0, 1, 2, 3]]);
+    // A rule in another column, or one over the first line, is not between them.
+    let elsewhere = [rule(200.0, 300.0, 104.0), rule(66.0, 170.0, 88.0)];
+    assert_eq!(group_paragraphs(&lines, &items, &elsewhere), [vec![0, 1, 2, 3]]);
+}
+
+#[test]
+fn an_underline_does_not_split_a_paragraph() {
+    let items = lines_of(&[("one", 72.0, 372.0, 100.0), ("two", 72.0, 372.0, 114.0)]);
+    let lines = build_lines(&items);
+    // Under the first line, as wide as its text; and a strike through the second.
+    let marks = [rule(72.0, 372.0, 101.5), rule(60.0, 380.0, 110.0)];
+    assert_eq!(group_paragraphs(&lines, &items, &marks), [vec![0, 1]]);
 }
 
 #[test]
