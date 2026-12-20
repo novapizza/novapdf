@@ -34,6 +34,11 @@ describe("EquationEditor", () => {
     expect(vi.mocked(p.onCommit).mock.calls[0][0].color).not.toEqual([0, 0, 0]);
   }, 20_000);
 
+  it("shows a size read from the page to one decimal", () => {
+    setup({ initial: { ...initial, size: 10.02 } });
+    expect(screen.getByRole("textbox", { name: "Size" })).toHaveValue("10");
+  });
+
   it("Ctrl+Enter inserts once typeset; Esc cancels; keys of an input method are left alone", async () => {
     const p = setup();
     fireEvent.keyDown(latex(), { key: "Enter", ctrlKey: true });
