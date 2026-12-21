@@ -209,7 +209,12 @@ test.describe("an edit keeps each part's style", () => {
     await expect(textCallout(page).getByText(/Mixed styles: each part keeps its own/)).toBeVisible();
     const edited = whole.replace("March", "April");
     await inlineEditor(page).fill(edited);
+    // Once typing rests, the line as it will be saved shows under the typing box.
+    const preview = page.getByRole("img", { name: "As it will be saved" });
+    await expect(preview).toBeVisible();
+    await expect(preview).not.toHaveClass(/opacity-50/);
     await inlineEditor(page).press("Control+Enter");
+    await expect(preview).toHaveCount(0);
     await expect(unsavedDot(page)).toHaveCount(1);
     await saveAs(app, saved);
 
@@ -222,6 +227,48 @@ test.describe("an edit keeps each part's style", () => {
     await reopen(saved, async (fresh) => {
       await openInEditor(fresh, saved, 1);
       expect(await paragraphTexts(fresh.page, 1)).toEqual([edited]);
+    });
+  });
+});
+
+test.describe("an edit that outgrows its room", () => {
+  const saved = outPath("pushed-down");
+  test.use({ appOptions: { grants: [FIXTURES.sample], saveTo: saved } });
+
+  test("moves the paragraph below down, and the saved PDF has both, apart", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.sample, 3);
+    const tops = async (p: Page) => {
+      const overlays = surface(p, 1).locator(".ov-para");
+      await expect(overlays.first()).toBeVisible();
+      const ys = [];
+      for (let i = 0; i < (await overlays.count()); i++) ys.push((await overlays.nth(i).boundingBox())!.y);
+      return ys.sort((a, b) => a - b);
+    };
+    const before = await tops(page);
+
+    // Enough text for many more lines than the paragraph's three and the room under them.
+    await editParagraph(page, 1, "The survey team");
+    const longer = `${PARA1} ${PARA1} ${PARA1}`;
+    await inlineEditor(page).fill(longer);
+    const pill = page.locator(".line-budget");
+    await expect(pill).toContainText("overlap the text below");
+    await pill.getByRole("button", { name: "Move it down" }).click();
+    await expect(pill).toHaveCount(0);
+    await expect(inlineEditor(page)).toHaveValue(longer);
+    await inlineEditor(page).press("Control+Enter");
+    await saveAs(app, saved);
+
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 3);
+      const texts = await paragraphTexts(fresh.page, 1);
+      // Both paragraphs are whole and their own: nothing was drawn over.
+      expect(texts).toEqual(expect.arrayContaining([longer, (SAMPLE.para2 as string[]).join(" ")]));
+      const after = await tops(fresh.page);
+      // The heading and the edited paragraph start where they did; the last one is lower.
+      expect(Math.abs(after[0] - before[0])).toBeLessThan(2);
+      expect(Math.abs(after[1] - before[1])).toBeLessThan(2);
+      expect(after[2]).toBeGreaterThan(before[2] + 20);
     });
   });
 });

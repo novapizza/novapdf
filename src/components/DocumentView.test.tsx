@@ -1288,6 +1288,82 @@ describe("DocumentView: editing text", () => {
     await waitFor(() => expect(document.querySelector(".font-notice")).toBeNull());
   });
 
+  it("moves the text below down to make room for lines an edit added", async () => {
+    // Two paragraphs, the second right under the first: the first has no room to grow.
+    const text = [
+      pageText({
+        paragraphs: [
+          paragraph(1, { objectIndices: [1], text: "First", lineCount: 2, lineHeight: 1.25, firstBaseline: 110, bounds: { x: 72, y: 100, width: 300, height: 30 } }),
+          paragraph(2, { objectIndices: [2, 3], text: "Second", lineCount: 1, firstBaseline: 150, bounds: { x: 72, y: 140, width: 300, height: 14 } }),
+        ],
+      }),
+    ];
+    const { edits } = setup({ text, pages: 1, layoutLines: () => 4 });
+    await paraOverlay(1);
+    fireEvent.click([...surface(1).querySelectorAll<HTMLElement>(".ov-para")].find((o) => parseFloat(o.style.height) > 20 * (parseFloat(surface(1).style.width) / 612))!);
+    await screen.findByText("2 lines overlap the text below");
+    await userEvent.click(screen.getByRole("button", { name: "Move it down" }));
+    // Two lines of 15 pt: the paragraph under it moves by 30, as it is.
+    await waitFor(() => expect(edits(0).movedObjects).toEqual([{ indices: [2, 3], dx: 0, dy: 30 }]));
+    // The typing box is still open, and the lines have their room now.
+    await waitFor(() => expect(document.querySelector(".line-budget")).toBeNull());
+    fireEvent.change(editor(), { target: { value: "First, and more" } });
+    fireEvent.blur(editor());
+    expect(edits(0)).toMatchObject({ removedObjects: [1], movedObjects: [{ indices: [2, 3], dx: 0, dy: 30 }] });
+    expect(edits(0).blocks[0].text).toBe("First, and more");
+  });
+
+  it("says when there is nothing below to move, or no room on the page for it", async () => {
+    // The default paragraph is the last thing on its page.
+    setup({ layoutLines: () => 20 });
+    fireEvent.click(await paraOverlay(1));
+    await userEvent.click(await screen.findByRole("button", { name: "Move it down" }));
+    await waitFor(() => expect(toastText()).toBe("No room to move the text belowShorten the text or tighten it"));
+    expect(editor()).toBeInTheDocument();
+  });
+
+  it("shows a paragraph in several styles as it will be saved, under the typing box", async () => {
+    const text = TEXT.map((t, i) => (i === 0 ? { ...t, paragraphs: t.paragraphs.map((p) => ({ ...p, mixedStyles: true })) } : t));
+    setup({ text });
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.change(editor(), { target: { value: "Bottom of page one, edited" } });
+    // Once typing rests the page is rendered with the draft on it…
+    await waitFor(() =>
+      expect(
+        tauriMock.calls("render_page").some((c) => {
+          const e = (c.args as { edits: PageEdits | null }).edits;
+          return e?.blocks.some((b) => b.text === "Bottom of page one, edited") && e.removedObjects.includes(10);
+        }),
+      ).toBe(true),
+    );
+    // …and the part where the draft is shows under the typing box.
+    const preview = await screen.findByRole("img", { name: "As it will be saved" });
+    expect(preview).toHaveClass("draft-preview");
+    expect(preview.style.backgroundImage).toMatch(/^url\(/);
+    expect(preview).not.toHaveClass("opacity-50");
+    // While typing goes on the last one stays, dimmed, until the next is ready.
+    fireEvent.change(editor(), { target: { value: "Bottom of page one, edited again" } });
+    expect(screen.getByRole("img", { name: "As it will be saved" })).toHaveClass("opacity-50");
+    await waitFor(() => expect(screen.getByRole("img", { name: "As it will be saved" })).not.toHaveClass("opacity-50"));
+    // A press on it does not close the typing box; emptied text has nothing to show.
+    fireEvent.change(editor(), { target: { value: "" } });
+    await waitFor(() => expect(document.querySelector(".draft-preview")).toBeNull());
+    // Nothing of the draft is in the document until typing ends.
+    fireEvent.keyDown(editor(), { key: "Escape" });
+    expect(document.querySelector(".draft-preview")).toBeNull();
+  });
+
+  it("shows no preview for a paragraph the typing box already shows as it is", async () => {
+    setup();
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.change(editor(), { target: { value: "Bottom of page one, edited" } });
+    // Longer than typing has to rest for a preview.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    expect(document.querySelector(".draft-preview")).toBeNull();
+  });
+
   it("says when even narrower letters will not fit", async () => {
     setup({ layoutLines: () => 20 });
     fireEvent.click(await paraOverlay(1));

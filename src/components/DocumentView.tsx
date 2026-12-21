@@ -15,6 +15,7 @@ import {
 } from "../lib/links";
 import { lineRoom, widthFix } from "../lib/guard";
 import { movedText, withMove } from "../lib/moves";
+import { pushDown } from "../lib/push";
 import { loadPageText } from "../lib/pageText";
 import { type ZoomPref, zoomFor } from "../lib/prefs";
 import {
@@ -514,6 +515,36 @@ export function DocumentView(props: DocumentViewProps) {
     }
   };
 
+  /** Moves what is under the text being typed down by the lines it has outgrown
+   *  its room by, as it is (`pushDown`), so the new lines have a place. */
+  const pushBelow = async () => {
+    const cur = editing;
+    const b = cur?.e.budget;
+    const page = cur && pageById(cur.pageId);
+    if (!cur || !page || b?.lines == null || b.capacity == null || b.lines <= b.capacity) return;
+    const d = cur.e.draft;
+    const over = b.lines - b.capacity;
+    try {
+      const text = movedText(await loadPageText(page.docId, page.pageIndex), page.edits);
+      const box = cur.e.paragraph?.bounds ?? estimateBlockBox(d);
+      const ignore = cur.e.paragraph ? { paragraphId: cur.e.paragraph.id } : { blocks: new Set([d.id]) };
+      const pushed = pushDown({ x: box.x, width: box.width, bottom: box.y + box.height }, over * d.size * d.lineHeight, text, page.edits, ignore);
+      if (!pushed) {
+        toast("No room to move the text below", { kind: "warning", detail: "Shorten the text or tighten it" });
+        return;
+      }
+      setPageEdits(cur.pageId, pushed);
+      // The room it made is the draft's now.
+      setEditing((c) =>
+        c && c.e.draft.id === d.id && c.e.budget?.capacity != null
+          ? { ...c, e: { ...c.e, budget: { ...c.e.budget, capacity: c.e.budget.capacity + over } } }
+          : c,
+      );
+    } catch (e) {
+      toastError("Couldn't move the text below", errorMessage(e));
+    }
+  };
+
   /** Makes a line that is wider than its room fit: narrower glyphs when it is a
    *  little over, smaller text when it is more (`widthFix`). */
   const fitWidth = () => {
@@ -907,7 +938,7 @@ export function DocumentView(props: DocumentViewProps) {
       if (now.textSel && !t.closest(".text-sel-bar")) setTextSel(null);
       if (now.annotSel && !t.closest(".annot-card, .annot-hit")) setAnnotSel(null);
       const box = document.activeElement;
-      const keep = !!t.closest(".inline-editor, .line-budget, .width-budget, .font-notice, .text-callout, .text-callout-pop");
+      const keep = !!t.closest(".inline-editor, .line-budget, .width-budget, .font-notice, .draft-preview, .text-callout, .text-callout-pop");
       // A field in the text callout: the press commits it (the page's presses keep
       // focus where it is, so it never blurred), and ends the typing it belongs to.
       const field = box instanceof HTMLElement && box.closest(".text-callout") ? box : null;
@@ -1234,6 +1265,9 @@ export function DocumentView(props: DocumentViewProps) {
       void fitDraft();
     },
     fitWidth,
+    pushBelow() {
+      void pushBelow();
+    },
     fillField(pageId: string, edits: PageEdits, merge: string) {
       props.onChangeEdits([{ id: pageId, edits }], undefined, merge);
     },
@@ -1345,6 +1379,7 @@ export function DocumentView(props: DocumentViewProps) {
       finishEditing: (c) => handlers.current.finishEditing(c),
       fitDraft: () => handlers.current.fitDraft(),
       fitWidth: () => handlers.current.fitWidth(),
+      pushBelow: () => handlers.current.pushBelow(),
       fillField: (a, b, c) => handlers.current.fillField(a, b, c),
       error: (m, r) => handlers.current.error(m, r),
     }),

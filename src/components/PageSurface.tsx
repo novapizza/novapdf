@@ -5,6 +5,7 @@ import { cssFamily, estimateBlockBox } from "../lib/fontCss";
 import { fontNotice, widthFix } from "../lib/guard";
 import { type SnapTarget, movedText, snapMove } from "../lib/moves";
 import { loadPageText } from "../lib/pageText";
+import { previewRegion, wantsPreview, withDraft } from "../lib/preview";
 import type { RenderRequest } from "../lib/api";
 import { cached, requestRender } from "../lib/renderCache";
 import type { Equation, EquationInfo, ImageInfo, LooseText, NewAnnot, PageEdits, PageText, Paragraph, TextBlock, Watermark } from "../lib/types";
@@ -44,6 +45,8 @@ export const STRIP_W = 176;
 /** Pages that mount further from the reader wait this long, so pages that fly past
  *  while scrolling never hit the worker. */
 const RENDER_DELAY_MS = 90;
+/** How long typing rests before the draft's real look is rendered. */
+const PREVIEW_DELAY_MS = 300;
 
 export type Selection =
   | { kind: "block"; id: string }
@@ -81,6 +84,8 @@ export interface SurfaceActions {
   fitDraft(): void;
   /** Make a line that is wider than its room fit (`widthFix`). */
   fitWidth(): void;
+  /** Move what is under the text being typed down, to make room for its new lines. */
+  pushBelow(): void;
   /** Opens the equation editor on an equation. */
   editEquation(pageId: string, target: { kind: "new"; eq: Equation } | { kind: "file"; eq: EquationInfo }): void;
   moveEquation(pageId: string, eq: Equation, dx: number, dy: number): void;
@@ -207,6 +212,36 @@ export const PageSurface = memo(function PageSurface(p: Props) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page.docId, page.pageIndex, renderWidth, rotation, editsKey, wmKey]);
+
+  // ---- the real look of what is being typed ----
+  // The typing box is plain text in one font. When what is saved may look different
+  // (a paragraph whose parts keep their styles, mathematics, a font that could not
+  // be kept), the page is rendered with the draft on it once typing rests, and the
+  // part where the draft is shows under the typing box.
+  const drafted = p.editing && rotation === 0 && wantsPreview(p.editing) ? withDraft(edits, p.editing) : null;
+  const draftKey = drafted ? JSON.stringify(viewEdits(drafted)) : null;
+  const [preview, setPreview] = useState<{ key: string; url: string } | null>(null);
+  useEffect(() => {
+    if (!drafted || !draftKey) {
+      setPreview(null);
+      return;
+    }
+    let alive = true;
+    const ctrl = new AbortController();
+    const t = setTimeout(() => {
+      requestRender({ ...viewRequest(), edits: viewEdits(drafted) }, ctrl.signal, () => 0).then(
+        (url) => alive && setPreview({ key: draftKey, url }),
+        // A draft that cannot be drawn yet (LaTeX half typed) just has no preview.
+        () => alive && setPreview(null),
+      );
+    }, PREVIEW_DELAY_MS);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+      ctrl.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey, renderWidth, wmKey]);
 
   // ---- text (edit mode only) ----
   const [pageText, setPageText] = useState<PageText | null>(null);
@@ -675,6 +710,8 @@ export const PageSurface = memo(function PageSurface(p: Props) {
           onCancel={() => actions.finishEditing(true)}
           onFit={actions.fitDraft}
           onFitWidth={actions.fitWidth}
+          onPush={actions.pushBelow}
+          preview={preview ? { url: preview.url, pageWidth: cssW, pageHeight: cssH, fresh: preview.key === draftKey } : null}
         />
       )}
         </div>
@@ -705,6 +742,11 @@ function InlineEditor(props: {
   onCancel: () => void;
   onFit: () => void;
   onFitWidth: () => void;
+  onPush: () => void;
+  /** The page rendered with the draft on it, and its size on screen: the part of
+   *  it where the draft is shows under the typing box. `fresh`: it has the text as
+   *  it is now (while typing goes on, the last one stays, dimmed). */
+  preview: { url: string; pageWidth: number; pageHeight: number; fresh: boolean } | null;
 }) {
   const { draft, budget } = props.editing;
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -793,6 +835,27 @@ function InlineEditor(props: {
         whiteSpace: wraps ? "pre-wrap" : "pre",
       }}
     />
+      {props.preview &&
+        (() => {
+          const r = previewRegion(props.editing);
+          return (
+            <div
+              role="img"
+              aria-label="As it will be saved"
+              data-tip="As it will be saved"
+              className={`draft-preview pointer-events-none mt-1.5 bg-white ring-1 ring-line rounded-sm bg-no-repeat${props.preview.fresh ? "" : " opacity-50"}`}
+              style={{
+                // Under the typing box, in line with the text it shows.
+                marginLeft: (r.x - box.x) * s + 3 - (left - (box.x * s - 3)),
+                width: r.width * s,
+                height: r.height * s,
+                backgroundImage: `url(${props.preview.url})`,
+                backgroundSize: `${props.preview.pageWidth}px ${props.preview.pageHeight}px`,
+                backgroundPosition: `${-r.x * s}px ${-r.y * s}px`,
+              }}
+            />
+          );
+        })()}
       {/* Only when the text outgrows its room (Jasper, 2026-12-14): a line count, or
           a "full" note, told nothing worth acting on. */}
       {budget?.capacity != null && budget.lines != null && over > 0 && (
@@ -805,6 +868,9 @@ function InlineEditor(props: {
           <span>{over === 1 ? "1 line overlaps" : `${over} lines overlap`} the text below</span>
           <button className={BUTTON.replace("h-8", "h-7")} onClick={props.onFit}>
             Tighten to fit
+          </button>
+          <button className={BUTTON.replace("h-8", "h-7")} onClick={props.onPush}>
+            Move it down
           </button>
         </div>
       )}
