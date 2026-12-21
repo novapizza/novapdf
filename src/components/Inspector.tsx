@@ -235,7 +235,9 @@ function BlockPanel(p: Props & { block: TextBlock }) {
         {para?.mixedStyles && (
           <p className="mixed-styles col-span-4 flex items-center gap-1.5 text-xs text-fg-secondary">
             <Icon name="warning" className="text-[16px] text-warning-text flex-shrink-0" />
-            Mixed styles: an edit gives the whole paragraph one style
+            {para.lines?.some((l) => l.runs?.length)
+              ? "Mixed styles: each part keeps its own. A new font, size or colour gives the paragraph one style"
+              : "Mixed styles: an edit gives the whole paragraph one style"}
           </p>
         )}
 

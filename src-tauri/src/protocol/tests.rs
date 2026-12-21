@@ -1098,7 +1098,7 @@ fn equations_validate() {
 fn a_block_origin_validates_and_serializes() {
     let origin = || Origin {
         text: "aaa bbb".into(),
-        lines: vec![ParaLine { start: 0, baseline: 100.0, objects: vec![3] }, ParaLine { start: 4, baseline: 114.0, objects: vec![4, 5] }],
+        lines: vec![ParaLine { start: 0, baseline: 100.0, objects: vec![3], runs: vec![] }, ParaLine { start: 4, baseline: 114.0, objects: vec![4, 5], runs: vec![] }],
         x: 72.0,
         baseline: 100.0,
         width: Some(200.0),
@@ -1114,9 +1114,9 @@ fn a_block_origin_validates_and_serializes() {
     assert!(with(origin()).validate().is_ok());
     let bad = [
         Origin { text: "x".repeat(MAX_TEXT_CHARS + 1), ..origin() },
-        Origin { lines: vec![ParaLine { start: 0, baseline: 0.0, objects: vec![] }; MAX_PARA_LINES + 1], ..origin() },
-        Origin { lines: vec![ParaLine { start: 0, baseline: 0.0, objects: vec![0; MAX_INDEX_LIST + 1] }], ..origin() },
-        Origin { lines: vec![ParaLine { start: 0, baseline: f32::NAN, objects: vec![] }], ..origin() },
+        Origin { lines: vec![ParaLine { start: 0, baseline: 0.0, objects: vec![], runs: vec![] }; MAX_PARA_LINES + 1], ..origin() },
+        Origin { lines: vec![ParaLine { start: 0, baseline: 0.0, objects: vec![0; MAX_INDEX_LIST + 1], runs: vec![] }], ..origin() },
+        Origin { lines: vec![ParaLine { start: 0, baseline: f32::NAN, objects: vec![], runs: vec![] }], ..origin() },
         Origin { x: f32::INFINITY, ..origin() },
         Origin { baseline: 30_000.0, ..origin() },
         Origin { font: FontSpec { family: "f".repeat(300), ..font() }, ..origin() },

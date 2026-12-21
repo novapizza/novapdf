@@ -1087,6 +1087,122 @@ not really".to_vec();
     // ---- 34. A table's column of numbers: its cells are right-aligned, and an
     // edited cell keeps its right edge.
     column_section(&lib, &mut fonts);
+
+    // ---- 35. A line in several styles keeps them through an edit: each part is
+    // drawn as the run it came from, and typed text takes the style beside it.
+    styled_runs_section(&lib, &mut fonts);
+}
+
+/// One Letter page with one line, baseline at y 500: "Author" with a subscript "1"
+/// (8 pt, 3 pt under the line), plain text, then "bold red" in bold and red.
+fn styled_runs_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let bold = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold" });
+    let content = "BT /F1 12 Tf 72 500 Td (Author) Tj /F1 8 Tf -3 Ts (1) Tj 0 Ts /F1 12 Tf (, Fellow and ) Tj /F2 12 Tf 1 0 0 rg (bold red) Tj 0 g /F1 12 Tf ( end) Tj ET";
+    let content = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font, "F2" => bold } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// How PDFium wrote the run that shows `text` in a saved page's content: its fill
+/// colour, where it is (x, y), its font's name and its size.
+fn written_run(content: &str, text: &str) -> ([f32; 3], f32, f32, String, f32) {
+    let hex: String = text.bytes().map(|b| format!("{b:02X}")).collect();
+    let line = content.lines().find(|l| l.contains(&format!("[<{hex}>] TJ"))).unwrap_or_else(|| panic!("no run {text:?} in {content}"));
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let before = |op: &str, n: usize| {
+        let at = tokens.iter().rposition(|t| *t == op).unwrap_or_else(|| panic!("no {op} in {line}"));
+        tokens[at - n..at].to_vec()
+    };
+    let num = |t: &str| t.parse::<f32>().unwrap();
+    let rg = before("rg", 3);
+    let tm = before("Tm", 6);
+    let tf = before("Tf", 2);
+    ([num(rg[0]), num(rg[1]), num(rg[2])], num(tm[4]), num(tm[5]), tf[0].to_string(), num(tf[1]))
+}
+
+fn styled_runs_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = styled_runs_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    assert_eq!(before.paragraphs.len(), 1, "{:?}", before.paragraphs.iter().map(|p| &p.text).collect::<Vec<_>>());
+    let para = before.paragraphs[0].clone();
+    assert_eq!(para.text, "Author1, Fellow and bold red end");
+    assert!(para.mixed_styles && para.source_object.is_none());
+    // Each object's run of the line, by where its first visible character is.
+    let runs: Vec<(u32, u32)> = para.lines[0].runs.iter().map(|r| (r.start, r.object)).collect();
+    assert_eq!(runs, [(0, 0), (6, 1), (7, 2), (20, 3), (29, 4)]);
+
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src).unwrap());
+    let save = |block: TextBlock, fonts: &mut Fonts| {
+        let edits = PageEdits { removed_objects: para.object_indices.clone(), blocks: vec![block], ..Default::default() };
+        let view = edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits), None, fonts, &Default::default()).unwrap();
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+        let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+        assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+        let content = String::from_utf8_lossy(&page_content(&saved.bytes)).into_owned();
+        let out = Doc::load(lib, saved.bytes).unwrap();
+        let png = edit::render(lib, &out, 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap();
+        assert_eq!(ink_box(&view), ink_box(&png), "the page view shows what is saved");
+        (content, extract::extract_page(&out, 0, fonts).unwrap())
+    };
+    let cell = |text: &str| {
+        let mut b = block_from(&para, text);
+        // A line that does not wrap, as the app edits it.
+        b.width = None;
+        b.origin.as_mut().unwrap().width = None;
+        b
+    };
+
+    // A word changed in the plain part, one typed over a word of the bold red part,
+    // and text added at the end.
+    let typed = "Author1, Member and bold blue end, more";
+    let (content, text) = save(cell(typed), fonts);
+    assert_eq!(text.paragraphs.len(), 1, "{:?}", text.paragraphs.iter().map(|p| &p.text).collect::<Vec<_>>());
+    assert_eq!(text.paragraphs[0].text, typed);
+    let (black, x0, y, plain, size) = written_run(&content, "Author");
+    assert_eq!((black, x0, y, size), ([0.0; 3], 72.0, 500.0, 12.0));
+    // The subscript is still small and still under the line.
+    let (_, x, y, font, size) = written_run(&content, "1");
+    assert!(x > x0 + 30.0 && (y - 497.0).abs() < 0.01 && size == 8.0 && font == plain, "{:?}", (x, y, &font, size));
+    // What was typed over "Fellow" is plain, on the line.
+    let (colour, _, y, font, size) = written_run(&content, ", Member and ");
+    assert_eq!((colour, y, &font, size), ([0.0; 3], 500.0, &plain, 12.0));
+    // The word typed over "red" is bold and red like the word it replaced.
+    let (colour, _, y, bold, size) = written_run(&content, "bold blue ");
+    assert_eq!((colour, y, size), ([1.0, 0.0, 0.0], 500.0, 12.0));
+    assert_ne!(bold, plain, "the bold run is in the bold font");
+    // The end, and the text added after it, are plain again.
+    let (colour, _, _, font, _) = written_run(&content, "end, more");
+    assert_eq!((colour, &font), ([0.0; 3], &plain));
+    // The saved line can be edited again: it lists the same kinds of runs.
+    assert_eq!(text.paragraphs[0].lines[0].runs.len(), 5);
+
+    // The block restyled in the app (another size): one style for all of it.
+    let mut larger = cell(typed);
+    larger.size = 14.0;
+    let (content, _) = save(larger, fonts);
+    let (colour, _, _, _, size) = written_run(&content, typed);
+    assert_eq!((colour, size), ([0.0; 3], 14.0));
+
+    // A paragraph listed without runs (an older app) is drawn in one style too.
+    let mut plain_block = cell(typed);
+    plain_block.origin.as_mut().unwrap().lines[0].runs.clear();
+    let (content, _) = save(plain_block, fonts);
+    assert_eq!(written_run(&content, typed).4, 12.0);
 }
 
 /// One Letter page with a ruled table of three rows: labels from x 80, and numbers
@@ -1977,10 +2093,16 @@ fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
     let (x0, _, x1, _, _, _) = ink_box(&png);
     assert!(x1 > x0 + 100, "the reused font draws its glyphs");
 
-    // A character the subset lacks (Q, Z): an installed font, so nothing goes missing.
+    // Characters the subset lacks (Q, Z): only they go to another font, so nothing
+    // goes missing and the rest keeps the file's font. Q and Z are in a standard
+    // font, which is not embedded: the file's font is still the only one in it.
     let fallback = edit_to("Việt Nam QZ", para.font.clone(), fonts);
-    assert_eq!(type0_fonts(&fallback), 2, "an installed font is embedded");
+    assert_eq!(type0_fonts(&fallback), 1, "the file's font still draws the rest");
     assert_eq!(read(&fallback, fonts), "Việt Nam QZ");
+    let content = String::from_utf8_lossy(&page_content(&fallback)).into_owned();
+    // The removed original's font operator is still there, and then one for each part.
+    assert_eq!(content.matches(" Tf").count(), 3, "two fonts draw the line: {content}");
+    assert!(content.contains("[<515A>] TJ"), "Q and Z are a run of their own: {content}");
 
     // The font changed in the app: the font it names now.
     let bold = edit_to("Việt Nam", FontSpec { bold: true, ..para.font.clone() }, fonts);

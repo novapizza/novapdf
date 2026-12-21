@@ -68,6 +68,10 @@ export interface ParaLine {
   baseline: number;
   /** The text objects that draw it. */
   objects: number[];
+  /** Which object drew which part of the line: each run starts at a character of
+   *  the paragraph's text and reaches to the next run's start, or the line's end.
+   *  With these, an edit draws each part as the run it came from. */
+  runs?: { start: number; object: number }[];
 }
 
 /** One `$…$` of a text box, typeset: its box and baseline (down from the top) in

@@ -140,6 +140,20 @@ pub struct ParaLine {
     pub baseline: f32,
     /// The text objects that draw it (indices on the original page).
     pub objects: Vec<u32>,
+    /// Which object drew which part of the line: each run starts at a character of
+    /// the paragraph's text and reaches to the next run's start, or the line's end.
+    /// Empty when the line's text is not its objects' characters in order (a line
+    /// with mathematics rebuilt as LaTeX).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<ParaRun>,
+}
+
+/// A run of a paragraph's line drawn by one text object.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct ParaRun {
+    /// Where the run starts in the paragraph's text, in characters.
+    pub start: u32,
+    pub object: u32,
 }
 
 /// Most lines of one paragraph listed.
@@ -151,7 +165,7 @@ impl Origin {
         if self.text.chars().count() > MAX_TEXT_CHARS || self.lines.len() > MAX_PARA_LINES {
             return bad();
         }
-        if self.lines.iter().map(|l| l.objects.len()).sum::<usize>() > MAX_INDEX_LIST {
+        if self.lines.iter().map(|l| l.objects.len() + l.runs.len()).sum::<usize>() > MAX_INDEX_LIST {
             return bad();
         }
         if self.lines.iter().any(|l| !coord_ok(l.baseline)) || !coord_ok(self.x) || !coord_ok(self.baseline) {

@@ -331,7 +331,7 @@ mod kept_lines {
             lines: starts
                 .iter()
                 .enumerate()
-                .map(|(i, &start)| ParaLine { start, baseline: 100.0 + 14.0 * i as f32, objects: vec![i as u32] })
+                .map(|(i, &start)| ParaLine { start, baseline: 100.0 + 14.0 * i as f32, objects: vec![i as u32], runs: vec![] })
                 .collect(),
             x: 72.0,
             baseline: 100.0,
@@ -464,12 +464,60 @@ mod kept_lines {
     fn a_meeting_point_before_the_lead_or_before_the_text_is_none() {
         let o = three();
         // Much shorter text: an offset that would fall before the original's start.
-        let s = Split { lead: 1, rest: 0, rest_char: 0, tail_from: 0, longer: 9 };
+        let s = Split { same: 0, lead: 1, rest: 0, rest_char: 0, tail_from: 0, longer: 9, old: vec![] };
         assert_eq!(rejoins(&o, &s, &[4]), None);
         // It lands on a line that is already part of the lead.
-        let s = Split { lead: 2, rest: 0, rest_char: 0, tail_from: 0, longer: 0 };
+        let s = Split { same: 0, lead: 2, rest: 0, rest_char: 0, tail_from: 0, longer: 0, old: vec![] };
         assert_eq!(rejoins(&o, &s, &[4]), None);
         assert_eq!(rejoins(&o, &s, &[8]), Some((0, 2)));
+    }
+
+    /// `old_chars` for two texts, as the old text's characters ("." for none).
+    fn styled_as(old: &str, new: &str) -> String {
+        let o = origin(old, &[0]);
+        let s = split_at_change(&o, new).unwrap();
+        let chars: Vec<char> = old.chars().collect();
+        (0..new.chars().count()).map(|c| s.was(c).map_or('.', |k| chars[k])).collect()
+    }
+
+    #[test]
+    fn unchanged_characters_are_themselves_and_typed_ones_go_with_the_one_before() {
+        // Nothing changed.
+        assert_eq!(styled_as("abc", "abc"), "abc");
+        // Typed in the middle: like the character before.
+        assert_eq!(styled_as("abcd", "abXYcd"), "abbbcd");
+        // Typed at the very start: like the first character after.
+        assert_eq!(styled_as("abc", "XYabc"), "aaabc");
+        // Typed at the end.
+        assert_eq!(styled_as("abc", "abcXY"), "abccc");
+        // Cut.
+        assert_eq!(styled_as("abcdef", "abef"), "abef");
+        // Two changes apart: what is between them is still itself.
+        assert_eq!(styled_as("one two three", "onX two thrXe"), "onn two thrre");
+        // A word swapped for another: the letters they share stay, the rest follow.
+        // Typed at a word's start, they go with what follows: the word keeps its look.
+        assert_eq!(styled_as("a red b", "a blue b"), "a eeee b");
+        // A word typed after a space takes the look of the text after it.
+        assert_eq!(styled_as("ab cd", "ab XY cd"), "ab ccccd");
+        // Everything new.
+        assert_eq!(styled_as("abc", "XYZ"), "...");
+        assert_eq!(styled_as("abc", ""), "");
+    }
+
+    #[test]
+    fn texts_too_long_to_match_count_as_typed_between_their_common_ends() {
+        let old: Vec<char> = "a".repeat(3000).chars().collect();
+        let new: Vec<char> = "b".repeat(3000).chars().collect();
+        // 9 million cells: not matched; with a common start, all like its last character.
+        let mut o = vec!['x'];
+        o.extend(&old);
+        let mut n = vec!['x'];
+        n.extend(&new);
+        let is = old_chars(&o, &n, 1, 0);
+        assert!(is.iter().all(|k| *k == Some(0)));
+        // Within the limit, repeated characters match in order.
+        let is = old_chars(&['a', 'a', 'a'], &['a', 'a'], 0, 0);
+        assert_eq!(is, [Some(0), Some(1)]);
     }
 
     #[test]
@@ -503,9 +551,9 @@ mod kept_lines {
     fn text_that_carries_on_has_no_first_line_indent() {
         let texts = |lines: Vec<LaidLine>| lines.into_iter().map(|l| l.text).collect::<Vec<_>>();
         // Indented by 4 in a box of 10: "aaa bbb" does not fit the first line.
-        assert_eq!(texts(layout_from("aaa bbb ccc", Some(10.0), 4.0, false, &mut mono)), ["aaa", "bbb ccc"]);
-        assert_eq!(texts(layout_from("aaa bbb ccc", Some(10.0), 4.0, true, &mut mono)), ["aaa bbb", "ccc"]);
+        assert_eq!(texts(layout_from("aaa bbb ccc", Some(10.0), 4.0, false, &mut |_, s| mono(s))), ["aaa", "bbb ccc"]);
+        assert_eq!(texts(layout_from("aaa bbb ccc", Some(10.0), 4.0, true, &mut |_, s| mono(s))), ["aaa bbb", "ccc"]);
         // A new paragraph inside it is indented as ever.
-        assert_eq!(texts(layout_from("aaa bbb\nccc ddd eee", Some(10.0), 4.0, true, &mut mono)), ["aaa bbb", "ccc", "ddd eee"]);
+        assert_eq!(texts(layout_from("aaa bbb\nccc ddd eee", Some(10.0), 4.0, true, &mut |_, s| mono(s))), ["aaa bbb", "ccc", "ddd eee"]);
     }
 }

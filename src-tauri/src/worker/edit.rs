@@ -55,22 +55,24 @@ pub fn layout(
     indent: f32,
     measure: &mut dyn FnMut(&str) -> f32,
 ) -> Vec<LaidLine> {
-    layout_from(text, wrap, indent, false, measure)
+    layout_from(text, wrap, indent, false, &mut |_, s| measure(s))
 }
 
 /// `layout`, for text that may carry on from lines above it (`continued`): its first
-/// line is then no paragraph's first, and is not indented.
+/// line is then no paragraph's first, and is not indented. `measure` is given where
+/// in `text` (in bytes) the piece it measures starts, for text whose parts are
+/// drawn in different fonts.
 pub fn layout_from(
     text: &str,
     wrap: Option<f32>,
     indent: f32,
     continued: bool,
-    measure: &mut dyn FnMut(&str) -> f32,
+    measure: &mut dyn FnMut(usize, &str) -> f32,
 ) -> Vec<LaidLine> {
     let mut out = Vec::new();
-    fn push(out: &mut Vec<LaidLine>, measure: &mut dyn FnMut(&str) -> f32, s: &str, start: usize) {
+    fn push(out: &mut Vec<LaidLine>, measure: &mut dyn FnMut(usize, &str) -> f32, s: &str, start: usize) {
         let t = s.trim_end().to_string();
-        let width = measure(&t);
+        let width = measure(start, &t);
         out.push(LaidLine { text: t, width, start });
     }
     let mut hard_start = 0usize;
@@ -88,7 +90,7 @@ pub fn layout_from(
         let mut pos = hard_start;
         for token in break_tokens(hard) {
             let candidate = format!("{current}{token}");
-            if current.trim().is_empty() || measure(candidate.trim_end()) <= limit(&out) {
+            if current.trim().is_empty() || measure(cur_start, candidate.trim_end()) <= limit(&out) {
                 current = candidate;
             } else {
                 push(&mut out, &mut *measure, &current, cur_start);
@@ -97,11 +99,11 @@ pub fn layout_from(
             }
             pos += token.len();
             // A single word wider than the box: break it between characters.
-            while measure(current.trim_end()) > limit(&out) && current.trim_end().chars().count() > 1 {
+            while measure(cur_start, current.trim_end()) > limit(&out) && current.trim_end().chars().count() > 1 {
                 let max = limit(&out);
                 let chars: Vec<char> = current.chars().collect();
                 let mut fit = 1;
-                while fit < chars.len() && measure(&chars[..=fit].iter().collect::<String>()) <= max {
+                while fit < chars.len() && measure(cur_start, &chars[..=fit].iter().collect::<String>()) <= max {
                     fit += 1;
                 }
                 let head: String = chars[..fit].iter().collect();
@@ -279,6 +281,8 @@ fn starts_paragraph(text: &str, lines: &[LaidLine], i: usize) -> bool {
 /// the original's first `lead` lines are whole before the change.
 #[derive(Debug, PartialEq)]
 pub(super) struct Split {
+    /// How many characters the two texts start with in common.
+    pub same: usize,
     pub lead: usize,
     /// Where the line after them starts in the typed text: in bytes, and in characters.
     pub rest: usize,
@@ -287,6 +291,65 @@ pub(super) struct Split {
     pub tail_from: usize,
     /// How many characters longer the typed text is than the original.
     pub longer: isize,
+    /// For each character of the typed text, the character of the original it is,
+    /// or takes its style from (`old_chars`).
+    pub old: Vec<Option<usize>>,
+}
+
+/// Most cells of the table `old_chars` matches the changed parts of two texts in:
+/// past it, everything between what they start and end with counts as typed in.
+const MAX_MATCH_CELLS: usize = 4_000_000;
+
+/// For each character of `new`, the character of `old` it is: the two texts matched
+/// by their longest common subsequence, between what they start with (`same`
+/// characters) and end with (`tail`) in common. A character that is in `new` only
+/// was typed in: it goes with the one before it, so it is drawn like the text it
+/// was typed after; typed at the start of a word (after a space, or at the very
+/// start) it goes with what follows, so a word typed over another keeps its look.
+pub(super) fn old_chars(old: &[char], new: &[char], same: usize, tail: usize) -> Vec<Option<usize>> {
+    let (a, b) = (&old[same..old.len() - tail], &new[same..new.len() - tail]);
+    let mut is: Vec<Option<usize>> = (0..same).map(Some).collect();
+    let mut mid: Vec<Option<usize>> = vec![None; b.len()];
+    if !a.is_empty() && !b.is_empty() && a.len().saturating_mul(b.len()) <= MAX_MATCH_CELLS {
+        // lcs[i][j]: the longest common subsequence of a[i..] and b[j..].
+        let w = b.len() + 1;
+        let mut lcs = vec![0u32; (a.len() + 1) * w];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                lcs[i * w + j] = if a[i] == b[j] { lcs[(i + 1) * w + j + 1] + 1 } else { lcs[(i + 1) * w + j].max(lcs[i * w + j + 1]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                mid[j] = Some(same + i);
+                i += 1;
+                j += 1;
+            } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    is.extend(mid);
+    is.extend((0..tail).map(|k| Some(old.len() - tail + k)));
+    // Each stretch of typed-in characters, with what is before and after it.
+    let mut k = 0;
+    while k < is.len() {
+        if is[k].is_some() {
+            k += 1;
+            continue;
+        }
+        let end = (k..is.len()).find(|&e| is[e].is_some()).unwrap_or(is.len());
+        let before = k.checked_sub(1).and_then(|p| is[p]);
+        let after = is.get(end).copied().flatten();
+        let starts_word = k == 0 || new[k - 1].is_whitespace();
+        let like = if starts_word { after.or(before) } else { before.or(after) };
+        is[k..end].fill(like);
+        k = end;
+    }
+    is
 }
 
 /// Compares `typed` with the paragraph it came from. Line starts are in characters;
@@ -312,7 +375,16 @@ pub(super) fn split_at_change(origin: &Origin, typed: &str) -> Option<Split> {
         .count();
     let rest_char = starts.get(lead).copied().unwrap_or(new.len());
     let rest = typed.char_indices().nth(rest_char).map_or(typed.len(), |(b, _)| b);
-    Some(Split { lead, rest, rest_char, tail_from: new.len() - tail, longer: new.len() as isize - old.len() as isize })
+    let matched = old_chars(&old, &new, same, tail);
+    Some(Split { same, lead, rest, rest_char, tail_from: new.len() - tail, longer: new.len() as isize - old.len() as isize, old: matched })
+}
+
+impl Split {
+    /// The character of the original that character `c` of the typed text is, or
+    /// takes its style from.
+    pub(super) fn was(&self, c: usize) -> Option<usize> {
+        self.old.get(c).copied().flatten()
+    }
 }
 
 /// Whether the text left to draw comes back to the original's lines: the first of
@@ -363,10 +435,35 @@ pub struct Part {
     lines: Option<usize>,
 }
 
-/// How one block is drawn: in which font, and which part of it.
+/// How one block is drawn: in which styles, and which part of it.
 pub struct BlockPlan {
-    source: Option<FPDF_FONT>,
+    /// None when there is nothing of it to draw.
+    styled: Option<Styled>,
     part: Option<Part>,
+}
+
+/// `s`, a piece of `set`'s prepared text starting at byte `at` of it, cut where the
+/// style changes: each part with the style it is drawn in.
+fn styled_pieces<'s>(set: &Inline, st: &Styled, at: usize, s: &'s str) -> Vec<(usize, &'s str)> {
+    let mut out: Vec<(usize, &str)> = Vec::new();
+    let mut from = 0;
+    let mut current = None;
+    for (k, _) in s.char_indices() {
+        let style = st.at(set.text.original(at + k));
+        match current {
+            Some(c) if c != style => {
+                out.push((c, &s[from..k]));
+                from = k;
+                current = Some(style);
+            }
+            None => current = Some(style),
+            _ => {}
+        }
+    }
+    if let Some(c) = current {
+        out.push((c, &s[from..]));
+    }
+    out
 }
 
 /// What a page's edits come to, worked out on the page as the file has it, before
@@ -413,7 +510,56 @@ impl Inline {
 
 enum Metrics {
     Pdf(FPDF_FONT),
-    Ttf { advances: HashMap<char, f32>, data: std::sync::Arc<Vec<u8>> },
+    Ttf { advances: std::cell::RefCell<HashMap<char, f32>>, data: std::sync::Arc<Vec<u8>> },
+}
+
+/// One way a part of a block's text is drawn.
+struct Style {
+    font: FPDF_FONT,
+    metrics: Metrics,
+    size: f32,
+    color: [u8; 3],
+    /// How far under the line's baseline it is drawn (above it when negative): a
+    /// subscript, a superscript.
+    drop: f32,
+    /// Horizontal glyph scale.
+    hs: f32,
+}
+
+/// The styles a text is drawn in. A plain block has one; a block made from a
+/// paragraph of the file has one for each run of that paragraph it still has
+/// characters of, in the run's own font, size, colour and place on the line.
+pub struct Styled {
+    styles: Vec<Style>,
+    /// Where each style starts in the text, in bytes, rising from 0.
+    runs: Vec<(usize, usize)>,
+}
+
+impl Styled {
+    /// Which style the character at byte `at` of the text is drawn in.
+    fn at(&self, at: usize) -> usize {
+        let k = self.runs.partition_point(|&(start, _)| start <= at);
+        self.runs[k.saturating_sub(1)].1
+    }
+}
+
+/// What `Writer::styles` knows of the paragraph a text came from: the paragraph,
+/// how the typed text differs from it, and where in the typed text (in characters)
+/// the text to style starts.
+struct Was<'o> {
+    origin: &'o Origin,
+    split: &'o Split,
+    from: usize,
+}
+
+/// What a character is drawn in: a text object's own font and look, the font
+/// `TextBlock.source` names in the block's look, or an installed font in the look
+/// of an object (`Some`) or of the block.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Look {
+    Run(u32),
+    Source,
+    Installed(Option<u32>),
 }
 
 pub struct Writer<'a, 'l> {
@@ -465,12 +611,12 @@ impl<'a, 'l> Writer<'a, 'l> {
                 if !self.embedded.iter().any(|d| std::sync::Arc::ptr_eq(d, &data)) {
                     self.embedded.push(data.clone());
                 }
-                Ok((f, Metrics::Ttf { advances: HashMap::new(), data }))
+                Ok((f, Metrics::Ttf { advances: Default::default(), data }))
             }
         }
     }
 
-    fn measure(&self, metrics: &mut Metrics, size: f32, s: &str) -> f32 {
+    fn measure(&self, metrics: &Metrics, size: f32, s: &str) -> f32 {
         match metrics {
             Metrics::Pdf(font) => {
                 let b = self.doc.lib.b();
@@ -487,7 +633,7 @@ impl<'a, 'l> Writer<'a, 'l> {
                 let upem = face.as_ref().map_or(1000.0, |f| f.units_per_em() as f32);
                 s.chars()
                     .map(|c| {
-                        *advances.entry(c).or_insert_with(|| {
+                        *advances.borrow_mut().entry(c).or_insert_with(|| {
                             face.as_ref()
                                 .and_then(|f| f.glyph_index(c).and_then(|g| f.glyph_hor_advance(g)))
                                 .map_or(0.0, |a| a as f32 / upem)
@@ -548,8 +694,8 @@ impl<'a, 'l> Writer<'a, 'l> {
 
     /// Lines of prepared text, their starts as offsets into the text it was made from.
     #[allow(clippy::too_many_arguments)]
-    fn lay_out(&self, set: &Inline, mut metrics: Metrics, size: f32, width: Option<f32>, indent: f32, h_scale: f32, continued: bool) -> Vec<LaidLine> {
-        let mut measure = |s: &str| inline::measure(s, &set.widths, &mut |t| self.measure(&mut metrics, size, t) * h_scale);
+    fn lay_out(&self, set: &Inline, metrics: Metrics, size: f32, width: Option<f32>, indent: f32, h_scale: f32, continued: bool) -> Vec<LaidLine> {
+        let mut measure = |_: usize, s: &str| inline::measure(s, &set.widths, &mut |t| self.measure(&metrics, size, t) * h_scale);
         let mut lines = layout_from(&set.text.text, width, indent, continued, &mut measure);
         for l in &mut lines {
             l.start = set.text.original(l.start);
@@ -601,18 +747,11 @@ impl<'a, 'l> Writer<'a, 'l> {
     }
 
     /// The font of the original text `src` on `page` (a copy of the original page in
-    /// this writer's document), to write `text` with in place of an installed font:
-    /// only while the block still asks for the paragraph's own font, and when that
-    /// font has every character of `text`. A subset embedded in the file often lacks
-    /// characters the document never used, so each character is written into a probe
-    /// text object and must read back the same.
-    fn source_font(&self, page: &Page, src: &SourceFont, font: &FontSpec, text: &str) -> Option<FPDF_FONT> {
-        self.source_probe(page, src, font, text).ok()
-    }
-
-    /// `source_font`, or why not: the characters of `text` the font has no glyph
-    /// for (the first `MAX_MISSING_CHARS`; none when the font cannot be used at all,
-    /// or cannot write the text for another reason).
+    /// this writer's document), when it is the font `text` is measured in: only
+    /// while the block still asks for the paragraph's own font, and when that font
+    /// has every character of `text` (`covers`). Or why not: the characters it has
+    /// no glyph for (the first `MAX_MISSING_CHARS`; none when the font cannot be
+    /// used at all).
     fn source_probe(&self, page: &Page, src: &SourceFont, font: &FontSpec, text: &str) -> Result<FPDF_FONT, String> {
         let unusable = String::new;
         if src.font != *font || src.object >= page.object_count().max(0) as u32 {
@@ -627,40 +766,12 @@ impl<'a, 'l> Writer<'a, 'l> {
         if f.is_null() {
             return Err(unusable());
         }
+        let wanted: std::collections::BTreeSet<char> = text.chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect();
+        let has = self.covers(page, f, &wanted);
+        // In the order typed, each once.
         let mut seen = HashSet::new();
-        let probe: String = text.chars().filter(|c| !c.is_control() && seen.insert(*c)).collect();
-        if probe.trim().is_empty() {
-            return Ok(f);
-        }
-        let got = unsafe {
-            let t = b.FPDFPageObj_CreateTextObj(self.doc.h, f, 12.0);
-            if t.is_null() {
-                return Err(unusable());
-            }
-            let wide = to_wide(&probe);
-            let got = if b.FPDFText_SetText(t, wide.as_ptr()) != 0 {
-                b.FPDFPage_InsertObject(page.h, t);
-                let got = page.text_page().ok().map(|tp| read_utf16(|buf, len| b.FPDFTextObj_GetText(t, tp.h, buf, len)));
-                b.FPDFPage_RemoveObject(page.h, t);
-                got
-            } else {
-                None
-            };
-            b.FPDFPageObj_Destroy(t);
-            got
-        };
-        // Reading back proves the characters map to codes, not that the font still
-        // has their glyphs: a subset keeps the full /ToUnicode of the font it was cut
-        // from. Each character must draw a glyph, and not the font's .notdef (what a
-        // code with no glyph draws; U+E000, a private-use character, gets it).
-        let notdef = glyph_outline(b, f, '\u{E000}');
-        let missing: String = probe
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .filter(|&c| !glyph_outline(b, f, c).is_some_and(|g| !g.is_empty() && Some(&g) != notdef.as_ref()))
-            .take(MAX_MISSING_CHARS)
-            .collect();
-        if missing.is_empty() && got.is_some_and(|g| reads_back(&probe, &g)) { Ok(f) } else { Err(missing) }
+        let missing: String = text.chars().filter(|c| wanted.contains(c) && !has.contains(c) && seen.insert(*c)).take(MAX_MISSING_CHARS).collect();
+        if missing.is_empty() { Ok(f) } else { Err(missing) }
     }
 
     /// Natural width of each string when drawn in `font` (no horizontal scaling).
@@ -704,21 +815,26 @@ impl<'a, 'l> Writer<'a, 'l> {
         let mut plan = EditPlan { keep: HashMap::new(), blocks: Vec::with_capacity(edits.blocks.len()) };
         for bl in &edits.blocks {
             let typed = bl.text.replace("\r\n", "\n").replace('\r', "\n");
-            let from = bl.origin.as_ref().filter(|_| keep_lines).and_then(|o| {
+            let math = || bl.math.iter().map(|m| (m.latex.as_str(), m.width));
+            // The paragraph the block came from, while the block still looks like it.
+            let from = bl.origin.as_ref().and_then(|o| {
                 let by = moved_only(bl, o)?;
                 let split = split_at_change(o, &typed)?;
                 self.lines_can_stay(page, o, &removed, &plan.keep).then_some((o, by, split))
             });
-            // The font must have the characters drawn as text, not the LaTeX's.
-            let font_for = |w: &Self, text: &str| {
-                let set = Inline::new(text, bl.math.iter().map(|m| (m.latex.as_str(), m.width)), bl.size);
-                let source = bl.source.as_ref().and_then(|s| w.source_font(page, s, &bl.font, &set.prose));
-                (set, source)
-            };
-            let Some((o, (tx, ty), split)) = from.filter(|(_, _, s)| s.lead > 0 || s.tail_from < typed.chars().count()) else {
-                plan.blocks.push(BlockPlan { source: font_for(self, &bl.text).1, part: None });
+            let Some((o, (tx, ty), split)) = from else {
+                let set = Inline::new(&typed, math(), bl.size);
+                let styled = self.styles(page, bl, &typed, &set, None)?;
+                plan.blocks.push(BlockPlan { styled, part: None });
                 continue;
             };
+            if !keep_lines || (split.lead == 0 && split.tail_from >= typed.chars().count()) {
+                // No line stays, but each part is still drawn as its run was.
+                let set = Inline::new(&typed, math(), bl.size);
+                let styled = self.styles(page, bl, &typed, &set, Some(Was { origin: o, split: &split, from: 0 }))?;
+                plan.blocks.push(BlockPlan { styled, part: None });
+                continue;
+            }
             let stay = |keep: &mut HashMap<u32, (f32, f32)>, lines: &[crate::protocol::ParaLine], by: (f32, f32)| {
                 keep.extend(lines.iter().flat_map(|l| l.objects.iter().map(move |&i| (i, by))));
             };
@@ -726,17 +842,17 @@ impl<'a, 'l> Writer<'a, 'l> {
             let Some(first) = o.lines.get(split.lead) else {
                 // Nothing changed: every line stays, and nothing is drawn.
                 let part = Part { text: String::new(), baseline: bl.baseline, continued: true, lines: Some(0) };
-                plan.blocks.push(BlockPlan { source: None, part: Some(part) });
+                plan.blocks.push(BlockPlan { styled: None, part: Some(part) });
                 continue;
             };
             let rest = &typed[split.rest..];
-            let (set, source) = font_for(self, rest);
-            let metrics = match source {
-                Some(f) => Metrics::Pdf(f),
-                None => self.font_for(&bl.font, if set.prose.trim().is_empty() { " " } else { &set.prose })?.1,
-            };
+            let set = Inline::new(rest, math(), bl.size);
+            let styled = self.styles(page, bl, rest, &set, Some(Was { origin: o, split: &split, from: split.rest_char }))?;
             let continued = split.lead > 0;
-            let lines = self.lay_out(&set, metrics, bl.size, bl.wrap_width(), bl.indent, bl.h_scale, continued);
+            let lines = match &styled {
+                Some(st) => self.lay_out_styled(&set, st, bl.wrap_width(), bl.indent, continued),
+                None => Vec::new(),
+            };
             let starts: Vec<usize> = lines.iter().map(|l| split.rest_char + rest[..l.start].chars().count()).collect();
             let baseline = if continued { first.baseline + ty } else { bl.baseline };
             let back = rejoins(o, &split, &starts);
@@ -745,9 +861,220 @@ impl<'a, 'l> Writer<'a, 'l> {
                 stay(&mut plan.keep, &o.lines[j..], (tx, to - o.lines[j].baseline));
             }
             let part = Part { text: rest.to_string(), baseline, continued, lines: back.map(|(m, _)| m) };
-            plan.blocks.push(BlockPlan { source, part: Some(part) });
+            plan.blocks.push(BlockPlan { styled, part: Some(part) });
         }
         Ok(plan)
+    }
+
+    /// The styles `text` (a block's, or the part of it that is drawn; `set` is it
+    /// prepared) is drawn in. `None` for text with nothing to draw.
+    ///
+    /// A character that is still one of the paragraph's (`was`) is drawn as the text
+    /// object it came from: in that object's font, size and colour, as far under or
+    /// over the line as it was. A typed-in character takes the style of the one
+    /// before the change. A character a font has no glyph for goes to an installed
+    /// font in the same look, alone: the rest keep the font. Text with no paragraph
+    /// behind it is drawn in the block's look, in the font `TextBlock.source` names
+    /// where that font has the character.
+    fn styles(&mut self, page: &Page, bl: &TextBlock, text: &str, set: &Inline, was: Option<Was>) -> Result<Option<Styled>, String> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let b = self.doc.lib.b();
+        let count = page.object_count().max(0) as u32;
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        // Characters inside `$…$` that is drawn as mathematics are no font's to draw.
+        let in_math = |at: usize| set.text.spans().any(|(start, len)| at >= start && at < start + len);
+
+        // The text object each character came from, with the line it was on.
+        let run_of = |k: usize| -> Option<(u32, f32)> {
+            let w = was.as_ref()?;
+            let old = w.split.was(w.from + k)? as u32;
+            let line = w.origin.lines.iter().rev().find(|l| l.start <= old)?;
+            let run = line.runs.iter().rev().find(|r| r.start <= old)?;
+            (line.objects.contains(&run.object) && run.object < count).then_some((run.object, line.baseline))
+        };
+        // What the page says of each of those objects, read once.
+        let display = page.display_matrix();
+        let tp = if was.is_some() { page.text_page().ok() } else { None };
+        let mut objects: HashMap<u32, Option<(FPDF_FONT, super::extract::TextObj)>> = HashMap::new();
+        let mut object = |i: u32| -> Option<FPDF_FONT> {
+            objects
+                .entry(i)
+                .or_insert_with(|| {
+                    let obj = page.object(i as i32);
+                    let read = super::extract::read_text_obj(page, tp.as_ref()?, &display, i as i32, obj, false)?;
+                    let font = unsafe { b.FPDFTextObj_GetFont(obj) };
+                    (!font.is_null()).then_some((font, read))
+                })
+                .as_ref()
+                .map(|(f, _)| *f)
+        };
+        let source = bl.source.as_ref().filter(|s| s.font == bl.font && s.object < count).and_then(|s| {
+            let obj = page.object(s.object as i32);
+            let font = if !obj.is_null() && unsafe { b.FPDFPageObj_GetType(obj) } == FPDF_PAGEOBJ_TEXT { unsafe { b.FPDFTextObj_GetFont(obj) } } else { std::ptr::null_mut() };
+            (!font.is_null()).then_some(font)
+        });
+
+        // The font each character asks for, and the line its run was on.
+        let asked: Vec<Option<(Look, FPDF_FONT, f32)>> = (0..chars.len())
+            .map(|k| match run_of(k).and_then(|(o, line)| object(o).map(|f| (Look::Run(o), f, line))) {
+                Some(found) => Some(found),
+                None => source.map(|f| (Look::Source, f, 0.0)),
+            })
+            .collect();
+        // Which characters each of those fonts can really draw.
+        let mut wanted: HashMap<usize, std::collections::BTreeSet<char>> = HashMap::new();
+        for (k, &(at, c)) in chars.iter().enumerate() {
+            if let Some((_, f, _)) = asked[k]
+                && !c.is_whitespace()
+                && !c.is_control()
+                && !in_math(at)
+            {
+                wanted.entry(f as usize).or_default().insert(c);
+            }
+        }
+        let drawable: HashMap<usize, HashSet<char>> = wanted.iter().map(|(&f, set)| (f, self.covers(page, f as FPDF_FONT, set))).collect();
+
+        // Each character's look; a space goes with what is before it.
+        let mut looks: Vec<(Look, f32)> = Vec::with_capacity(chars.len());
+        for (k, &(at, c)) in chars.iter().enumerate() {
+            let look = match asked[k] {
+                _ if (c.is_whitespace() || in_math(at)) && k > 0 => looks[k - 1],
+                Some((look, f, line)) if c.is_whitespace() || c.is_control() || drawable.get(&(f as usize)).is_some_and(|d| d.contains(&c)) => (look, line),
+                Some((Look::Run(o), _, line)) => (Look::Installed(Some(o)), line),
+                _ => (Look::Installed(None), 0.0),
+            };
+            looks.push(look);
+        }
+
+        // One style for each look in use, with the characters an installed font is
+        // asked to have.
+        let mut order: Vec<Look> = Vec::new();
+        let mut theirs: HashMap<Look, String> = HashMap::new();
+        let mut lines_of: HashMap<Look, f32> = HashMap::new();
+        for (k, &(look, line)) in looks.iter().enumerate() {
+            if !theirs.contains_key(&look) {
+                order.push(look);
+                lines_of.insert(look, line);
+            }
+            let (at, c) = chars[k];
+            let t = theirs.entry(look).or_default();
+            if !in_math(at) {
+                t.push(c);
+            }
+        }
+        // A paragraph in one font was measured in that font (`calibrate`): its own
+        // scale applies to it. One in several was measured in an installed font.
+        let own_scale = if bl.source.is_some() { bl.h_scale } else { 1.0 };
+        let mut styles = Vec::with_capacity(order.len());
+        for look in &order {
+            let read = |i: u32| objects.get(&i).and_then(|o| o.as_ref());
+            let has = theirs[look].as_str();
+            let has = if has.trim().is_empty() { " " } else { has };
+            let style = match *look {
+                Look::Source => Style { font: source.unwrap_or(std::ptr::null_mut()), metrics: Metrics::Pdf(source.unwrap_or(std::ptr::null_mut())), size: bl.size, color: bl.color, drop: 0.0, hs: bl.h_scale },
+                Look::Installed(None) => {
+                    let (font, metrics) = self.font_for(&bl.font, has)?;
+                    Style { font, metrics, size: bl.size, color: bl.color, drop: 0.0, hs: bl.h_scale }
+                }
+                Look::Run(o) | Look::Installed(Some(o)) => {
+                    let Some((font, t)) = read(o) else { return Err("A text object of the paragraph could not be read".into()) };
+                    let drop = t.baseline - lines_of[look];
+                    let drop = if drop.abs() < 0.02 * t.size { 0.0 } else { drop };
+                    if matches!(look, Look::Run(_)) {
+                        Style { font: *font, metrics: Metrics::Pdf(*font), size: t.size, color: t.color, drop, hs: own_scale }
+                    } else {
+                        // An installed font as near the run's as there is: its weight and slant.
+                        let spec = self.fonts.resolve_display(&t.font_spec, t.font_flags, has);
+                        let (font, metrics) = self.font_for(&spec, has)?;
+                        Style { font, metrics, size: t.size, color: t.color, drop, hs: bl.h_scale }
+                    }
+                }
+            };
+            styles.push(style);
+        }
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (k, (look, _)) in looks.iter().enumerate() {
+            let style = order.iter().position(|l| l == look).unwrap_or(0);
+            if runs.last().is_none_or(|&(_, last)| last != style) {
+                runs.push((chars[k].0, style));
+            }
+        }
+        if let Some(first) = runs.first_mut() {
+            first.0 = 0;
+        }
+        Ok(Some(Styled { styles, runs }))
+    }
+
+    /// The characters of `chars` that `font` (a font of the page) can write and draw.
+    ///
+    /// A subset embedded in the file often lacks characters the document never used,
+    /// and keeps the whole /ToUnicode of the font it was cut from: so each character
+    /// must draw a glyph that is not the font's .notdef (what a code with no glyph
+    /// draws; U+E000, a private-use character, gets it), and written into a probe
+    /// text object it must read back the same.
+    fn covers(&self, page: &Page, font: FPDF_FONT, chars: &std::collections::BTreeSet<char>) -> HashSet<char> {
+        let b = self.doc.lib.b();
+        let notdef = glyph_outline(b, font, '\u{E000}');
+        let drawn: Vec<char> = chars
+            .iter()
+            .copied()
+            .filter(|&c| glyph_outline(b, font, c).is_some_and(|g| !g.is_empty() && Some(&g) != notdef.as_ref()))
+            .collect();
+        if drawn.is_empty() {
+            return HashSet::new();
+        }
+        if self.reads(page, font, &drawn.iter().collect::<String>()) {
+            return drawn.into_iter().collect();
+        }
+        // Some of them do not read back: find which, one by one.
+        drawn.into_iter().filter(|c| self.reads(page, font, &c.to_string())).collect()
+    }
+
+    /// Whether `text`, written with `font` into a probe text object on `page`, reads
+    /// back as it was written.
+    fn reads(&self, page: &Page, font: FPDF_FONT, text: &str) -> bool {
+        let b = self.doc.lib.b();
+        unsafe {
+            let t = b.FPDFPageObj_CreateTextObj(self.doc.h, font, 12.0);
+            if t.is_null() {
+                return false;
+            }
+            let wide = to_wide(text);
+            let got = if b.FPDFText_SetText(t, wide.as_ptr()) != 0 {
+                b.FPDFPage_InsertObject(page.h, t);
+                let got = page.text_page().ok().map(|tp| read_utf16(|buf, len| b.FPDFTextObj_GetText(t, tp.h, buf, len)));
+                b.FPDFPage_RemoveObject(page.h, t);
+                got
+            } else {
+                None
+            };
+            b.FPDFPageObj_Destroy(t);
+            got.is_some_and(|g| reads_back(text, &g))
+        }
+    }
+
+    /// How wide `s` is, a piece of `set`'s prepared text that starts at byte `at` of
+    /// it: each part measured in the style it is drawn in.
+    fn measure_styled(&self, set: &Inline, st: &Styled, at: usize, s: &str) -> f32 {
+        let mut width = 0.0;
+        for (style, piece) in styled_pieces(set, st, at, s) {
+            let style = &st.styles[style];
+            width += inline::measure(piece, &set.widths, &mut |t| self.measure(&style.metrics, style.size, t) * style.hs);
+        }
+        width
+    }
+
+    /// Lines of prepared text in its styles, their starts as offsets into the text
+    /// it was made from.
+    fn lay_out_styled(&self, set: &Inline, st: &Styled, width: Option<f32>, indent: f32, continued: bool) -> Vec<LaidLine> {
+        let mut measure = |at: usize, s: &str| self.measure_styled(set, st, at, s);
+        let mut lines = layout_from(&set.text.text, width, indent, continued, &mut measure);
+        for l in &mut lines {
+            l.start = set.text.original(l.start);
+        }
+        lines
     }
 
     /// Whether the lines of `o` can stand for lines of a block: each object of them
@@ -827,7 +1154,7 @@ impl<'a, 'l> Writer<'a, 'l> {
         // as some object uses it. Object indices refer to the original page, so every
         // block's font was found (`plan`) before anything is added.
         for (block, how) in edits.blocks.iter().zip(&plan.blocks) {
-            self.draw_block(page, &inv, block, how.source, how.part.as_ref())?;
+            self.draw_block(page, &inv, block, how.styled.as_ref(), how.part.as_ref())?;
         }
         for eq in &edits.equations {
             self.draw_equation(page, &inv, eq)?;
@@ -938,96 +1265,107 @@ impl<'a, 'l> Writer<'a, 'l> {
         Ok(())
     }
 
-    /// Draws a block, in `source` (a font of the page, see `source_font`) when given.
-    /// `part`: the part of it to draw, when lines of the file stand for the rest.
-    fn draw_block(&mut self, page: &Page, inv: &Matrix, block: &TextBlock, source: Option<FPDF_FONT>, part: Option<&Part>) -> Result<(), String> {
+    /// Draws a block in the styles `plan` found for it. `part`: the part of it to
+    /// draw, when lines of the file stand for the rest.
+    fn draw_block(&self, page: &Page, inv: &Matrix, block: &TextBlock, styled: Option<&Styled>, part: Option<&Part>) -> Result<(), String> {
         let typed = match part {
             Some(p) => p.text.clone(),
             None => block.text.replace("\r\n", "\n").replace('\r', "\n"),
         };
-        if typed.trim().is_empty() {
-            return Ok(());
-        }
+        let Some(st) = styled.filter(|_| !typed.trim().is_empty()) else { return Ok(()) };
         let continued = part.is_some_and(|p| p.continued);
         let first_baseline = part.map_or(block.baseline, |p| p.baseline);
         let drawn_lines = part.and_then(|p| p.lines).unwrap_or(usize::MAX);
         // Each `$…$` with outlines is one character from here on, as wide as they are.
         let set = Inline::new(&typed, block.math.iter().map(|m| (m.latex.as_str(), m.width)), block.size);
         let text = set.text.text.as_str();
-        let (font, mut metrics) = match source {
-            Some(f) => (f, Metrics::Pdf(f)),
-            None => self.font_for(&block.font, if set.prose.trim().is_empty() { " " } else { &set.prose })?,
-        };
         let size = block.size;
-        let hs = block.h_scale;
         let line_step = size * block.line_height;
-        let scale = Matrix::new(hs, 0.0, 0.0, 1.0, 0.0, 0.0);
 
-        // Work out every run first, so the borrow of `self` by `measure` ends before drawing.
-        let mut runs: Vec<(f32, usize, String)> = Vec::new();
-        // The runs as what is drawn: text, or the nth piece of mathematics.
-        let mut drawn: Vec<(f32, usize, Result<String, usize>)> = Vec::new();
+        // The runs of each line: where it starts across the page, the line, where its
+        // text starts in the prepared text, and the text.
+        let mut runs: Vec<(f32, usize, usize, String)> = Vec::new();
+        // The runs as what is drawn: text in a style, or the nth piece of mathematics.
+        let mut drawn: Vec<(f32, usize, Result<(usize, String), usize>)> = Vec::new();
+        let mut measure = |at: usize, s: &str| self.measure_styled(&set, st, at, s);
         // A line that does not wrap is aligned in a box the app took from what is
         // seen of the original (a cell's ink), so it is placed by its own ink: the
         // room after its last character does not count as part of it.
-        let doc = self.doc;
         let by_ink = block.no_wrap && block.width.is_some();
-        let seen = |line: &LaidLine| if by_ink { line.width - right_bearing(doc.lib.b(), font, size, &line.text) * hs } else { line.width };
-        {
-            let mut measure = |s: &str| inline::measure(s, &set.widths, &mut |t| self.measure(&mut metrics, size, t) * hs);
-            let lines = layout_from(text, block.wrap_width(), block.indent, continued, &mut measure);
-            // Text that carries on from kept lines does not start with a paragraph's first line.
-            let indent_of = |i: usize| if starts_paragraph(text, &lines, i) && !(continued && i == 0) { block.indent } else { 0.0 };
-            let widest = lines.iter().enumerate().map(|(i, l)| l.width + indent_of(i)).fold(0.0, f32::max);
-            let box_width = block.width.unwrap_or(widest);
-            for (i, line) in lines.iter().enumerate().take(drawn_lines) {
-                if line.text.is_empty() {
-                    continue;
-                }
-                let indent = indent_of(i);
-                let left = block.x + indent;
-                let avail = box_width - indent;
-                let last_line = i + 1 == lines.len();
-                let last_of_paragraph = last_line || starts_paragraph(text, &lines, i + 1);
-                let justify = block.align == Align::Justify
-                    && block.wrap_width().is_some()
-                    && (!last_of_paragraph || (last_line && block.continues));
-                if justify {
-                    // Words, or for CJK text without spaces the pieces it may break
-                    // into, so the extra width goes between characters.
-                    let mut words: Vec<&str> = line.text.split(' ').filter(|w| !w.is_empty()).collect();
-                    if words.len() == 1 && line.text.chars().any(is_cjk) {
-                        words = break_tokens(words[0]);
-                    }
-                    if words.len() > 1 {
-                        let widths: Vec<f32> = words.iter().map(|w| measure(w)).collect();
-                        let gap = (avail - widths.iter().sum::<f32>()) / (words.len() - 1) as f32;
-                        // A nearly empty line would be stretched absurdly: leave it ragged.
-                        // (Gaps above one em would also read as column breaks on extraction.)
-                        if gap > 0.0 && gap < size * 1.15 {
-                            let mut x = left;
-                            for (w, ww) in words.iter().zip(&widths) {
-                                runs.push((x, i, (*w).to_string()));
-                                x += ww + gap;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                let x = match block.align {
-                    Align::Left | Align::Justify => left,
-                    Align::Center => left + (avail - seen(line)) / 2.0,
-                    Align::Right => left + avail - seen(line),
-                };
-                runs.push((x, i, line.text.clone()));
+        let seen = |line: &LaidLine| {
+            let Some((last, _)) = line.text.char_indices().rev().find(|(_, c)| !c.is_whitespace()).filter(|_| by_ink) else { return line.width };
+            let style = &st.styles[st.at(set.text.original(line.start + last))];
+            line.width - right_bearing(self.doc.lib.b(), style.font, style.size, &line.text) * style.hs
+        };
+        let lines = layout_from(text, block.wrap_width(), block.indent, continued, &mut measure);
+        // Text that carries on from kept lines does not start with a paragraph's first line.
+        let indent_of = |i: usize| if starts_paragraph(text, &lines, i) && !(continued && i == 0) { block.indent } else { 0.0 };
+        let widest = lines.iter().enumerate().map(|(i, l)| l.width + indent_of(i)).fold(0.0, f32::max);
+        let box_width = block.width.unwrap_or(widest);
+        for (i, line) in lines.iter().enumerate().take(drawn_lines) {
+            if line.text.is_empty() {
+                continue;
             }
-            for (x, i, t) in runs {
-                let mut x = x;
-                for piece in inline::pieces(&t) {
-                    match piece {
+            let indent = indent_of(i);
+            let left = block.x + indent;
+            let avail = box_width - indent;
+            let last_line = i + 1 == lines.len();
+            let last_of_paragraph = last_line || starts_paragraph(text, &lines, i + 1);
+            let justify = block.align == Align::Justify && block.wrap_width().is_some() && (!last_of_paragraph || (last_line && block.continues));
+            if justify {
+                // Words, or for CJK text without spaces the pieces it may break
+                // into, so the extra width goes between characters. Each with
+                // where it starts in the line.
+                let mut words: Vec<(usize, &str)> = Vec::new();
+                let mut at = 0;
+                for w in line.text.split(' ') {
+                    if !w.is_empty() {
+                        words.push((at, w));
+                    }
+                    at += w.len() + 1;
+                }
+                if words.len() == 1 && line.text.chars().any(is_cjk) {
+                    let (mut at, word) = words[0];
+                    words = break_tokens(word)
+                        .into_iter()
+                        .map(|t| {
+                            let here = at;
+                            at += t.len();
+                            (here, t)
+                        })
+                        .collect();
+                }
+                if words.len() > 1 {
+                    let widths: Vec<f32> = words.iter().map(|&(at, w)| measure(line.start + at, w)).collect();
+                    let gap = (avail - widths.iter().sum::<f32>()) / (words.len() - 1) as f32;
+                    // A nearly empty line would be stretched absurdly: leave it ragged.
+                    // (Gaps above one em would also read as column breaks on extraction.)
+                    if gap > 0.0 && gap < size * 1.15 {
+                        let mut x = left;
+                        for (&(at, w), ww) in words.iter().zip(&widths) {
+                            runs.push((x, i, line.start + at, w.to_string()));
+                            x += ww + gap;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let x = match block.align {
+                Align::Left | Align::Justify => left,
+                Align::Center => left + (avail - seen(line)) / 2.0,
+                Align::Right => left + avail - seen(line),
+            };
+            runs.push((x, i, line.start, line.text.clone()));
+        }
+        for (x, i, start, t) in runs {
+            let mut x = x;
+            for (style, piece) in styled_pieces(&set, st, start, &t) {
+                let look = &st.styles[style];
+                for part in inline::pieces(piece) {
+                    match part {
                         inline::Piece::Text(s) => {
-                            drawn.push((x, i, Ok(s.to_string())));
-                            x += measure(s);
+                            drawn.push((x, i, Ok((style, s.to_string()))));
+                            x += self.measure(&look.metrics, look.size, s) * look.hs;
                         }
                         inline::Piece::Math(n) => {
                             drawn.push((x, i, Err(n)));
@@ -1040,9 +1378,11 @@ impl<'a, 'l> Writer<'a, 'l> {
         for (x, i, what) in drawn {
             let y = first_baseline + i as f32 * line_step;
             match what {
-                Ok(t) => {
-                    let m = scale.then(&Matrix::glyph_to_display(x, y, 0.0)).then(inv);
-                    self.add_run(page, font, size, &t, m, block.color, 255)?;
+                Ok((style, t)) => {
+                    let look = &st.styles[style];
+                    let scale = Matrix::new(look.hs, 0.0, 0.0, 1.0, 0.0, 0.0);
+                    let m = scale.then(&Matrix::glyph_to_display(x, y + look.drop, 0.0)).then(inv);
+                    self.add_run(page, look.font, look.size, &t, m, look.color, 255)?;
                 }
                 Err(n) => {
                     let Some(math) = set.text.math.get(n).and_then(|&k| block.math.get(k)) else { continue };

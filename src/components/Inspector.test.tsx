@@ -224,6 +224,14 @@ describe("Inspector: paragraph", () => {
     expect(screen.getByRole("button", { name: "Link to previous page…" })).toBeDisabled();
   });
 
+  it("a paragraph whose runs are listed says each part keeps its style", () => {
+    const lines = [{ start: 0, baseline: 100, objects: [10, 11], runs: [{ start: 0, object: 10 }, { start: 5, object: 11 }] }];
+    const para = paragraph(1, { mixedStyles: true, lines });
+    render(<Inspector {...base()} onLinkNext={null} onLinkPrev={null} paragraph={para} block={block("para-1")} />);
+    expect(screen.getByText(/Mixed styles: each part keeps its own\. A new font, size or colour gives the paragraph one style/)).toBeInTheDocument();
+    expect(screen.queryByText(/an edit gives the whole paragraph one style/)).toBeNull();
+  });
+
   it("one style and a one-page document: no mixed-styles line and no link row under More", async () => {
     render(<Inspector {...base()} onLinkNext={null} onLinkPrev={null} paragraph={paragraph(1)} block={block("para-1")} />);
     expect(screen.queryByText(/Mixed styles/)).toBeNull();

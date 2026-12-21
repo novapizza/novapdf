@@ -180,6 +180,26 @@ fn hides_a_run_that_a_later_run_depends_on() {
 }
 
 #[test]
+fn swaps_a_run_a_later_run_depends_on_for_its_gap_when_both_places_are_known() {
+    // "A" is 8 pt wide at 12 pt: two thirds of an em. "B" starts where it ends.
+    let c = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (A) Tj (B) Tj ET";
+    let out = run(c, &[text(72.0, 700.0), text(80.0, 700.0)], &[0]);
+    assert_eq!(out, "BT /F1 12 Tf 1 0 0 1 72 700 Tm [-666.66669] TJ (B) Tj ET");
+    // Under a scaled matrix and a horizontal scale: 16 pt on the page are 8 in text space, at 50%.
+    let c = "BT /F1 10 Tf 50 Tz 2 0 0 2 10 20 Tm (A) Tj (B) Tj ET";
+    let out = run(c, &[text(10.0, 20.0), text(26.0, 20.0)], &[0]);
+    assert_eq!(out, "BT /F1 10 Tf 50 Tz 2 0 0 2 10 20 Tm [-1600] TJ (B) Tj ET");
+    // ' and " keep their line move before the gap.
+    let c = "BT /F1 10 Tf 14 TL 1 0 0 1 72 700 Tm (a) ' (b) Tj 1 2 (c) \" (d) Tj ET";
+    let objs = [text(72.0, 686.0), text(77.0, 686.0), text(72.0, 672.0), text(82.0, 672.0)];
+    let out = run(c, &objs, &[0, 2]);
+    assert_eq!(out, "BT /F1 10 Tf 14 TL 1 0 0 1 72 700 Tm T* [-500] TJ (b) Tj 1 Tw 2 Tc T* [-1000] TJ (d) Tj ET");
+    // No font size seen: nothing to make a gap of, so the run is hidden.
+    let c = "BT 1 0 0 1 72 700 Tm (A) Tj (B) Tj ET";
+    assert_eq!(run(c, &[text(72.0, 700.0), text(80.0, 700.0)], &[0]), "BT 1 0 0 1 72 700 Tm 3 Tr (A) Tj 0 Tr (B) Tj ET");
+}
+
+#[test]
 fn keeps_line_moves_of_quote_operators() {
     let c = "BT 14 TL 1 0 0 1 72 700 Tm (a) Tj (b) ' 1 2 (c) \" ET";
     let objs = [text(72.0, 700.0), text(72.0, 686.0), text(72.0, 672.0)];

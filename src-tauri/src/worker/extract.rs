@@ -17,7 +17,7 @@ use super::pdf::{
 use crate::geometry::Matrix;
 use crate::protocol::{
     Align, EquationInfo, FontSpec, ImageInfo, LooseText, MAX_EQUATIONS_PER_PAGE, MAX_LATEX_CHARS, MAX_LISTED_IMAGES, MAX_WM_CANDIDATES, MAX_WM_KEY_CHARS, PageText,
-    PageWatermarks, ParaLine, Paragraph, Rect, WatermarkCandidate, WatermarkScan,
+    PageWatermarks, ParaLine, ParaRun, Paragraph, Rect, WatermarkCandidate, WatermarkScan,
 };
 
 const MAX_TEXT_OBJECTS: i32 = 50_000;
@@ -989,6 +989,33 @@ fn calibrate(para: &mut Paragraph, lines: &[(String, f32)], natural: &[f32]) {
     }
 }
 
+/// Which object drew which part of a line, for a paragraph whose text has the line
+/// (trimmed) from character `start`. The line's text is its objects' characters in
+/// reading order, with spaces added or dropped between them, so each object's run
+/// starts at the line's next visible character once the objects before it have
+/// been counted off. Empty when that does not come out even: a line whose
+/// mathematics was rebuilt as LaTeX reads differently from its objects.
+fn line_runs(line: &Line, items: &[TextObj], start: u32) -> Vec<ParaRun> {
+    let visible = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    let text = line.text.trim();
+    if line.source.is_some() || line.items.iter().map(|&i| visible(&items[i].text)).sum::<usize>() != visible(text) {
+        return Vec::new();
+    }
+    // Where each visible character of the line is, in characters from its start.
+    let at: Vec<u32> = text.chars().enumerate().filter(|(_, c)| !c.is_whitespace()).map(|(k, _)| k as u32).collect();
+    let mut seen = 0;
+    let mut runs = Vec::with_capacity(line.items.len());
+    for &i in &line.items {
+        let n = visible(&items[i].text);
+        // An object of spaces only draws nothing of its own.
+        if n > 0 {
+            runs.push(ParaRun { start: start + at[seen], object: items[i].index });
+        }
+        seen += n;
+    }
+    runs
+}
+
 /// Gives one-line paragraphs the alignment of the column they are in. A line alone
 /// says nothing of how it is aligned; the lines above and below it do: the cells of
 /// a table's column of numbers share a right edge, those of a centred column a
@@ -1067,7 +1094,12 @@ fn make_paragraph(
     let para_lines = ls
         .iter()
         .zip(starts)
-        .map(|(l, start)| ParaLine { start, baseline: l.baseline, objects: l.items.iter().map(|&i| items[i].index).collect() })
+        .map(|(l, start)| ParaLine {
+            start,
+            baseline: l.baseline,
+            objects: l.items.iter().map(|&i| items[i].index).collect(),
+            runs: line_runs(l, items, start),
+        })
         .collect();
 
     let spread = |f: &dyn Fn(&Line) -> f32, range: std::ops::Range<usize>| {

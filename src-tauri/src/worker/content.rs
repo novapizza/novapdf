@@ -643,7 +643,19 @@ pub fn rewrite_objects(
         let event = &events[e];
         let op = &ops[event.op];
         match event.kind {
-            EventKind::Text => edits.push(text_removal(&ops, event, content)),
+            EventKind::Text => {
+                // How far this run reaches, from where PDFium has it and the run
+                // that starts at its end.
+                let advance = dependent(&ops, event).and_then(|k| {
+                    let next = events.iter().position(|e| e.kind == EventKind::Text && e.op == k)?;
+                    let (x0, y0) = objects[r as usize].origin?;
+                    let (x1, y1) = objects.get(map.iter().position(|&e| e == next)?)?.origin?;
+                    let (along, _) = into_space(&mul(&event.tm, &event.ctm), x1 - x0, y1 - y0)?;
+                    let scale = event.font_size * event.h_scale;
+                    (scale.is_finite() && scale.abs() > 1e-6).then(|| -along * 1000.0 / scale)
+                });
+                edits.push(text_removal(&ops, event, content, advance));
+            }
             EventKind::Path => edits.push((op.op_start, op.end, b"n".to_vec())),
             EventKind::XObject | EventKind::InlineImage | EventKind::Shading => {
                 edits.push((op.start, op.end, Vec::new()))
@@ -685,43 +697,61 @@ pub fn rewrite_objects(
     Ok(out)
 }
 
-/// How to remove one text-showing operator without moving any other text.
-fn text_removal(ops: &[Op], event: &Event, content: &[u8]) -> (usize, usize, Vec<u8>) {
-    let op = &ops[event.op];
-    // A later run on the same line that does not reposition itself starts where this
-    // run's glyphs end. We cannot compute that advance without font metrics, so in
-    // that case the run is kept but made invisible (render mode 3), which keeps the
-    // advance exactly.
-    let mut dependent = false;
-    for next in &ops[event.op + 1..] {
+/// The run that starts where `event`'s run ends: a later one on the same line that
+/// does not position itself. Its operator's index.
+fn dependent(ops: &[Op], event: &Event) -> Option<usize> {
+    for (k, next) in ops.iter().enumerate().skip(event.op + 1) {
         match next.name.as_slice() {
-            b"ET" | b"Tm" | b"Td" | b"TD" | b"T*" | b"'" | b"\"" => break,
-            b"Tj" | b"TJ" if shows_text(next) => {
-                dependent = true;
-                break;
-            }
+            b"ET" | b"Tm" | b"Td" | b"TD" | b"T*" | b"'" | b"\"" => return None,
+            b"Tj" | b"TJ" if shows_text(next) => return Some(k),
             _ => {}
         }
     }
+    None
+}
+
+/// How to remove one text-showing operator without moving any other text.
+///
+/// A later run on the same line that does not reposition itself starts where this
+/// run's glyphs end. `advance` is how far that is, as a `TJ` adjustment, when the
+/// two runs' places are known: the run is then swapped for the gap it took up.
+/// Without it the run is kept but made invisible (render mode 3), which keeps the
+/// advance exactly. (A gap is better: PDFium's text reading takes text drawn where
+/// invisible text of the same characters is for a copy of it, and leaves it out.)
+fn text_removal(ops: &[Op], event: &Event, content: &[u8], advance: Option<f32>) -> (usize, usize, Vec<u8>) {
+    let op = &ops[event.op];
     let bytes = |a: usize, b: usize| content[a..b].to_vec();
-    match op.name.as_slice() {
-        _ if dependent => {
-            let mut v = b"3 Tr ".to_vec();
-            v.extend(bytes(op.start, op.end));
-            v.extend(format!(" {} Tr", event.render_mode).into_bytes());
-            (op.start, op.end, v)
-        }
-        // ' = T* then show; keep the line move.
-        b"'" => (op.start, op.end, b"T*".to_vec()),
-        // aw ac string " = aw Tw, ac Tc, then '; keep the spacing and the line move.
+    // ' = T* then show; keep the line move.
+    // aw ac string " = aw Tw, ac Tc, then '; keep the spacing and the line move.
+    let line_move = match op.name.as_slice() {
+        b"'" => b"T*".to_vec(),
         b"\"" if op.operand_spans.len() == 3 => {
             let mut v = bytes(op.operand_spans[0].0, op.operand_spans[0].1);
             v.extend(b" Tw ");
             v.extend(bytes(op.operand_spans[1].0, op.operand_spans[1].1));
             v.extend(b" Tc T*");
+            v
+        }
+        _ => Vec::new(),
+    };
+    if dependent(ops, event).is_none() {
+        return (op.start, op.end, line_move);
+    }
+    match advance {
+        Some(n) => {
+            let mut v = line_move;
+            if !v.is_empty() {
+                v.push(b' ');
+            }
+            v.extend(format!("[{}] TJ", num(n)).into_bytes());
             (op.start, op.end, v)
         }
-        _ => (op.start, op.end, Vec::new()),
+        None => {
+            let mut v = b"3 Tr ".to_vec();
+            v.extend(bytes(op.start, op.end));
+            v.extend(format!(" {} Tr", event.render_mode).into_bytes());
+            (op.start, op.end, v)
+        }
     }
 }
 

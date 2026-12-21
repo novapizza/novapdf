@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { FIXTURES, WORK_DIR } from "./paths";
 import { type App, docBar, docTab, expect, launchApp, pageCards, pageField, pickTool, showView, test, toast, unsavedDot } from "./app";
 // @ts-expect-error plain .mjs helper without types
-import { SAMPLE, TABLE } from "./fixtures/make-pdfs.mjs";
+import { SAMPLE, STYLED, TABLE } from "./fixtures/make-pdfs.mjs";
 
 const PARA1: string = (SAMPLE.para1 as string[]).join(" ");
 
@@ -181,6 +181,47 @@ test.describe("an edit keeps the lines it did not touch", () => {
       // Kept lines and the new one still read as one paragraph.
       expect(after).toContain(edited);
       expect(after).toContain(SAMPLE.heading);
+    });
+  });
+});
+
+test.describe("an edit keeps each part's style", () => {
+  const saved = outPath("styled-runs");
+  test.use({ appOptions: { grants: [FIXTURES.styled], saveTo: saved } });
+
+  /** The font a saved file draws `text` in: the name before `Tf` on the line of
+   *  page content that shows it (PDFium writes new text as hex, a run a line). */
+  function fontOf(content: string, text: string): string {
+    const hex = Buffer.from(text, "latin1").toString("hex").toUpperCase();
+    const line = content.split("\n").find((l) => l.includes(`[<${hex}>] TJ`));
+    if (!line) throw new Error(`No run "${text}" in the saved page`);
+    const tokens = line.trim().split(/\s+/);
+    return tokens[tokens.lastIndexOf("Tf") - 2];
+  }
+
+  test("a word changed beside a bold name: the name is still bold in the saved PDF", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.styled, 1);
+    const whole = `${STYLED.before}${STYLED.bold}${STYLED.after}`;
+    await editParagraph(page, 1, STYLED.before.trim());
+    await expect(inlineEditor(page)).toHaveValue(whole);
+    // The callout says the parts keep their styles.
+    await expect(textCallout(page).getByText(/Mixed styles: each part keeps its own/)).toBeVisible();
+    const edited = whole.replace("March", "April");
+    await inlineEditor(page).fill(edited);
+    await inlineEditor(page).press("Control+Enter");
+    await expect(unsavedDot(page)).toHaveCount(1);
+    await saveAs(app, saved);
+
+    // Three runs again: the name in another font than the text around it.
+    const content = streamsOf(saved);
+    const plain = fontOf(content, STYLED.before);
+    expect(fontOf(content, `${STYLED.bold} `)).not.toBe(plain);
+    expect(fontOf(content, "in April")).toBe(plain);
+
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 1);
+      expect(await paragraphTexts(fresh.page, 1)).toEqual([edited]);
     });
   });
 });
