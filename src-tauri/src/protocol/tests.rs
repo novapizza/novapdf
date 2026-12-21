@@ -681,7 +681,16 @@ fn results_serialize_with_ts_field_names() {
     let back: PageWatermarks =
         serde_json::from_value(json!({"pageIndex": 0, "objects": [], "text": [], "annots": []})).unwrap();
     assert!(back.candidates.is_empty());
-    assert_eq!(serde_json::to_value(LayoutResult { line_starts: vec![0, 7] }).unwrap(), json!({"lineStarts": [0, 7]}));
+    let plain = LayoutResult { line_starts: vec![0, 7], line_widths: vec![40.0, 12.5], source_font: None };
+    assert_eq!(serde_json::to_value(plain).unwrap(), json!({"lineStarts": [0, 7], "lineWidths": [40.0, 12.5]}));
+    let lost = LayoutResult { line_starts: vec![0], line_widths: vec![9.0], source_font: Some(SourceUse { kept: false, missing: "é".into() }) };
+    assert_eq!(
+        serde_json::to_value(lost).unwrap(),
+        json!({"lineStarts": [0], "lineWidths": [9.0], "sourceFont": {"kept": false, "missing": "é"}})
+    );
+    // A reply from a worker that sends neither still reads.
+    let old: LayoutResult = serde_json::from_value(json!({"lineStarts": [0]})).unwrap();
+    assert!(old.line_widths.is_empty() && old.source_font.is_none());
     assert_eq!(serde_json::to_value(PageInfo { width: 1.0, height: 2.0, rotation: 0 }).unwrap(), json!({"width": 1.0, "height": 2.0}));
     assert_eq!(
         serde_json::to_value(PageInfo { width: 1.0, height: 2.0, rotation: 90 }).unwrap(),

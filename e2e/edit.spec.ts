@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { FIXTURES, WORK_DIR } from "./paths";
 import { type App, docBar, docTab, expect, launchApp, pageCards, pageField, pickTool, showView, test, toast, unsavedDot } from "./app";
 // @ts-expect-error plain .mjs helper without types
-import { SAMPLE } from "./fixtures/make-pdfs.mjs";
+import { SAMPLE, TABLE } from "./fixtures/make-pdfs.mjs";
 
 const PARA1: string = (SAMPLE.para1 as string[]).join(" ");
 
@@ -186,6 +186,44 @@ test.describe("moving text", () => {
       // …and its text is the text it had: it was moved, not written again.
       const texts = await paragraphTexts(fresh.page, 1);
       expect(texts).toEqual(expect.arrayContaining([SAMPLE.heading, PARA1]));
+    });
+  });
+});
+
+test.describe("a table cell that outgrows its column", () => {
+  const saved = outPath("table-cell");
+  test.use({ appOptions: { grants: [FIXTURES.table], saveTo: saved } });
+
+  test("says the text runs into the next cell and shrinks it to fit; the saved cells do not overlap", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.table, 1);
+    await editParagraph(page, 1, TABLE.code);
+    const pill = page.locator(".width-budget");
+    await expect(pill).toHaveCount(0);
+
+    // About 160 pt at 12 pt, in a cell with 113 pt of room: too wide to narrow.
+    const longer = `${TABLE.code} indirect injection, tool`;
+    await inlineEditor(page).fill(longer);
+    await expect(pill).toContainText("too wide: it runs into what is beside it");
+    const fix = pill.getByRole("button", { name: /^Shrink to [\d.]+ pt$/ });
+    await fix.click();
+    // The typing box stays open, the text is smaller, and the warning is gone.
+    await expect(pill).toHaveCount(0);
+    await expect(inlineEditor(page)).toHaveValue(longer);
+    await inlineEditor(page).press("Control+Enter");
+    await expect(unsavedDot(page)).toHaveCount(1);
+
+    await saveAs(app, saved);
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 1);
+      const texts = await paragraphTexts(fresh.page, 1);
+      // Both cells are still cells of their own: the first ends before the second starts.
+      expect(texts).toEqual(expect.arrayContaining([longer, TABLE.count]));
+      const overlays = surface(fresh.page, 1).locator(".ov-para");
+      const boxes = [];
+      for (let i = 0; i < (await overlays.count()); i++) boxes.push((await overlays.nth(i).boundingBox())!);
+      const row = boxes.sort((a, b) => b.y - a.y).slice(0, 2).sort((a, b) => a.x - b.x);
+      expect(row[0].x + row[0].width).toBeLessThan(row[1].x);
     });
   });
 });

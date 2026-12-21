@@ -17,6 +17,7 @@ export const FIXTURES = {
   outlined: join(FIXTURE_DIR, "outlined.pdf"),
   protected: join(FIXTURE_DIR, "protected.pdf"),
   photo: join(FIXTURE_DIR, "photo.pdf"),
+  table: join(FIXTURE_DIR, "table.pdf"),
   redPng: join(FIXTURE_DIR, "red.png"),
   letter: join(FIXTURE_DIR, "letter.docx"),
   form: join(FIXTURE_DIR, "form.pdf"),

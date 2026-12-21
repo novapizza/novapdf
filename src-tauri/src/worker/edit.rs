@@ -27,7 +27,8 @@ use super::pdf::{
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
-    Align, DocId, Equation, FontSpec, ImageFormat, InlineMath, InlineSize, OutputPage, PageEdits, SourceFont, TextBlock, Watermark,
+    Align, DocId, Equation, FontSpec, ImageFormat, InlineMath, InlineSize, MAX_MISSING_CHARS, OutputPage, PageEdits, SourceFont, SourceUse,
+    TextBlock, Watermark,
 };
 
 pub const MAX_RENDER_WIDTH: i32 = 4000;
@@ -426,11 +427,32 @@ impl<'a, 'l> Writer<'a, 'l> {
         h_scale: f32,
         math: &[InlineSize],
     ) -> Result<Vec<LaidLine>, String> {
+        self.measure_from(page, src, text, font, size, width, indent, h_scale, math).map(|(lines, _)| lines)
+    }
+
+    /// `measure_lines_from`, and whether the page's font was the one measured with:
+    /// when it was not, the characters it has no glyph for.
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_from(
+        &mut self,
+        page: &Page,
+        src: &SourceFont,
+        text: &str,
+        font: &FontSpec,
+        size: f32,
+        width: Option<f32>,
+        indent: f32,
+        h_scale: f32,
+        math: &[InlineSize],
+    ) -> Result<(Vec<LaidLine>, SourceUse), String> {
         let set = Inline::new(text, math.iter().map(|m| (m.latex.as_str(), m.width)), size);
-        let Some(f) = self.source_font(page, src, font, &set.prose) else {
-            return self.measure_lines(text, font, size, width, indent, h_scale, math);
-        };
-        Ok(self.lay_out(&set, Metrics::Pdf(f), size, width, indent, h_scale))
+        match self.source_probe(page, src, font, &set.prose) {
+            Ok(f) => Ok((self.lay_out(&set, Metrics::Pdf(f), size, width, indent, h_scale), SourceUse { kept: true, missing: String::new() })),
+            Err(missing) => {
+                let lines = self.measure_lines(text, font, size, width, indent, h_scale, math)?;
+                Ok((lines, SourceUse { kept: false, missing }))
+            }
+        }
     }
 
     /// The font of the original text `src` on `page` (a copy of the original page in
@@ -440,27 +462,35 @@ impl<'a, 'l> Writer<'a, 'l> {
     /// characters the document never used, so each character is written into a probe
     /// text object and must read back the same.
     fn source_font(&self, page: &Page, src: &SourceFont, font: &FontSpec, text: &str) -> Option<FPDF_FONT> {
+        self.source_probe(page, src, font, text).ok()
+    }
+
+    /// `source_font`, or why not: the characters of `text` the font has no glyph
+    /// for (the first `MAX_MISSING_CHARS`; none when the font cannot be used at all,
+    /// or cannot write the text for another reason).
+    fn source_probe(&self, page: &Page, src: &SourceFont, font: &FontSpec, text: &str) -> Result<FPDF_FONT, String> {
+        let unusable = String::new;
         if src.font != *font || src.object >= page.object_count().max(0) as u32 {
-            return None;
+            return Err(unusable());
         }
         let b = self.doc.lib.b();
         let obj = page.object(src.object as i32);
         if obj.is_null() || unsafe { b.FPDFPageObj_GetType(obj) } != FPDF_PAGEOBJ_TEXT {
-            return None;
+            return Err(unusable());
         }
         let f = unsafe { b.FPDFTextObj_GetFont(obj) };
         if f.is_null() {
-            return None;
+            return Err(unusable());
         }
         let mut seen = HashSet::new();
         let probe: String = text.chars().filter(|c| !c.is_control() && seen.insert(*c)).collect();
         if probe.trim().is_empty() {
-            return Some(f);
+            return Ok(f);
         }
         let got = unsafe {
             let t = b.FPDFPageObj_CreateTextObj(self.doc.h, f, 12.0);
             if t.is_null() {
-                return None;
+                return Err(unusable());
             }
             let wide = to_wide(&probe);
             let got = if b.FPDFText_SetText(t, wide.as_ptr()) != 0 {
@@ -474,19 +504,18 @@ impl<'a, 'l> Writer<'a, 'l> {
             b.FPDFPageObj_Destroy(t);
             got
         };
-        if !got.is_some_and(|g| reads_back(&probe, &g)) {
-            return None;
-        }
         // Reading back proves the characters map to codes, not that the font still
         // has their glyphs: a subset keeps the full /ToUnicode of the font it was cut
         // from. Each character must draw a glyph, and not the font's .notdef (what a
         // code with no glyph draws; U+E000, a private-use character, gets it).
         let notdef = glyph_outline(b, f, '\u{E000}');
-        probe
+        let missing: String = probe
             .chars()
             .filter(|c| !c.is_whitespace())
-            .all(|c| glyph_outline(b, f, c).is_some_and(|g| !g.is_empty() && Some(&g) != notdef.as_ref()))
-            .then_some(f)
+            .filter(|&c| !glyph_outline(b, f, c).is_some_and(|g| !g.is_empty() && Some(&g) != notdef.as_ref()))
+            .take(MAX_MISSING_CHARS)
+            .collect();
+        if missing.is_empty() && got.is_some_and(|g| reads_back(&probe, &g)) { Ok(f) } else { Err(missing) }
     }
 
     /// Natural width of each string when drawn in `font` (no horizontal scaling).

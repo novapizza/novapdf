@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 
 import { errorMessage } from "../lib/api";
 import { cssFamily, estimateBlockBox } from "../lib/fontCss";
+import { fontNotice, widthFix } from "../lib/guard";
 import { type SnapTarget, movedText, snapMove } from "../lib/moves";
 import { loadPageText } from "../lib/pageText";
 import type { RenderRequest } from "../lib/api";
@@ -58,8 +59,13 @@ export interface Editing {
   /** Set when the draft replaces an original paragraph that is not yet removed. */
   paragraph: Paragraph | null;
   isNew: boolean;
-  /** Lines the text uses vs. lines available before it reaches the content below. */
-  budget?: { lines: number | null; capacity: number | null };
+  /** Lines the text uses vs. lines available before it reaches the content below.
+   *  For a line that does not wrap, also how wide it is as drawn vs. the room it has
+   *  before it reaches what is beside it. */
+  budget?: { lines: number | null; capacity: number | null; width?: number | null; room?: number | null };
+  /** Whether a draft that asked for the file's own font is drawn in it (see
+   *  `LayoutResult.sourceFont`); null when it did not ask. */
+  font?: { kept: boolean; missing: string } | null;
 }
 
 /** Callbacks from a page to the document view. The object is stable across renders. */
@@ -73,6 +79,8 @@ export interface SurfaceActions {
   finishEditing(cancel: boolean): void;
   /** Narrow the glyphs slightly so the edited text fits its line budget. */
   fitDraft(): void;
+  /** Make a line that is wider than its room fit (`widthFix`). */
+  fitWidth(): void;
   /** Opens the equation editor on an equation. */
   editEquation(pageId: string, target: { kind: "new"; eq: Equation } | { kind: "file"; eq: EquationInfo }): void;
   moveEquation(pageId: string, eq: Equation, dx: number, dy: number): void;
@@ -666,6 +674,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
           onCommit={() => actions.finishEditing(false)}
           onCancel={() => actions.finishEditing(true)}
           onFit={actions.fitDraft}
+          onFitWidth={actions.fitWidth}
         />
       )}
         </div>
@@ -695,6 +704,7 @@ function InlineEditor(props: {
   onCommit: () => void;
   onCancel: () => void;
   onFit: () => void;
+  onFitWidth: () => void;
 }) {
   const { draft, budget } = props.editing;
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -706,6 +716,10 @@ function InlineEditor(props: {
   const cssWidth =
     (draft.width != null ? draft.width * s + 6 : Math.max(box.width + draft.size * 2, 120 / s) * s + 6) + CARET_ROOM;
   const over = budget?.lines != null && budget.capacity != null ? budget.lines - budget.capacity : 0;
+  // A line that does not wrap and is wider than the room it has on its row.
+  const wide = budget?.width != null && budget.room != null ? budget.width - budget.room : 0;
+  const fix = wide > 0 ? widthFix(draft, budget!.width!, budget!.room!) : null;
+  const notice = fontNotice(draft, props.editing.font);
 
   useEffect(() => {
     const el = ref.current;
@@ -787,6 +801,29 @@ function InlineEditor(props: {
           <button className={BUTTON.replace("h-8", "h-7")} onClick={props.onFit}>
             Tighten to fit
           </button>
+        </div>
+      )}
+      {wide > 0.5 && (
+        <div
+          className={`width-budget pointer-events-auto mt-1.5 w-max max-w-[420px] flex items-center gap-3 ${FLOATING_PILL} text-[10px] font-medium text-warning-text`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span>{Math.ceil(wide)} pt too wide: it runs into what is beside it</span>
+          {fix && (
+            <button className={BUTTON.replace("h-8", "h-7")} onClick={props.onFitWidth}>
+              {fix.label}
+            </button>
+          )}
+        </div>
+      )}
+      {notice && (
+        <div
+          className={`font-notice pointer-events-auto mt-1.5 w-max max-w-[420px] ${FLOATING_PILL} text-[10px] font-medium text-fg-secondary`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {notice}
         </div>
       )}
     </div>

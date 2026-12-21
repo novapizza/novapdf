@@ -6,7 +6,7 @@ import { FIND_DELAY_MS, DocumentView } from "./DocumentView";
 import { renderRatio } from "./PageSurface";
 import { CALLOUT_W } from "./Inspector";
 import { type Workspace, initialHistory, reducer } from "../state/workspace";
-import type { AnnotInfo, FieldInfo, LooseText, NewAnnot, Outline, PageEdits, PageText, TextChars } from "../lib/types";
+import type { AnnotInfo, FieldInfo, LayoutResult, LooseText, NewAnnot, Outline, PageEdits, PageText, TextChars } from "../lib/types";
 import { EMPTY_EDITS } from "../lib/types";
 import { DEFAULT_ANNOT_STYLE } from "./AnnotationLayer";
 import { estimateBlockBox } from "../lib/fontCss";
@@ -76,6 +76,8 @@ interface Opts {
   mode?: DocMode;
   text?: PageText[];
   layoutLines?: (args: { text: string; hScale?: number }) => number;
+  /** More of the layout reply: line widths, whether the file's font was kept. */
+  layout?: (args: { text: string; size: number; hScale?: number }) => Partial<LayoutResult>;
   extract?: (args: Record<string, unknown>) => unknown;
   /** A plain document of this many pages instead of the two-page default. */
   pages?: number;
@@ -120,9 +122,12 @@ function setup(opts: Opts = {}) {
   const mode: { current: DocMode } = { current: startMode };
   tauriMock.handle("extract_page", opts.extract ?? ((a) => (opts.text ?? TEXT)[a.pageIndex as number]));
   tauriMock.handle("layout_text", (a) => {
-    const args = a.args as { text: string; hScale?: number };
+    const args = a.args as { text: string; size: number; hScale?: number };
     const n = opts.layoutLines?.(args) ?? 1;
-    return { lineStarts: Array.from({ length: n }, (_, i) => Math.min(i * 5, Math.max(0, args.text.length - 1))) };
+    return {
+      lineStarts: Array.from({ length: n }, (_, i) => Math.min(i * 5, Math.max(0, args.text.length - 1))),
+      ...opts.layout?.(args),
+    };
   });
 
   function Harness() {
@@ -1129,6 +1134,85 @@ describe("DocumentView: editing text", () => {
     lines = 5;
     fireEvent.change(editor(), { target: { value: "Bottom of page one, longer still" } });
     expect(await screen.findByText("1 line overlaps the text below")).toBeInTheDocument();
+  });
+
+  describe("a line that grows into what is beside it", () => {
+    // A table row: two cells on one line, 72–112 and 200–240. The first has 113 pt:
+    // up to the second, less the gap that keeps them two cells.
+    const cell = (id: number, x: number, text: string) =>
+      paragraph(id, { objectIndices: [id], text, wrap: false, lineCount: 1, firstBaseline: 110, bounds: { x, y: 100, width: 40, height: 12 } });
+    const row = [pageText({ paragraphs: [cell(1, 72, "PI-04"), cell(2, 200, "56")] })];
+    const firstCell = async () => {
+      await paraOverlay(1);
+      return [...surface(1).querySelectorAll<HTMLElement>(".ov-para")].find((o) => parseFloat(o.style.left) < 200)!;
+    };
+
+    it("offers smaller text when it is much too wide, and the pill goes once it fits", async () => {
+      // 150 pt wide at 12 pt; narrower in step with the size.
+      const { edits } = setup({ text: row, pages: 1, layout: (a) => ({ lineWidths: [(150 * a.size) / 12] }) });
+      fireEvent.click(await firstCell());
+      const pill = await screen.findByText("37 pt too wide: it runs into what is beside it");
+      expect(pill.closest(".width-budget")).toHaveClass("pointer-events-auto");
+      await userEvent.click(screen.getByRole("button", { name: "Shrink to 9 pt" }));
+      await waitFor(() => expect(document.querySelector(".width-budget")).toBeNull());
+      fireEvent.change(editor(), { target: { value: "PI-04 and more" } });
+      fireEvent.blur(editor());
+      expect(edits(0).blocks[0]).toMatchObject({ text: "PI-04 and more", size: 9, width: null });
+    });
+
+    it("narrows the letters when it is only a little too wide", async () => {
+      const { edits } = setup({ text: row, pages: 1, layout: (a) => ({ lineWidths: [116 * (a.hScale ?? 1)] }) });
+      fireEvent.click(await firstCell());
+      await screen.findByText("3 pt too wide: it runs into what is beside it");
+      await userEvent.click(screen.getByRole("button", { name: "Tighten to fit" }));
+      await waitFor(() => expect(document.querySelector(".width-budget")).toBeNull());
+      fireEvent.change(editor(), { target: { value: "PI-04x" } });
+      fireEvent.blur(editor());
+      expect(edits(0).blocks[0]).toMatchObject({ hScale: 0.974, size: 12 });
+    });
+
+    it("only says so when no size would do, and says nothing when the line fits or wraps", async () => {
+      const { unmount } = setup({ text: row, pages: 1, layout: () => ({ lineWidths: [400] }) });
+      fireEvent.click(await firstCell());
+      await screen.findByText("287 pt too wide: it runs into what is beside it");
+      expect(document.querySelector(".width-budget button")).toBeNull();
+      unmount();
+      // Fits.
+      const fits = setup({ text: row, pages: 1, layout: () => ({ lineWidths: [100] }) });
+      fireEvent.click(await firstCell());
+      await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+      await act(async () => {});
+      expect(document.querySelector(".width-budget")).toBeNull();
+      fits.unmount();
+      // Columns set closer than the gap kept: the cell's own width is always allowed.
+      const close = [pageText({ paragraphs: [cell(1, 72, "PI-04"), cell(2, 116, "56")] })];
+      const tight = setup({ text: close, pages: 1, layout: () => ({ lineWidths: [40] }) });
+      fireEvent.click(await firstCell());
+      await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+      await act(async () => {});
+      expect(document.querySelector(".width-budget")).toBeNull();
+      tight.unmount();
+      // A wrapped paragraph breaks at its width: it has no room to measure.
+      setup({ layout: () => ({ lineWidths: [900] }) });
+      fireEvent.click(await paraOverlay(1));
+      await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+      await act(async () => {});
+      expect(document.querySelector(".width-budget")).toBeNull();
+    });
+  });
+
+  it("says when the file's font lacks a character typed, and stops when it has them all", async () => {
+    const text = TEXT.map((t, i) =>
+      i === 0 ? { ...t, paragraphs: t.paragraphs.map((p) => ({ ...p, sourceObject: 11 })) } : t,
+    );
+    setup({ text, layout: (a) => ({ sourceFont: a.text.includes("é") ? { kept: false, missing: "é" } : { kept: true, missing: "" } }) });
+    fireEvent.click(await paraOverlay(1));
+    await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+    expect(document.querySelector(".font-notice")).toBeNull();
+    fireEvent.change(editor(), { target: { value: "Bottom of pagé one" } });
+    expect(await screen.findByText("The file's font has no “é”: drawn in Helvetica")).toHaveClass("font-notice");
+    fireEvent.change(editor(), { target: { value: "Bottom of page one" } });
+    await waitFor(() => expect(document.querySelector(".font-notice")).toBeNull());
   });
 
   it("says when even narrower letters will not fit", async () => {

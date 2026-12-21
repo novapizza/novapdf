@@ -1736,6 +1736,15 @@ fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
     let missing = w.measure_lines_from(&page, &src, "QZ", &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
     let installed = w.measure_lines("QZ", &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
     assert_eq!(missing[0].width, installed[0].width);
+    // The reply says which: kept, or not and which characters the font lacks.
+    let (lines, used) = w.measure_from(&page, &src, text, &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
+    assert_eq!((lines.len(), used.kept, used.missing.as_str()), (1, true, ""));
+    let (_, used) = w.measure_from(&page, &src, "QZ Q", &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
+    assert!(!used.kept && !used.missing.is_empty() && used.missing.chars().all(|c| "QZ".contains(c)), "{used:?}");
+    // Another font asked for than the paragraph's: not kept, and no character to blame.
+    let other = FontSpec { bold: !para.font.bold, ..para.font.clone() };
+    let (_, used) = w.measure_from(&page, &src, text, &other, para.size, None, 0.0, 1.0, &[]).unwrap();
+    assert_eq!((used.kept, used.missing.as_str()), (false, ""));
 }
 
 fn cjk_section(lib: &Lib, fonts: &mut Fonts) {

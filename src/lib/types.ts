@@ -450,6 +450,12 @@ export type MenuAction =
 export interface LayoutResult {
   /** Where each line starts, as code-point offsets into the text. */
   lineStarts: number[];
+  /** How wide each line is as drawn, in points. */
+  lineWidths?: number[];
+  /** For a layout that named a font of the page: whether the text is drawn in it,
+   *  and if not, the characters that font has no glyph for (none when it cannot be
+   *  used for another reason). */
+  sourceFont?: { kept: boolean; missing: string };
 }
 
 export interface UpdateStatus {

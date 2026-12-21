@@ -13,6 +13,7 @@ import {
   roomBelowBox,
   splitLink,
 } from "../lib/links";
+import { roomRight, widthFix } from "../lib/guard";
 import { movedText, withMove } from "../lib/moves";
 import { loadPageText } from "../lib/pageText";
 import { type ZoomPref, zoomFor } from "../lib/prefs";
@@ -381,9 +382,11 @@ export function DocumentView(props: DocumentViewProps) {
 
   /** Lines the draft takes, measured in the font it will be drawn in: the page's
    *  own (`source`, on `page`) or an installed one. */
-  const measureLines = (d: TextBlock, page: PageItem | undefined) =>
-    api
-      .layoutText({
+  const measureLines = (d: TextBlock, page: PageItem | undefined) => measure(d, page).then((r) => r.lineStarts.length);
+  /** The draft laid out as it will be drawn: its lines, how wide they are, and
+   *  whether the page's own font is the one used. */
+  const measure = (d: TextBlock, page: PageItem | undefined) =>
+    api.layoutText({
         text: normalizeText(d.text),
         font: d.font,
         size: d.size,
@@ -391,8 +394,7 @@ export function DocumentView(props: DocumentViewProps) {
         indent: d.indent ?? 0,
         hScale: d.hScale ?? 1,
         ...(d.source && page ? { source: { ...d.source, docId: page.docId, pageIndex: page.pageIndex } } : {}),
-      })
-      .then((r) => r.lineStarts.length);
+      });
 
   const editingId = editing ? `${editing.pageId}/${editing.e.draft.id}` : null;
   useEffect(() => {
@@ -405,22 +407,33 @@ export function DocumentView(props: DocumentViewProps) {
       const text = movedText(await loadPageText(page.docId, page.pageIndex), page.edits);
       const d = e.draft;
       const step = d.size * d.lineHeight;
-      if (e.paragraph) return e.paragraph.lineCount + roomBelow(e.paragraph, text, page.edits, step, d.size);
-      const lines = await measureLines(d, page);
       const box = estimateBlockBox(d);
+      // A line that does not wrap grows to the right: the room it has before it
+      // reaches what is beside it (a table's next cell).
+      const ignore = e.paragraph ? { paragraphId: e.paragraph.id } : { blocks: new Set([d.id]) };
+      const place = e.paragraph?.bounds ?? box;
+      // Never less than the line already has: columns set closer than the gap kept
+      // here must not warn about text that was not touched.
+      const room =
+        d.width == null && d.align === "left"
+          ? Math.max(place.width, roomRight({ x: d.x, top: place.y, bottom: place.y + place.height }, text, page.edits, ignore))
+          : null;
+      if (e.paragraph) return { room, capacity: e.paragraph.lineCount + roomBelow(e.paragraph, text, page.edits, step, d.size) };
+      const lines = await measureLines(d, page);
       const lastBaseline = d.baseline + (lines - 1) * step;
-      return (
+      const capacity =
         lines +
         roomBelowBox({ x: d.x, width: box.width, lastBaseline }, text, page.edits, step, d.size, {
           blocks: new Set([d.id]),
-        })
-      );
+        });
+      return { room, capacity };
     })().then(
-      (capacity) =>
+      (found) =>
         alive &&
+        found &&
         setEditing((cur) =>
           cur && `${cur.pageId}/${cur.e.draft.id}` === editingId
-            ? { ...cur, e: { ...cur.e, budget: { lines: cur.e.budget?.lines ?? null, capacity } } }
+            ? { ...cur, e: { ...cur.e, budget: { ...cur.e.budget, lines: cur.e.budget?.lines ?? null, ...found } } }
             : cur,
         ),
       () => {},
@@ -437,12 +450,24 @@ export function DocumentView(props: DocumentViewProps) {
     const d = editing.e.draft;
     let alive = true;
     const t = setTimeout(() => {
-      measureLines(d, pageById(editing.pageId)).then(
-        (lines) =>
+      measure(d, pageById(editing.pageId)).then(
+        (r) =>
           alive &&
           setEditing((cur) =>
             cur && cur.e.draft.id === d.id
-              ? { ...cur, e: { ...cur.e, budget: { capacity: cur.e.budget?.capacity ?? null, lines } } }
+              ? {
+                  ...cur,
+                  e: {
+                    ...cur.e,
+                    font: r.sourceFont ?? null,
+                    budget: {
+                      ...cur.e.budget,
+                      capacity: cur.e.budget?.capacity ?? null,
+                      lines: r.lineStarts.length,
+                      width: r.lineWidths?.length ? Math.max(...r.lineWidths) : null,
+                    },
+                  },
+                }
               : cur,
           ),
         () => {},
@@ -481,6 +506,16 @@ export function DocumentView(props: DocumentViewProps) {
     } catch (e) {
       toastError("Couldn't fit text", errorMessage(e));
     }
+  };
+
+  /** Makes a line that is wider than its room fit: narrower glyphs when it is a
+   *  little over, smaller text when it is more (`widthFix`). */
+  const fitWidth = () => {
+    const b = editing?.e.budget;
+    if (!editing || b?.width == null || b.room == null) return;
+    const id = editing.e.draft.id;
+    const fix = widthFix(editing.e.draft, b.width, b.room);
+    if (fix) setEditing((c) => (c && c.e.draft.id === id ? { ...c, e: { ...c.e, draft: { ...c.e.draft, ...fix.change } } } : c));
   };
 
   const startEditBlock = (pageId: string, b: TextBlock) => {
@@ -866,7 +901,7 @@ export function DocumentView(props: DocumentViewProps) {
       if (now.textSel && !t.closest(".text-sel-bar")) setTextSel(null);
       if (now.annotSel && !t.closest(".annot-card, .annot-hit")) setAnnotSel(null);
       const box = document.activeElement;
-      const keep = !!t.closest(".inline-editor, .line-budget, .text-callout, .text-callout-pop");
+      const keep = !!t.closest(".inline-editor, .line-budget, .width-budget, .font-notice, .text-callout, .text-callout-pop");
       // A field in the text callout: the press commits it (the page's presses keep
       // focus where it is, so it never blurred), and ends the typing it belongs to.
       const field = box instanceof HTMLElement && box.closest(".text-callout") ? box : null;
@@ -1192,6 +1227,7 @@ export function DocumentView(props: DocumentViewProps) {
     fitDraft() {
       void fitDraft();
     },
+    fitWidth,
     fillField(pageId: string, edits: PageEdits, merge: string) {
       props.onChangeEdits([{ id: pageId, edits }], undefined, merge);
     },
@@ -1302,6 +1338,7 @@ export function DocumentView(props: DocumentViewProps) {
       changeDraft: (d) => handlers.current.changeDraft(d),
       finishEditing: (c) => handlers.current.finishEditing(c),
       fitDraft: () => handlers.current.fitDraft(),
+      fitWidth: () => handlers.current.fitWidth(),
       fillField: (a, b, c) => handlers.current.fillField(a, b, c),
       error: (m, r) => handlers.current.error(m, r),
     }),

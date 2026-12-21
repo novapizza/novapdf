@@ -241,12 +241,12 @@ fn handle<'l>(
             // A scratch document holds the fonts, so source documents stay untouched.
             // Text drawn in a font of the page is measured in a copy of that page.
             let scratch = Doc::new_empty(lib)?;
-            let lines = match &args.source {
+            let (lines, source_font) = match &args.source {
                 Some(src) => {
                     let doc = docs.get(&src.doc_id).ok_or("Document is not open")?;
                     scratch.import_pages(doc, &[src.page_index])?;
                     let page = scratch.page(0)?;
-                    edit::Writer::new(&scratch, fonts).measure_lines_from(
+                    let (lines, used) = edit::Writer::new(&scratch, fonts).measure_from(
                         &page,
                         &src.font,
                         &args.text,
@@ -256,9 +256,10 @@ fn handle<'l>(
                         args.indent,
                         args.h_scale,
                         &args.math,
-                    )?
+                    )?;
+                    (lines, Some(used))
                 }
-                None => edit::Writer::new(&scratch, fonts).measure_lines(
+                None => (edit::Writer::new(&scratch, fonts).measure_lines(
                     &args.text,
                     &args.font,
                     args.size,
@@ -266,9 +267,10 @@ fn handle<'l>(
                     args.indent,
                     args.h_scale,
                     &args.math,
-                )?,
+                )?, None),
             };
-            json(LayoutResult { line_starts: edit::line_starts_in_chars(&args.text, &lines) })
+            let line_widths = lines.iter().map(|l| l.width).collect();
+            json(LayoutResult { line_starts: edit::line_starts_in_chars(&args.text, &lines), line_widths, source_font })
         }
         Request::ConvertDocx => convert_docx(&payload),
     }

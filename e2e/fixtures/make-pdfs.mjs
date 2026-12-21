@@ -15,6 +15,8 @@
 //             of the app's own encryption code.
 // photo.pdf   1 Letter page: a heading and a busy 1200 x 900 picture drawn 4 x 3 inches,
 //             about 300 ppi (for Compress), see PHOTO.
+// table.pdf   1 Letter page: a heading and one table row of two cells on a line, 128
+//             points apart, see TABLE.
 // form.pdf    1 Letter page with a form (AcroForm), see FORM: a text field under a
 //             parent field, a check box, a radio group and a dropdown.
 // math.pdf    2 Letter pages. Page 1: a line of prose and an equation set as Word sets
@@ -325,6 +327,9 @@ export const SAMPLE = {
 
 /** form.pdf: field names, the values in the file, and where the fields are (PDF
  *  points from the page's top-left). */
+/** table.pdf: the two cells of its row, the first at x 72 and the second at x 200. */
+export const TABLE = { heading: "Attack classes", code: "PI-04", count: "56" };
+
 /** math.pdf: y = 1/N, and the LaTeX the app rebuilds from it. */
 export const MATH = { prose: "The share of requests is", latex: "y = \\frac{1}{N}" };
 
@@ -555,6 +560,12 @@ export function writeFixtures(dir) {
       images: [{ name: "Im1", width: PHOTO.width, height: PHOTO.height, pixels: photoPixels(PHOTO.width, PHOTO.height) }],
     }),
   );
+  writeFileSync(
+    join(dir, "table.pdf"),
+    buildPdf([
+      [paragraph(72, 720, [TABLE.heading], "F2", 20, 24), paragraph(72, 600, [TABLE.code]), paragraph(200, 600, [TABLE.count])].join("\n"),
+    ]),
+  );
   writeFileSync(join(dir, "form.pdf"), buildFormPdf());
   const math = buildMathPdf();
   if (math) writeFileSync(join(dir, "math.pdf"), math);
@@ -576,6 +587,7 @@ export function writeFixtures(dir) {
     outlined: join(dir, "outlined.pdf"),
     protected: join(dir, "protected.pdf"),
     photo: join(dir, "photo.pdf"),
+    table: join(dir, "table.pdf"),
     letter: join(dir, "letter.docx"),
     math: math ? join(dir, "math.pdf") : null,
   };

@@ -1016,7 +1016,27 @@ impl LayoutArgs {
 pub struct LayoutResult {
     /// Where each line starts, as character offsets into the text.
     pub line_starts: Vec<u32>,
+    /// How wide each line is as drawn, in points.
+    #[serde(default)]
+    pub line_widths: Vec<f32>,
+    /// For a layout that named a font of the page (`LayoutArgs.source`): whether
+    /// that font is the one the text is drawn in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_font: Option<SourceUse>,
 }
+
+/// Whether text is drawn in the font of the page it asked for. When it is not,
+/// `missing` has the characters that font has no glyph for (the first
+/// `MAX_MISSING_CHARS`); it is empty when the font cannot be used for another reason.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceUse {
+    pub kept: bool,
+    pub missing: String,
+}
+
+/// Most characters listed as missing from a font.
+pub const MAX_MISSING_CHARS: usize = 12;
 
 /// The error a worker gives for a file that needs a password, or got the wrong one.
 /// The host matches on it to ask the user for one.
