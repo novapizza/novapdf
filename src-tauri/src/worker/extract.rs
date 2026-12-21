@@ -416,7 +416,8 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
             }
         }
     }
-    let paragraphs = built.into_iter().map(|(p, _)| p).collect();
+    let mut paragraphs: Vec<Paragraph> = built.into_iter().map(|(p, _)| p).collect();
+    column_align(&mut paragraphs);
 
     let mut equations: Vec<EquationInfo> = equations.into_iter().map(|(_, e)| e).filter(|e| !e.latex.is_empty()).collect();
     equations.extend(rebuilt);
@@ -985,6 +986,41 @@ fn calibrate(para: &mut Paragraph, lines: &[(String, f32)], natural: &[f32]) {
     }
     if ratio < 0.995 {
         para.h_scale = (ratio.max(0.8) * 1000.0).floor() / 1000.0;
+    }
+}
+
+/// Gives one-line paragraphs the alignment of the column they are in. A line alone
+/// says nothing of how it is aligned; the lines above and below it do: the cells of
+/// a table's column of numbers share a right edge, those of a centred column a
+/// centre. A line takes the edge it shares with more one-line paragraphs of its
+/// size that it is over or under than it shares a left edge with; with none, or as
+/// many on the left, it stays left-aligned.
+pub(super) fn column_align(paragraphs: &mut [Paragraph]) {
+    const TOL: f32 = 1.0;
+    let cells: Vec<(usize, f32, f32, f32)> = paragraphs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.line_count == 1)
+        .map(|(i, p)| (i, p.bounds.x, p.bounds.x + p.bounds.width, p.size))
+        .collect();
+    for &(i, x0, x1, size) in &cells {
+        let (mut left, mut right, mut centre) = (0, 0, 0);
+        for &(j, o0, o1, other) in &cells {
+            // In the same column: one over the other, in text of the same size.
+            if j == i || o0 >= x1 || o1 <= x0 || (other - size).abs() > 0.1 * size {
+                continue;
+            }
+            left += ((o0 - x0).abs() <= TOL) as u32;
+            right += ((o1 - x1).abs() <= TOL) as u32;
+            centre += (((o0 + o1) - (x0 + x1)).abs() <= 2.0 * TOL) as u32;
+        }
+        paragraphs[i].align = if right > left {
+            Align::Right
+        } else if centre > left && centre > right {
+            Align::Center
+        } else {
+            Align::Left
+        };
     }
 }
 

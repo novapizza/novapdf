@@ -364,6 +364,7 @@ mod kept_lines {
             source: None,
             math: Vec::new(),
             origin: Some(o.clone()),
+            no_wrap: false,
         }
     }
 

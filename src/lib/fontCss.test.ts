@@ -59,6 +59,19 @@ describe("estimateBlockBox", () => {
     expect(box.height).toBeCloseTo(2 * 10 + 11.5); // three lines
   });
 
+  it("a block that does not wrap is aligned in its width and grows away from that edge", () => {
+    // 8 characters are 40 pt, in a box of 20 from x 100.
+    const cell = (align: "left" | "right" | "center" | "justify", text = "abcdefgh") =>
+      estimateBlockBox(block("b", { x: 100, size: 10, width: 20, noWrap: true, align, text }));
+    expect(cell("right")).toMatchObject({ x: 80, width: 40 });
+    expect(cell("center")).toMatchObject({ x: 90, width: 40 });
+    expect(cell("left")).toMatchObject({ x: 100, width: 40 });
+    expect(cell("justify")).toMatchObject({ x: 100, width: 40 });
+    // One line whatever its length; text shorter than the box leaves the box as it is.
+    expect(cell("right").height).toBeCloseTo(11.5);
+    expect(cell("right", "ab")).toMatchObject({ x: 100, width: 20 });
+  });
+
   it("applies indent and horizontal scale", () => {
     const plain = estimateBlockBox(block("b", { size: 10, width: null, text: "abcdefgh" }));
     const scaled = estimateBlockBox(block("b", { size: 10, width: null, text: "abcdefgh", hScale: 0.5, indent: 7 }));

@@ -1214,6 +1214,36 @@ describe("DocumentView: editing text", () => {
       expect(edits(0).blocks[0]).toMatchObject({ hScale: 0.974, size: 12 });
     });
 
+    it("a cell of a right-aligned column keeps its right edge and grows to the left", async () => {
+      // Labels from 72, numbers that end at 400; the number's cell is 386–400.
+      const number = paragraph(2, {
+        objectIndices: [2], text: "90", wrap: false, lineCount: 1, align: "right", firstBaseline: 110,
+        bounds: { x: 386, y: 100, width: 14, height: 12 },
+      });
+      const table = [pageText({ paragraphs: [cell(1, 72, "Violation"), number] })];
+      // Its room is 273 pt: from 400 back to the label, which ends at 112, less the
+      // 15 pt kept between two cells. The text is 500 pt wide at 12 pt.
+      const { edits } = setup({ text: table, pages: 1, layout: (a) => ({ lineWidths: [(500 * a.size) / 12] }) });
+      await paraOverlay(1);
+      fireEvent.click([...surface(1).querySelectorAll<HTMLElement>(".ov-para")].find((o) => parseFloat(o.style.left) > 300)!);
+      // The layout is asked for one line, however wide the cell is.
+      await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+      expect((tauriMock.calls("layout_text").at(-1)!.args as { width: number | null }).width).toBeNull();
+      expect(editor().style.whiteSpace).toBe("pre");
+      expect(editor().style.textAlign).toBe("right");
+      // The typing box ends where the cell does and has its spare room on the left.
+      const boxEl = document.querySelector<HTMLElement>(".editor-box")!;
+      const scale = parseFloat(surface(1).style.width) / 612;
+      expect(parseFloat(boxEl.style.left)).toBeLessThan(386 * scale - 3);
+      await screen.findByText("227 pt too wide: it runs into what is beside it");
+      await userEvent.click(screen.getByRole("button", { name: "Shrink to 6.5 pt" }));
+      await waitFor(() => expect(document.querySelector(".width-budget")).toBeNull());
+      fireEvent.change(editor(), { target: { value: "1290" } });
+      fireEvent.blur(editor());
+      // The block is the cell: its width is the box it is right-aligned in.
+      expect(edits(0).blocks[0]).toMatchObject({ text: "1290", x: 386, width: 14, align: "right", noWrap: true, size: 6.5 });
+    });
+
     it("only says so when no size would do, and says nothing when the line fits or wraps", async () => {
       const { unmount } = setup({ text: row, pages: 1, layout: () => ({ lineWidths: [400] }) });
       fireEvent.click(await firstCell());

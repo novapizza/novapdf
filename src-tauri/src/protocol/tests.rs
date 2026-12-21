@@ -25,6 +25,7 @@ fn block() -> TextBlock {
         source: None,
         math: Vec::new(),
         origin: None,
+        no_wrap: false,
     }
 }
 
@@ -1135,6 +1136,17 @@ fn a_block_origin_validates_and_serializes() {
     }))
     .unwrap();
     assert_eq!((short.align, short.indent, short.h_scale), (Align::Left, 0.0, 1.0));
+}
+
+#[test]
+fn a_block_that_does_not_wrap_keeps_its_width_as_a_box() {
+    let cell = TextBlock { no_wrap: true, ..block() };
+    assert_eq!((cell.width, cell.wrap_width()), (Some(300.0), None));
+    assert_eq!(block().wrap_width(), Some(300.0));
+    assert_eq!(TextBlock { width: None, ..block() }.wrap_width(), None);
+    // On the wire: camelCase, and only when it is set.
+    assert_eq!(serde_json::to_value(&cell).unwrap()["noWrap"], json!(true));
+    assert!(serde_json::to_value(block()).unwrap().get("noWrap").is_none());
 }
 
 #[test]

@@ -20,38 +20,74 @@ const SQUEEZE = 1.06;
 /** Text is never offered smaller than this, or than half its size. */
 const MIN_SIZE = 3;
 
+type Ignore = { paragraphId?: number; blocks?: Set<string> };
+
+/** What is on the page beside a line: each thing's box, and the room to keep before it. */
+function neighbours(text: PageText, edits: PageEdits, ignore: Ignore): { r: Rect; gap: number }[] {
+  const removed = new Set(edits.removedObjects);
+  const textGap = (size: number) => TEXT_GAP * Math.max(size, MIN_TEXT_SIZE);
+  const out: { r: Rect; gap: number }[] = [];
+  for (const p of text.paragraphs) {
+    if (p.id === ignore.paragraphId || p.objectIndices.some((i) => removed.has(i))) continue;
+    out.push({ r: p.bounds, gap: textGap(p.size) });
+  }
+  for (const l of text.loose) {
+    if (removed.has(l.objectIndex) || l.rotated || l.watermarkMark || l.transparent) continue;
+    // A loose line's size is not listed: its height is about it.
+    out.push({ r: l.bounds, gap: textGap(l.bounds.height) });
+  }
+  for (const im of text.images ?? []) if (!removed.has(im.objectIndex)) out.push({ r: im.bounds, gap: GAP });
+  for (const eq of text.equations ?? []) if (!eq.objectIndices.some((i) => removed.has(i))) out.push({ r: eq.bounds, gap: GAP });
+  for (const b of edits.blocks) if (!ignore.blocks?.has(b.id)) out.push({ r: estimateBlockBox(b), gap: textGap(b.size) });
+  return out;
+}
+
 /**
  * How wide a line that starts at `box.x` may be before it reaches the next thing on
  * its row (a table's next cell, a picture, the page's right margin). `box` is the
  * line's place: its left edge, top and bottom.
  */
-export function roomRight(
-  box: { x: number; top: number; bottom: number },
-  text: PageText,
-  edits: PageEdits,
-  ignore: { paragraphId?: number; blocks?: Set<string> } = {},
-): number {
-  const removed = new Set(edits.removedObjects);
+export function roomRight(box: { x: number; top: number; bottom: number }, text: PageText, edits: PageEdits, ignore: Ignore = {}): number {
   let limit = text.width - RIGHT_MARGIN;
-  const consider = (r: Rect, gap = GAP) => {
+  for (const { r, gap } of neighbours(text, edits, ignore)) {
     // Beside the line, and starting after it does: what the line itself is drawn
     // over (a shaded band, a picture behind the text) is not in its way.
     if (r.y < box.bottom && r.y + r.height > box.top && r.x > box.x + GAP) limit = Math.min(limit, r.x - gap);
-  };
-  const textGap = (size: number) => TEXT_GAP * Math.max(size, MIN_TEXT_SIZE);
-  for (const p of text.paragraphs) {
-    if (p.id === ignore.paragraphId || p.objectIndices.some((i) => removed.has(i))) continue;
-    consider(p.bounds, textGap(p.size));
   }
-  for (const l of text.loose) {
-    if (removed.has(l.objectIndex) || l.rotated || l.watermarkMark || l.transparent) continue;
-    // A loose line's size is not listed: its height is about it.
-    consider(l.bounds, textGap(l.bounds.height));
-  }
-  for (const im of text.images ?? []) if (!removed.has(im.objectIndex)) consider(im.bounds);
-  for (const eq of text.equations ?? []) if (!eq.objectIndices.some((i) => removed.has(i))) consider(eq.bounds);
-  for (const b of edits.blocks) if (!ignore.blocks?.has(b.id)) consider(estimateBlockBox(b), textGap(b.size));
   return Math.max(0, limit - box.x);
+}
+
+/** `roomRight` the other way: how wide a line that ends at `box.x` may be before it
+ *  reaches the thing before it on its row, or the page's left margin. */
+export function roomLeft(box: { x: number; top: number; bottom: number }, text: PageText, edits: PageEdits, ignore: Ignore = {}): number {
+  let limit = RIGHT_MARGIN;
+  for (const { r, gap } of neighbours(text, edits, ignore)) {
+    const end = r.x + r.width;
+    if (r.y < box.bottom && r.y + r.height > box.top && end < box.x - GAP) limit = Math.max(limit, end + gap);
+  }
+  return Math.max(0, box.x - limit);
+}
+
+/**
+ * The room a line that does not wrap has, by how it is aligned: to the right of a
+ * left-aligned line's start, to the left of a right-aligned line's end, and twice
+ * the nearer side's from a centred line's middle. `place` is where the line is now:
+ * it always has at least its own width, so columns set closer than the gap kept
+ * here never warn about text that was not touched. Null for a line that wraps, or
+ * one with no edge to grow from.
+ */
+export function lineRoom(d: TextBlock, place: Rect, text: PageText, edits: PageEdits, ignore: Ignore = {}): number | null {
+  if (d.width != null && !d.noWrap) return null;
+  const row = { top: place.y, bottom: place.y + place.height };
+  let room: number;
+  if (d.align === "left") room = roomRight({ x: d.x, ...row }, text, edits, ignore);
+  else if (d.width == null) return null;
+  else if (d.align === "right") room = roomLeft({ x: d.x + d.width, ...row }, text, edits, ignore);
+  else if (d.align === "center") {
+    const mid = { x: d.x + d.width / 2, ...row };
+    room = 2 * Math.min(roomRight(mid, text, edits, ignore), roomLeft(mid, text, edits, ignore));
+  } else return null;
+  return Math.max(place.width, room);
 }
 
 /** What makes a line `width` wide fit in `room`: the button's label and the change

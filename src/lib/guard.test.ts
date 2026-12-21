@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { block, pageText, paragraph } from "../test/fixtures";
-import { fontNotice, roomRight, widthFix } from "./guard";
-import { EMPTY_EDITS } from "./types";
+import { fontNotice, lineRoom, roomLeft, roomRight, widthFix } from "./guard";
+import { EMPTY_EDITS, type TextBlock } from "./types";
 
 describe("roomRight", () => {
   const row = { x: 100, top: 200, bottom: 212 };
@@ -51,6 +51,62 @@ describe("roomRight", () => {
     const edits = { ...EMPTY_EDITS, blocks: [block("a", { x: 250, baseline: 210 }), block("self", { x: 200, baseline: 210 })] };
     expect(roomRight(row, text, edits, { blocks: new Set(["self"]) })).toBe(135);
     expect(roomRight(row, text, edits)).toBe(85);
+  });
+});
+
+describe("roomLeft", () => {
+  const cell = (id: number, x: number, y = 200) =>
+    paragraph(id, { objectIndices: [id], bounds: { x, y, width: 40, height: 12 } });
+  // A line that ends at 400.
+  const row = { x: 400, top: 200, bottom: 212 };
+
+  it("reaches the page's left margin when the row is empty", () => {
+    expect(roomLeft(row, pageText(), EMPTY_EDITS)).toBe(382);
+    expect(roomLeft({ ...row, x: 10 }, pageText(), EMPTY_EDITS)).toBe(0);
+  });
+
+  it("stops short of what ends before it on the row", () => {
+    // Cells ending at 140 and 290; one on another row; one that starts after it.
+    const text = pageText({ paragraphs: [cell(1, 100), cell(2, 250), cell(3, 300, 400), cell(4, 420), cell(5, 360)] });
+    // 15 pt are kept after the 12 pt cell that ends at 290; its own paragraph does not count.
+    expect(roomLeft(row, text, EMPTY_EDITS, { paragraphId: 5 })).toBe(95);
+    expect(roomLeft(row, text, { ...EMPTY_EDITS, removedObjects: [2] }, { paragraphId: 5 })).toBe(245);
+  });
+});
+
+describe("lineRoom", () => {
+  const cell = (id: number, x: number, width = 40) => paragraph(id, { objectIndices: [id], bounds: { x, y: 200, width, height: 12 } });
+  // Cells at 100–140, 300–340 and 500–540; the middle one is edited.
+  const text = pageText({ paragraphs: [cell(1, 100), cell(2, 300), cell(3, 500)] });
+  const place = { x: 300, y: 200, width: 40, height: 12 };
+  const ignore = { paragraphId: 2 };
+  const line = (extra: Partial<TextBlock>) => block("b", { x: 300, width: null, ...extra });
+
+  it("is to the right of a left-aligned line", () => {
+    expect(lineRoom(line({}), place, text, EMPTY_EDITS, ignore)).toBe(185);
+  });
+
+  it("is to the left of a right-aligned cell's end", () => {
+    expect(lineRoom(line({ align: "right", width: 40, noWrap: true }), place, text, EMPTY_EDITS, ignore)).toBe(185);
+  });
+
+  it("is twice the nearer side's from a centred cell's middle", () => {
+    // From 320: 165 to the right (500 − 15), 165 to the left (140 + 15).
+    expect(lineRoom(line({ align: "center", width: 40, noWrap: true }), place, text, EMPTY_EDITS, ignore)).toBe(330);
+    const near = pageText({ paragraphs: [cell(1, 100), cell(2, 300), cell(3, 360)] });
+    expect(lineRoom(line({ align: "center", width: 40, noWrap: true }), place, near, EMPTY_EDITS, ignore)).toBe(50);
+  });
+
+  it("is never less than the line already has", () => {
+    const tight = pageText({ paragraphs: [cell(1, 100), cell(2, 300), cell(3, 345)] });
+    expect(lineRoom(line({}), place, tight, EMPTY_EDITS, ignore)).toBe(40);
+  });
+
+  it("is none for a line that wraps, or one with no edge to grow from", () => {
+    expect(lineRoom(line({ width: 200 }), place, text, EMPTY_EDITS, ignore)).toBeNull();
+    expect(lineRoom(line({ align: "right" }), place, text, EMPTY_EDITS, ignore)).toBeNull();
+    expect(lineRoom(line({ align: "center" }), place, text, EMPTY_EDITS, ignore)).toBeNull();
+    expect(lineRoom(line({ align: "justify", width: 40, noWrap: true }), place, text, EMPTY_EDITS, ignore)).toBeNull();
   });
 });
 

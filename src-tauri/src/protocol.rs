@@ -93,6 +93,19 @@ pub struct TextBlock {
     /// are kept as the file drew them, and only the rest is drawn again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// Lines break only at explicit newlines though the block has a width: the
+    /// width is then the box lines are aligned in, and a line wider than it grows
+    /// out of the box away from the edge it is aligned to (a table cell in a
+    /// right-aligned column grows to the left).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_wrap: bool,
+}
+
+impl TextBlock {
+    /// The width lines wrap at, if they wrap.
+    pub fn wrap_width(&self) -> Option<f32> {
+        if self.no_wrap { None } else { self.width }
+    }
 }
 
 /// A paragraph of the file as a text block was made from it: its text and lines, and

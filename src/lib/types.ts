@@ -38,6 +38,10 @@ export interface TextBlock {
    *  keeps that paragraph's width and style, the worker leaves the lines the edit
    *  did not touch as the file drew them and draws only the rest again. */
   origin?: Origin;
+  /** Lines break only at newlines though the block has a width: the width is the
+   *  box lines are aligned in, and a longer line grows out of it away from the edge
+   *  it is aligned to (a table cell in a right-aligned column grows to the left). */
+  noWrap?: boolean;
 }
 
 /** A paragraph of the file as a text block was made from it (mirrors `Origin` in

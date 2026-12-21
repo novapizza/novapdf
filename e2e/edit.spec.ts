@@ -283,8 +283,53 @@ test.describe("a table cell that outgrows its column", () => {
       const overlays = surface(fresh.page, 1).locator(".ov-para");
       const boxes = [];
       for (let i = 0; i < (await overlays.count()); i++) boxes.push((await overlays.nth(i).boundingBox())!);
-      const row = boxes.sort((a, b) => b.y - a.y).slice(0, 2).sort((a, b) => a.x - b.x);
+      // Down the page: the heading, then the row's two cells, then the ruled table.
+      const row = boxes.sort((a, b) => a.y - b.y).slice(1, 3).sort((a, b) => a.x - b.x);
       expect(row[0].x + row[0].width).toBeLessThan(row[1].x);
+    });
+  });
+});
+
+test.describe("a cell in a column of right-aligned numbers", () => {
+  const saved = outPath("right-aligned-cell");
+  test.use({ appOptions: { grants: [FIXTURES.table], saveTo: saved } });
+
+  /** The right edges of the three cells furthest to the right: the numbers' column. */
+  async function numberEdges(page: Page) {
+    const overlays = surface(page, 1).locator(".ov-para");
+    await expect(overlays.first()).toBeVisible();
+    const edges = [];
+    for (let i = 0; i < (await overlays.count()); i++) {
+      const b = (await overlays.nth(i).boundingBox())!;
+      edges.push(b.x + b.width);
+    }
+    return edges.sort((a, b) => b - a).slice(0, 3);
+  }
+
+  test("a longer number grows to the left: the column's right edge stays straight after a save", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.table, 1);
+    const before = await numberEdges(page);
+    expect(before[0] - before[2]).toBeLessThan(1.5);
+
+    const last = (TABLE.rows as string[][])[2][1];
+    await editParagraph(page, 1, last);
+    await expect(inlineEditor(page)).toHaveValue(last);
+    // The typing box is right-aligned, like the column.
+    await expect(inlineEditor(page)).toHaveCSS("text-align", "right");
+    await inlineEditor(page).fill("12900");
+    await expect(page.locator(".width-budget")).toHaveCount(0);
+    await inlineEditor(page).press("Control+Enter");
+    await expect(unsavedDot(page)).toHaveCount(1);
+    await saveAs(app, saved);
+
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 1);
+      const after = await numberEdges(fresh.page);
+      // Still one straight right edge, where it was.
+      expect(after[0] - after[2]).toBeLessThan(1.5);
+      expect(Math.abs(after[0] - before[0])).toBeLessThan(1.5);
+      expect(await paragraphTexts(fresh.page, 1)).toEqual(expect.arrayContaining(["12900", "600", "140"]));
     });
   });
 });

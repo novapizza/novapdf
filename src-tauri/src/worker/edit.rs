@@ -233,6 +233,20 @@ fn glyph_outline(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, font: FP
     }
 }
 
+/// The room between the ink of `text`'s last character and where its advance ends,
+/// drawn in `font` at `size`: what a line's measured width has past what is seen.
+/// Nothing when the font gives no outline for it.
+fn right_bearing(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, font: FPDF_FONT, size: f32, text: &str) -> f32 {
+    let Some(c) = text.chars().rev().find(|c| !c.is_whitespace()) else { return 0.0 };
+    let Some(ink) = glyph_outline(b, font, c).and_then(|o| o.iter().map(|p| p.1).reduce(f32::max)) else { return 0.0 };
+    let mut advance = 0f32;
+    if unsafe { b.FPDFFont_GetGlyphWidth(font, c as u32, size, &mut advance) } == 0 {
+        return 0.0;
+    }
+    // `glyph_outline` is in ems: its points are multiples of the size.
+    (advance - ink * size).max(0.0)
+}
+
 /// Whether `got`, read back from a probe written with `probe`, is the same text: the
 /// same characters in order, and some space where the probe has one. (PDFium's text
 /// reading may add spacing, and reads a font's space back as a no-break space when
@@ -722,7 +736,7 @@ impl<'a, 'l> Writer<'a, 'l> {
                 None => self.font_for(&bl.font, if set.prose.trim().is_empty() { " " } else { &set.prose })?.1,
             };
             let continued = split.lead > 0;
-            let lines = self.lay_out(&set, metrics, bl.size, bl.width, bl.indent, bl.h_scale, continued);
+            let lines = self.lay_out(&set, metrics, bl.size, bl.wrap_width(), bl.indent, bl.h_scale, continued);
             let starts: Vec<usize> = lines.iter().map(|l| split.rest_char + rest[..l.start].chars().count()).collect();
             let baseline = if continued { first.baseline + ty } else { bl.baseline };
             let back = rejoins(o, &split, &starts);
@@ -953,9 +967,15 @@ impl<'a, 'l> Writer<'a, 'l> {
         let mut runs: Vec<(f32, usize, String)> = Vec::new();
         // The runs as what is drawn: text, or the nth piece of mathematics.
         let mut drawn: Vec<(f32, usize, Result<String, usize>)> = Vec::new();
+        // A line that does not wrap is aligned in a box the app took from what is
+        // seen of the original (a cell's ink), so it is placed by its own ink: the
+        // room after its last character does not count as part of it.
+        let doc = self.doc;
+        let by_ink = block.no_wrap && block.width.is_some();
+        let seen = |line: &LaidLine| if by_ink { line.width - right_bearing(doc.lib.b(), font, size, &line.text) * hs } else { line.width };
         {
             let mut measure = |s: &str| inline::measure(s, &set.widths, &mut |t| self.measure(&mut metrics, size, t) * hs);
-            let lines = layout_from(text, block.width, block.indent, continued, &mut measure);
+            let lines = layout_from(text, block.wrap_width(), block.indent, continued, &mut measure);
             // Text that carries on from kept lines does not start with a paragraph's first line.
             let indent_of = |i: usize| if starts_paragraph(text, &lines, i) && !(continued && i == 0) { block.indent } else { 0.0 };
             let widest = lines.iter().enumerate().map(|(i, l)| l.width + indent_of(i)).fold(0.0, f32::max);
@@ -970,7 +990,7 @@ impl<'a, 'l> Writer<'a, 'l> {
                 let last_line = i + 1 == lines.len();
                 let last_of_paragraph = last_line || starts_paragraph(text, &lines, i + 1);
                 let justify = block.align == Align::Justify
-                    && block.width.is_some()
+                    && block.wrap_width().is_some()
                     && (!last_of_paragraph || (last_line && block.continues));
                 if justify {
                     // Words, or for CJK text without spaces the pieces it may break
@@ -996,8 +1016,8 @@ impl<'a, 'l> Writer<'a, 'l> {
                 }
                 let x = match block.align {
                     Align::Left | Align::Justify => left,
-                    Align::Center => left + (avail - line.width) / 2.0,
-                    Align::Right => left + avail - line.width,
+                    Align::Center => left + (avail - seen(line)) / 2.0,
+                    Align::Right => left + avail - seen(line),
                 };
                 runs.push((x, i, line.text.clone()));
             }

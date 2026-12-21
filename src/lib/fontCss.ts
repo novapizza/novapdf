@@ -36,8 +36,10 @@ export function estimateBlockBox(b: TextBlock): { x: number; y: number; width: n
   const w = (s: string) => c.measureText(s).width * hs;
   let lines = 0;
   let widest = 0;
+  // A block that does not wrap may still have a width: the box its lines are aligned in.
+  const wrap = b.noWrap ? null : b.width;
   for (const hard of b.text.split("\n")) {
-    if (b.width == null) {
+    if (wrap == null) {
       lines += 1;
       widest = Math.max(widest, w(hard) + indent);
       continue;
@@ -46,7 +48,7 @@ export function estimateBlockBox(b: TextBlock): { x: number; y: number; width: n
     let first = true;
     for (const word of hard.split(/(?<= )/)) {
       const candidate = current + word;
-      const limit = first ? b.width - indent : b.width;
+      const limit = first ? wrap - indent : wrap;
       if (current.trim() && w(candidate.trimEnd()) > limit) {
         lines += 1;
         first = false;
@@ -56,9 +58,12 @@ export function estimateBlockBox(b: TextBlock): { x: number; y: number; width: n
       }
     }
     lines += 1;
-    widest = b.width;
+    widest = wrap;
   }
-  const width = b.width ?? Math.max(widest, b.size * 2);
+  const width = wrap ?? Math.max(widest, b.width ?? b.size * 2);
   const height = (Math.max(lines, 1) - 1) * b.size * b.lineHeight + b.size * 1.15;
-  return { x: b.x, y: b.baseline - b.size * 0.88, width, height };
+  // Lines longer than the box they are aligned in grow away from the aligned edge.
+  const over = wrap == null && b.width != null ? width - b.width : 0;
+  const x = b.align === "right" ? b.x - over : b.align === "center" ? b.x - over / 2 : b.x;
+  return { x, y: b.baseline - b.size * 0.88, width, height };
 }

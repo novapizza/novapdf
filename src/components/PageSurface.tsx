@@ -713,8 +713,13 @@ function InlineEditor(props: {
   const box = estimateBlockBox(draft);
   const s = props.scale;
   const hs = draft.hScale ?? 1;
-  const cssWidth =
-    (draft.width != null ? draft.width * s + 6 : Math.max(box.width + draft.size * 2, 120 / s) * s + 6) + CARET_ROOM;
+  // A box that wraps is as wide as it wraps at; one that does not has room to type
+  // into past its text, on the side it grows to.
+  const wraps = draft.width != null && !draft.noWrap;
+  const inner = wraps ? draft.width! : Math.max(box.width + draft.size * 2, 120 / s);
+  const cssWidth = inner * s + 6 + CARET_ROOM;
+  const spare = wraps || draft.width == null ? 0 : (inner - box.width) * s;
+  const left = box.x * s - 3 - (draft.align === "right" ? spare : draft.align === "center" ? spare / 2 : 0);
   const over = budget?.lines != null && budget.capacity != null ? budget.lines - budget.capacity : 0;
   // A line that does not wrap and is wider than the room it has on its row.
   const wide = budget?.width != null && budget.room != null ? budget.width - budget.room : 0;
@@ -738,7 +743,7 @@ function InlineEditor(props: {
     // The wrapper lets presses through: only the typing box and the line pill take
     // them. As a press target it spread the box's width over the pill's row and
     // blocked the text under it.
-    <div className="editor-box absolute z-[5] pointer-events-none" style={{ left: box.x * s - 3, top: box.y * s - 3, width: cssWidth }}>
+    <div className="editor-box absolute z-[5] pointer-events-none" style={{ left, top: box.y * s - 3, width: cssWidth }}>
     <textarea
       ref={ref}
       // The page's own white with a 1px accent edge (Nova › Text fields, typing).
@@ -785,7 +790,7 @@ function InlineEditor(props: {
         lineHeight: draft.lineHeight,
         color: `rgb(${draft.color.join(",")})`,
         textAlign: draft.align,
-        whiteSpace: draft.width == null ? "pre" : "pre-wrap",
+        whiteSpace: wraps ? "pre-wrap" : "pre",
       }}
     />
       {/* Only when the text outgrows its room (Jasper, 2026-12-14): a line count, or

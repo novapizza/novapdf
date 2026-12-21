@@ -619,3 +619,77 @@ fn cjk_join_needs_cjk_on_both_sides() {
     assert!(!cjk_join("a", "文"));
     assert!(!cjk_join("", "文"));
 }
+
+// ---------- column_align ----------
+
+mod columns {
+    use super::*;
+
+    /// A one-line paragraph from `x0` to `x1` on the row at `y`.
+    fn cell(x0: f32, x1: f32, y: f32) -> Paragraph {
+        Paragraph {
+            id: 0,
+            object_indices: vec![],
+            bounds: Rect { x: x0, y, width: x1 - x0, height: 10.0 },
+            text: "x".into(),
+            font: FontSpec { family: "Helvetica".into(), bold: false, italic: false },
+            source_font: "Helvetica".into(),
+            size: 10.0,
+            color: [0, 0, 0],
+            line_height: 1.2,
+            first_baseline: y + 8.0,
+            align: Align::Left,
+            wrap: false,
+            line_count: 1,
+            indent: 0.0,
+            h_scale: 1.0,
+            mixed_styles: false,
+            source_object: None,
+            lines: vec![],
+        }
+    }
+
+    fn aligned(mut cells: Vec<Paragraph>) -> Vec<Align> {
+        column_align(&mut cells);
+        cells.iter().map(|c| c.align).collect()
+    }
+
+    #[test]
+    fn a_column_of_numbers_that_share_a_right_edge_is_right_aligned() {
+        // "600", "140", "90", "56", "56": two pairs as wide as each other.
+        let got = aligned(vec![cell(380.0, 400.0, 100.0), cell(380.0, 400.0, 120.0), cell(386.7, 400.0, 140.0), cell(386.7, 400.0, 160.0), cell(393.3, 400.0, 180.0)]);
+        assert_eq!(got, [Align::Right; 5]);
+    }
+
+    #[test]
+    fn a_column_that_shares_a_left_edge_or_both_edges_stays_left_aligned() {
+        assert_eq!(aligned(vec![cell(72.0, 100.0, 100.0), cell(72.0, 130.0, 120.0), cell(72.0, 90.0, 140.0)]), [Align::Left; 3]);
+        // Cells as wide as each other share every edge.
+        assert_eq!(aligned(vec![cell(72.0, 100.0, 100.0), cell(72.0, 100.0, 120.0)]), [Align::Left; 2]);
+        // A line alone, and lines that share nothing.
+        assert_eq!(aligned(vec![cell(72.0, 100.0, 100.0)]), [Align::Left]);
+        assert_eq!(aligned(vec![cell(72.0, 100.0, 100.0), cell(80.0, 130.0, 120.0)]), [Align::Left; 2]);
+    }
+
+    #[test]
+    fn a_column_that_shares_a_centre_is_centred() {
+        assert_eq!(aligned(vec![cell(190.0, 210.0, 100.0), cell(180.0, 220.0, 120.0), cell(195.0, 205.0, 140.0)]), [Align::Center; 3]);
+    }
+
+    #[test]
+    fn only_one_line_paragraphs_of_the_same_size_in_the_same_column_count() {
+        // Beside it, not over or under it: another column.
+        assert_eq!(aligned(vec![cell(380.0, 400.0, 100.0), cell(300.0, 380.0, 100.0), cell(410.0, 430.0, 100.0)]), [Align::Left; 3]);
+        // A heading in larger text ending at the same edge says nothing.
+        let mut heading = cell(300.0, 400.0, 60.0);
+        heading.size = 16.0;
+        assert_eq!(aligned(vec![heading, cell(380.0, 400.0, 100.0)]), [Align::Left; 2]);
+        // A paragraph of several lines keeps the alignment its own lines gave it,
+        // and is no witness for a cell.
+        let mut para = cell(350.0, 400.0, 200.0);
+        para.line_count = 3;
+        para.align = Align::Justify;
+        let got = aligned(vec![para, cell(380.0, 400.0, 100.0)]);
+        assert_eq!(got, [Align::Justify, Align::Left]);
+    }
+}

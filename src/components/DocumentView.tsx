@@ -13,7 +13,7 @@ import {
   roomBelowBox,
   splitLink,
 } from "../lib/links";
-import { roomRight, widthFix } from "../lib/guard";
+import { lineRoom, widthFix } from "../lib/guard";
 import { movedText, withMove } from "../lib/moves";
 import { loadPageText } from "../lib/pageText";
 import { type ZoomPref, zoomFor } from "../lib/prefs";
@@ -346,10 +346,13 @@ export function DocumentView(props: DocumentViewProps) {
 
   /** The text box a paragraph from the file becomes as it is typed into. */
   const paragraphDraft = (p: Paragraph, id = newBlockId("para")): TextBlock => {
+    // A line of a right-aligned or centred column (a table's numbers) keeps that
+    // edge: its own width is the box it is aligned in, and it never wraps.
+    const anchored = !p.wrap && (p.align === "right" || p.align === "center");
     const start = {
       x: round2(p.bounds.x),
       baseline: round2(p.firstBaseline),
-      width: p.wrap ? paragraphWidth(p) : null,
+      width: p.wrap ? paragraphWidth(p) : anchored ? round2(p.bounds.width) : null,
       text: p.text,
       font: p.font,
       size: round2(p.size),
@@ -366,6 +369,7 @@ export function DocumentView(props: DocumentViewProps) {
       ...(p.sourceObject != null ? { source: { object: p.sourceObject, font: p.font } } : {}),
       // And the lines the edit leaves alone, as the file drew them.
       ...(p.lines?.length ? { origin: { ...start, lines: p.lines } } : {}),
+      ...(anchored ? { noWrap: true } : {}),
     };
   };
   /** Whether a paragraph's draft differs from the paragraph: its text, or a
@@ -397,7 +401,7 @@ export function DocumentView(props: DocumentViewProps) {
         text: normalizeText(d.text),
         font: d.font,
         size: d.size,
-        width: d.width,
+        width: d.noWrap ? null : d.width,
         indent: d.indent ?? 0,
         hScale: d.hScale ?? 1,
         ...(d.source && page ? { source: { ...d.source, docId: page.docId, pageIndex: page.pageIndex } } : {}),
@@ -419,12 +423,7 @@ export function DocumentView(props: DocumentViewProps) {
       // reaches what is beside it (a table's next cell).
       const ignore = e.paragraph ? { paragraphId: e.paragraph.id } : { blocks: new Set([d.id]) };
       const place = e.paragraph?.bounds ?? box;
-      // Never less than the line already has: columns set closer than the gap kept
-      // here must not warn about text that was not touched.
-      const room =
-        d.width == null && d.align === "left"
-          ? Math.max(place.width, roomRight({ x: d.x, top: place.y, bottom: place.y + place.height }, text, page.edits, ignore))
-          : null;
+      const room = lineRoom(d, place, text, page.edits, ignore);
       if (e.paragraph) return { room, capacity: e.paragraph.lineCount + roomBelow(e.paragraph, text, page.edits, step, d.size) };
       const lines = await measureLines(d, page);
       const lastBaseline = d.baseline + (lines - 1) * step;
@@ -571,7 +570,7 @@ export function DocumentView(props: DocumentViewProps) {
   // ---------- block changes (Inspector, dragging) ----------
 
   function layoutKey(b: TextBlock) {
-    return JSON.stringify([b.text, b.size, b.lineHeight, b.width, b.font, b.indent ?? 0, b.hScale ?? 1]);
+    return JSON.stringify([b.text, b.size, b.lineHeight, b.width, b.font, b.indent ?? 0, b.hScale ?? 1, !!b.noWrap]);
   }
 
 

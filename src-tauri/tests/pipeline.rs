@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use novapdf_lib::protocol::{
     Align, AnnotChange, AnnotShape, CompressLevel, FieldEdit, FieldInfo, FontSpec, ImageFormat, NewAnnot,
-    Equation, ImageReplace, InlineMath, InlineSize, ObjectMove, Origin, OutputPage, Paragraph, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
+    Equation, ImageReplace, InlineMath, InlineSize, ObjectMove, Origin, OutputPage, PageText, Paragraph, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
 };
 use novapdf_lib::shared::Backing;
 use novapdf_lib::worker::annots;
@@ -44,6 +44,7 @@ fn block(id: &str, x: f32, baseline: f32, width: Option<f32>, text: &str) -> Tex
         source: None,
         math: Vec::new(),
         origin: None,
+        no_wrap: false,
     }
 }
 
@@ -1082,6 +1083,79 @@ not really".to_vec();
     // ---- 33. An edited paragraph keeps the lines the edit left alone: they stay
     // as the file drew them, and only the lines that changed are drawn again.
     kept_lines_section(&lib, &mut fonts);
+
+    // ---- 34. A table's column of numbers: its cells are right-aligned, and an
+    // edited cell keeps its right edge.
+    column_section(&lib, &mut fonts);
+}
+
+/// One Letter page with a ruled table of three rows: labels from x 80, and numbers
+/// (10 pt Helvetica, 5.56 pt a digit) that end at x 250.
+fn column_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let rows = [("Benign", "600", 500), ("Injection", "140", 480), ("Violation", "90", 460)];
+    let mut content = String::new();
+    for (label, number, y) in rows {
+        let x = 250.0 - 5.56 * number.len() as f32;
+        content += &format!("BT /F1 10 Tf 1 0 0 1 80 {y} Tm ({label}) Tj ET BT /F1 10 Tf 1 0 0 1 {x} {y} Tm ({number}) Tj ET 0.5 w 74 {} m 260 {} l S\n", y - 8, y - 8);
+    }
+    let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn column_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = column_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    let find = |text: &PageText, t: &str| text.paragraphs.iter().find(|p| p.text == t).unwrap_or_else(|| panic!("no cell {t:?}")).clone();
+    // Each cell is a paragraph of its own; the numbers share a right edge, the labels a left one.
+    for n in ["600", "140", "90"] {
+        assert_eq!(find(&before, n).align, Align::Right, "{n}");
+    }
+    for l in ["Benign", "Injection", "Violation"] {
+        assert_eq!(find(&before, l).align, Align::Left, "{l}");
+    }
+    let cell = find(&before, "90");
+    let right = cell.bounds.x + cell.bounds.width;
+
+    // The cell as the app edits it: its own width as the box, lines never wrapped.
+    let mut block = block_from(&cell, "1290");
+    block.width = Some(cell.bounds.width);
+    block.no_wrap = true;
+    block.origin = None;
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src).unwrap());
+    let edits = PageEdits { removed_objects: cell.object_indices.clone(), blocks: vec![block.clone()], ..Default::default() };
+    let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+    let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+    assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+    let after = extract::extract_page(&Doc::load(lib, saved.bytes).unwrap(), 0, fonts).unwrap();
+    let edited = find(&after, "1290");
+    // Twice as wide, and it grew to the left: the right edge is where it was.
+    assert!(edited.bounds.width > 1.8 * cell.bounds.width, "{:?}", edited.bounds);
+    assert!((edited.bounds.x + edited.bounds.width - right).abs() < 0.3, "{:?} vs {right}", edited.bounds);
+    assert_eq!(edited.align, Align::Right);
+
+    // The same block that wraps breaks the number over lines, as a paragraph would.
+    let scratch = Doc::new_empty(lib).unwrap();
+    let wrapped = TextBlock { no_wrap: false, ..block.clone() };
+    let mut w = Writer::new(&scratch, fonts);
+    let lines = |b: &TextBlock, w: &mut Writer| w.measure_lines(&b.text, &b.font, b.size, b.wrap_width(), 0.0, 1.0, &[]).unwrap().len();
+    assert_eq!(lines(&block, &mut w), 1);
+    assert!(lines(&wrapped, &mut w) > 1);
 }
 
 const KEPT_LINES: [&str; 4] = ["Alpha beta gamma delta", "epsilon zeta eta theta", "iota kappa lambda mu", "nu xi omicron pi"];
@@ -1136,6 +1210,7 @@ fn block_from(p: &Paragraph, text: &str) -> TextBlock {
         source: None,
         math: Vec::new(),
         origin: None,
+        no_wrap: false,
     };
     b.origin = Some(Origin {
         text: p.text.clone(),
