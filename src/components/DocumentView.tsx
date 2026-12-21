@@ -8,7 +8,6 @@ import {
   findLinkForBlock,
   linkUpdates,
   normalizeText,
-  paragraphWidth,
   roomBelow,
   roomBelowBox,
   splitLink,
@@ -16,7 +15,8 @@ import {
 import { lineRoom, widthFix } from "../lib/guard";
 import { movedText, withMove } from "../lib/moves";
 import { pushDown } from "../lib/push";
-import { loadPageText } from "../lib/pageText";
+import { loadPageText, shownPageText } from "../lib/pageText";
+import { newBlockId, paragraphDraft, sharing, takeParagraph } from "../lib/paragraphs";
 import { type ZoomPref, zoomFor } from "../lib/prefs";
 import {
   annotBounds,
@@ -92,8 +92,6 @@ interface Found extends FindResult {
   searching: boolean;
 }
 const NOTHING_FOUND: Found = { hits: [], capped: false, searching: false };
-let blockCounter = 0;
-const newBlockId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${++blockCounter}`;
 
 export interface DocumentViewProps extends HistoryProps {
   pages: PageItem[];
@@ -342,37 +340,11 @@ export function DocumentView(props: DocumentViewProps) {
   latest.current = { pages, links };
 
   const setPageEdits = (pageId: string, edits: PageEdits) => props.onChangeEdits([{ id: pageId, edits }]);
+  /** A page's text as it is shown, when it has been loaded. */
+  const shownText = (page: PageItem) => shownPageText(page.docId, page.pageIndex, page.edits);
 
   // ---------- inline editing ----------
 
-  /** The text box a paragraph from the file becomes as it is typed into. */
-  const paragraphDraft = (p: Paragraph, id = newBlockId("para")): TextBlock => {
-    // A line of a right-aligned or centred column (a table's numbers) keeps that
-    // edge: its own width is the box it is aligned in, and it never wraps.
-    const anchored = !p.wrap && (p.align === "right" || p.align === "center");
-    const start = {
-      x: round2(p.bounds.x),
-      baseline: round2(p.firstBaseline),
-      width: p.wrap ? paragraphWidth(p) : anchored ? round2(p.bounds.width) : null,
-      text: p.text,
-      font: p.font,
-      size: round2(p.size),
-      color: p.color,
-      lineHeight: round2(p.lineHeight),
-      align: p.align,
-      indent: round2(p.indent ?? 0),
-      hScale: p.hScale ?? 1,
-    };
-    return {
-      id,
-      ...start,
-      // Keep the file's own font while it has the characters typed.
-      ...(p.sourceObject != null ? { source: { object: p.sourceObject, font: p.font } } : {}),
-      // And the lines the edit leaves alone, as the file drew them.
-      ...(p.lines?.length ? { origin: { ...start, lines: p.lines } } : {}),
-      ...(anchored ? { noWrap: true } : {}),
-    };
-  };
   /** Whether a paragraph's draft differs from the paragraph: its text, or a
    *  style or position the text callout changed. */
   const draftChanged = (d: TextBlock, p: Paragraph) => {
@@ -575,11 +547,8 @@ export function DocumentView(props: DocumentViewProps) {
     const empty = d.text.trim() === "";
     if (paragraph) {
       if (!draftChanged(d, paragraph)) return; // unchanged: keep the original text
-      setPageEdits(pageId, {
-        ...edits,
-        removedObjects: [...edits.removedObjects, ...paragraph.objectIndices],
-        blocks: empty ? edits.blocks : [...edits.blocks, d],
-      });
+      // The other cells of a table row the file drew as one object stay as blocks.
+      setPageEdits(pageId, takeParagraph(edits, paragraph, shownText(page), empty ? null : d));
       setSel(empty ? null : { pageId, sel: { kind: "block", id: d.id } });
       // A highlight stays where it was drawn, not with the rewritten text.
       if (overlapsMarkup(paragraph.bounds, edits, cachedPageAnnots(page.docId, page.pageIndex)?.annots)) {
@@ -697,7 +666,7 @@ export function DocumentView(props: DocumentViewProps) {
         setPageEdits(page.id, { ...edits, blocks: edits.blocks.filter((b) => b.id !== s.id) });
       }
     } else if (s.kind === "para") {
-      setPageEdits(page.id, { ...edits, removedObjects: [...edits.removedObjects, ...s.para.objectIndices] });
+      setPageEdits(page.id, takeParagraph(edits, s.para, shownText(page), null));
     } else if (s.kind === "equation") {
       setPageEdits(page.id, { ...edits, equations: (edits.equations ?? []).filter((q) => q.id !== s.id) });
     } else if (s.kind === "fileEquation") {
@@ -1248,9 +1217,20 @@ export function DocumentView(props: DocumentViewProps) {
       const moved = { ...eq, x: round2(eq.x + dx), y: round2(eq.y + dy) };
       setPageEdits(pageId, { ...page.edits, equations: (page.edits.equations ?? []).map((q) => (q.id === eq.id ? moved : q)) });
     },
-    moveObjects(pageId: string, indices: number[], dx: number, dy: number) {
+    moveObjects(pageId: string, indices: number[], dx: number, dy: number, para?: Paragraph) {
       const page = pageById(pageId);
-      if (page) setPageEdits(pageId, withMove(page.edits, indices, dx, dy));
+      if (!page) return;
+      const text = para && shownText(page);
+      if (para && text && sharing(para, text, page.edits).length > 0) {
+        // One cell of a row the file drew as one object: moving the object would
+        // move the row, so the cell is drawn again where it goes, and the others
+        // where they are.
+        const d = paragraphDraft(para);
+        const moved = { ...d, x: round2(d.x + dx), baseline: round2(d.baseline + dy) };
+        setPageEdits(pageId, takeParagraph(page.edits, para, text, moved));
+        return;
+      }
+      setPageEdits(pageId, withMove(page.edits, indices, dx, dy));
     },
     moveBlock(pageId: string, b: TextBlock, dx: number, dy: number) {
       updateBlock(pageId, { ...b, x: round2(b.x + dx), baseline: round2(b.baseline + dy) });
@@ -1374,7 +1354,7 @@ export function DocumentView(props: DocumentViewProps) {
       editBlock: (a, b) => handlers.current.editBlock(a, b),
       clickEmpty: (a, b) => handlers.current.clickEmpty(a, b),
       moveBlock: (a, b, c, d) => handlers.current.moveBlock(a, b, c, d),
-      moveObjects: (a, b, c, d) => handlers.current.moveObjects(a, b, c, d),
+      moveObjects: (a, b, c, d, e) => handlers.current.moveObjects(a, b, c, d, e),
       changeDraft: (d) => handlers.current.changeDraft(d),
       finishEditing: (c) => handlers.current.finishEditing(c),
       fitDraft: () => handlers.current.fitDraft(),

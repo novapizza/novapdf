@@ -481,7 +481,7 @@ mod kept_lines {
     }
 
     #[test]
-    fn unchanged_characters_are_themselves_and_typed_ones_go_with_the_one_before() {
+    fn unchanged_characters_are_themselves_and_typed_ones_go_with_the_one_before_or_what_they_replace() {
         // Nothing changed.
         assert_eq!(styled_as("abc", "abc"), "abc");
         // Typed in the middle: like the character before.
@@ -492,15 +492,23 @@ mod kept_lines {
         assert_eq!(styled_as("abc", "abcXY"), "abccc");
         // Cut.
         assert_eq!(styled_as("abcdef", "abef"), "abef");
-        // Two changes apart: what is between them is still itself.
-        assert_eq!(styled_as("one two three", "onX two thrXe"), "onn two thrre");
-        // A word swapped for another: the letters they share stay, the rest follow.
-        // Typed at a word's start, they go with what follows: the word keeps its look.
-        assert_eq!(styled_as("a red b", "a blue b"), "a eeee b");
+        // Two changes apart, each typed over a letter: each stands for the one it
+        // replaced, and what is between them is still itself.
+        assert_eq!(styled_as("one two three", "onX two thrXe"), "one two three");
+        // A word swapped for another: the letters they share stay, the rest stand for
+        // the ones cut where they were typed.
+        assert_eq!(styled_as("a red b", "a blue b"), "a rrre b");
+        // A superscript typed over ("Author²," to "Author³,") is still the superscript.
+        assert_eq!(styled_as("Author2, and", "Author3, and"), "Author2, and");
+        // One for one, the last cut one for any more; fewer take the first ones.
+        assert_eq!(styled_as("x ABC y", "x 12345 y"), "x ABCCC y");
+        assert_eq!(styled_as("x ABC y", "x 1 y"), "x A y");
+        // A space cut with a word is not what the word typed in its place stands for.
+        assert_eq!(styled_as("ab cd", "abX"), "abc");
         // A word typed after a space takes the look of the text after it.
         assert_eq!(styled_as("ab cd", "ab XY cd"), "ab ccccd");
-        // Everything new.
-        assert_eq!(styled_as("abc", "XYZ"), "...");
+        // Everything typed over: it stands for what it replaced.
+        assert_eq!(styled_as("abc", "XYZ"), "abc");
         assert_eq!(styled_as("abc", ""), "");
     }
 
@@ -508,13 +516,14 @@ mod kept_lines {
     fn texts_too_long_to_match_count_as_typed_between_their_common_ends() {
         let old: Vec<char> = "a".repeat(3000).chars().collect();
         let new: Vec<char> = "b".repeat(3000).chars().collect();
-        // 9 million cells: not matched; with a common start, all like its last character.
+        // 9 million cells: not matched; everything after the common start stands for
+        // the character it is in place of.
         let mut o = vec!['x'];
         o.extend(&old);
         let mut n = vec!['x'];
         n.extend(&new);
         let is = old_chars(&o, &n, 1, 0);
-        assert!(is.iter().all(|k| *k == Some(0)));
+        assert!(is.iter().enumerate().all(|(k, i)| *i == Some(k)));
         // Within the limit, repeated characters match in order.
         let is = old_chars(&['a', 'a', 'a'], &['a', 'a'], 0, 0);
         assert_eq!(is, [Some(0), Some(1)]);

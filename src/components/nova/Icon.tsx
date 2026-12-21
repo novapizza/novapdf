@@ -2,7 +2,7 @@ import type { ComponentType, CSSProperties, ReactNode, SVGProps } from "react";
 import {
   AlignCenter, AlignJustify, AlignLeft, AlignRight, ArrowRight, Bold, BookOpen, Bookmark, Check, ChevronDown, ChevronLeft,
   ChevronRight, ChevronUp, CircleAlert, CircleCheck, Clock, Command, Copy, CornerDownLeft, Download, Ellipsis, Eraser,
-  ExternalLink, Eye, EyeOff, File, FileInput, FilePlus, FileText, FileX, Folder, FolderOpen, Hand, Highlighter, ImageUp, Info, Italic,
+  ExternalLink, Eye, EyeOff, File, FileInput, FilePlus, FileText, FileX, Folder, FolderOpen, GripVertical, Hand, Highlighter, ImageUp, Info, Italic,
   Keyboard, ListChevronsUpDown, Minimize2, Printer, ListIndentIncrease, TextWrap, UnfoldHorizontal, LayoutGrid, Link, ListClock, ListTree, ListX, LoaderCircle, Lock, Merge, MessageSquare, MessageSquareText, Minus,
   MousePointer2,
   Move, MoveHorizontal, Palette, PanelLeft, PenLine, Pipette, Plus, Redo2, RotateCcw, RotateCcwSquare,
@@ -85,6 +85,8 @@ const ICONS = {
   draw: PenLine,
   select: MousePointer2,
   move: Move,
+  /** The handle that moves a paragraph, picture or equation of the file. */
+  grip: GripVertical,
   text_box: Type,
   text_cursor: TextCursor,
   read: BookOpen,

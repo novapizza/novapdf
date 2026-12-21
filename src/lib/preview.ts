@@ -5,7 +5,8 @@
 // draft is shows under the typing box.
 
 import { estimateBlockBox } from "./fontCss";
-import type { PageEdits, Paragraph, Rect, TextBlock } from "./types";
+import { takeParagraph } from "./paragraphs";
+import type { PageEdits, PageText, Paragraph, Rect, TextBlock } from "./types";
 
 /** What is being typed: the draft, the paragraph of the file it replaces (if any),
  *  and whether it is a text box that is not on the page yet. */
@@ -24,14 +25,14 @@ export function wantsPreview(e: Draft): boolean {
 }
 
 /** The page's edits with the draft as if typing had just finished: a paragraph's
- *  objects removed and its block added, a new text box added, a text box that was
+ *  objects removed and its block added (with the other paragraphs of `text`, the page
+ *  as shown, that drew with them kept), a new text box added, a text box that was
  *  there replaced. Null for a draft with no text: there is nothing to show. */
-export function withDraft(edits: PageEdits, e: Draft): PageEdits | null {
+export function withDraft(edits: PageEdits, e: Draft, text?: PageText | null): PageEdits | null {
   const d = e.draft;
   if (d.text.trim() === "") return null;
-  if (e.paragraph) {
-    return { ...edits, removedObjects: [...edits.removedObjects, ...e.paragraph.objectIndices], blocks: [...edits.blocks, d] };
-  }
+  // The paragraphs kept get ids of their own, the same on every call.
+  if (e.paragraph) return takeParagraph(edits, e.paragraph, text ?? undefined, d, (q) => `kept-${q.id}`);
   if (e.isNew) return { ...edits, blocks: [...edits.blocks, d] };
   return { ...edits, blocks: edits.blocks.map((b) => (b.id === d.id ? d : b)) };
 }

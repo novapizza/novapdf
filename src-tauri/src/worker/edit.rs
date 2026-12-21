@@ -303,9 +303,12 @@ const MAX_MATCH_CELLS: usize = 4_000_000;
 /// For each character of `new`, the character of `old` it is: the two texts matched
 /// by their longest common subsequence, between what they start with (`same`
 /// characters) and end with (`tail`) in common. A character that is in `new` only
-/// was typed in: it goes with the one before it, so it is drawn like the text it
-/// was typed after; typed at the start of a word (after a space, or at the very
-/// start) it goes with what follows, so a word typed over another keeps its look.
+/// was typed in. Typed where characters of `old` were cut, it stands for them, one
+/// for one (the last for any more), so a superscript "2" typed over as "3" is still
+/// a superscript, and a word typed over a bold one is bold. Typed where nothing was
+/// cut, it goes with the one before it, so it is drawn like the text it was typed
+/// after; typed at the start of a word (after a space, or at the very start) it goes
+/// with what follows.
 pub(super) fn old_chars(old: &[char], new: &[char], same: usize, tail: usize) -> Vec<Option<usize>> {
     let (a, b) = (&old[same..old.len() - tail], &new[same..new.len() - tail]);
     let mut is: Vec<Option<usize>> = (0..same).map(Some).collect();
@@ -344,9 +347,20 @@ pub(super) fn old_chars(old: &[char], new: &[char], same: usize, tail: usize) ->
         let end = (k..is.len()).find(|&e| is[e].is_some()).unwrap_or(is.len());
         let before = k.checked_sub(1).and_then(|p| is[p]);
         let after = is.get(end).copied().flatten();
-        let starts_word = k == 0 || new[k - 1].is_whitespace();
-        let like = if starts_word { after.or(before) } else { before.or(after) };
-        is[k..end].fill(like);
+        // The characters of `old` cut where these were typed: between the ones
+        // before and after them. Spaces only when nothing else was cut.
+        let cut: Vec<usize> = (before.map_or(0, |b| b + 1)..after.unwrap_or(old.len())).collect();
+        let marks: Vec<usize> = cut.iter().copied().filter(|&c| !old[c].is_whitespace()).collect();
+        let cut = if marks.is_empty() { cut } else { marks };
+        if let Some(&last) = cut.last() {
+            for (t, slot) in is[k..end].iter_mut().enumerate() {
+                *slot = Some(cut.get(t).copied().unwrap_or(last));
+            }
+        } else {
+            let starts_word = k == 0 || new[k - 1].is_whitespace();
+            let like = if starts_word { after.or(before) } else { before.or(after) };
+            is[k..end].fill(like);
+        }
         k = end;
     }
     is
@@ -854,6 +868,17 @@ impl<'a, 'l> Writer<'a, 'l> {
     pub fn plan_with(&mut self, page: &Page, edits: &PageEdits, keep_lines: bool) -> Result<EditPlan, String> {
         edits.validate()?;
         let removed: HashSet<u32> = edits.removed_objects.iter().copied().collect();
+        // An object two blocks came from (a table row Word wrote as one object, cut
+        // into cells) draws text of both: kept for one, it would draw the other's
+        // old text too, so each is drawn whole.
+        let mut named: HashMap<u32, usize> = HashMap::new();
+        for o in edits.blocks.iter().filter_map(|b| b.origin.as_ref()) {
+            let own: HashSet<u32> = o.lines.iter().flat_map(|l| l.objects.iter().copied()).collect();
+            for i in own {
+                *named.entry(i).or_default() += 1;
+            }
+        }
+        let shared: HashSet<u32> = named.into_iter().filter(|&(_, n)| n > 1).map(|(i, _)| i).collect();
         let mut plan = EditPlan { keep: HashMap::new(), blocks: Vec::with_capacity(edits.blocks.len()) };
         for bl in &edits.blocks {
             let typed = bl.text.replace("\r\n", "\n").replace('\r', "\n");
@@ -862,7 +887,7 @@ impl<'a, 'l> Writer<'a, 'l> {
             let from = bl.origin.as_ref().and_then(|o| {
                 let by = moved_only(bl, o)?;
                 let split = split_at_change(o, &typed)?;
-                self.lines_can_stay(page, o, &removed, &plan.keep).then_some((o, by, split))
+                self.lines_can_stay(page, o, &removed, &shared, &plan.keep).then_some((o, by, split))
             });
             let Some((o, (tx, ty), split)) = from else {
                 let set = Inline::new(&typed, math(), bl.size);
@@ -1230,8 +1255,8 @@ impl<'a, 'l> Writer<'a, 'l> {
 
     /// Whether the lines of `o` can stand for lines of a block: each object of them
     /// is a text object of the page that the edits remove, and is in no other line
-    /// or block.
-    fn lines_can_stay(&self, page: &Page, o: &Origin, removed: &HashSet<u32>, kept: &HashMap<u32, (f32, f32)>) -> bool {
+    /// or block (`shared`: the objects more than one block came from).
+    fn lines_can_stay(&self, page: &Page, o: &Origin, removed: &HashSet<u32>, shared: &HashSet<u32>, kept: &HashMap<u32, (f32, f32)>) -> bool {
         let b = self.doc.lib.b();
         let count = page.object_count().max(0) as u32;
         let mut seen = HashSet::new();
@@ -1239,6 +1264,7 @@ impl<'a, 'l> Writer<'a, 'l> {
             && o.lines.iter().flat_map(|l| &l.objects).all(|&i| {
                 i < count
                     && removed.contains(&i)
+                    && !shared.contains(&i)
                     && !kept.contains_key(&i)
                     && seen.insert(i)
                     && unsafe { b.FPDFPageObj_GetType(page.object(i as i32)) } == FPDF_PAGEOBJ_TEXT

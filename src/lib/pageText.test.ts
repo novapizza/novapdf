@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { loadPageText } from "./pageText";
+import { loadPageText, shownPageText } from "./pageText";
 import { tauriMock } from "../test/tauri";
-import { pageText } from "../test/fixtures";
+import { pageText, paragraph } from "../test/fixtures";
+import { EMPTY_EDITS } from "./types";
 
 // The cache is module state, so each test uses its own doc ids.
 
@@ -29,6 +30,28 @@ describe("loadPageText", () => {
     fail = false;
     await expect(loadPageText(200, 0)).resolves.toEqual(pageText());
     expect(tauriMock.calls("extract_page")).toHaveLength(2);
+  });
+
+  it("serves a page that has arrived as it is shown, without asking for it", async () => {
+    const p = paragraph(1, { objectIndices: [10], bounds: { x: 72, y: 90, width: 100, height: 10 } });
+    tauriMock.handle("extract_page", () => pageText({ paragraphs: [p] }));
+    expect(shownPageText(400, 0, EMPTY_EDITS)).toBeUndefined();
+    const loading = loadPageText(400, 0);
+    expect(shownPageText(400, 0, EMPTY_EDITS)).toBeUndefined();
+    await loading;
+    expect(shownPageText(400, 0, EMPTY_EDITS)?.paragraphs[0].bounds.x).toBe(72);
+    // What a move moved is where it went.
+    const moved = { ...EMPTY_EDITS, movedObjects: [{ indices: [10], dx: 5, dy: 0 }] };
+    expect(shownPageText(400, 0, moved)?.paragraphs[0].bounds.x).toBe(77);
+    expect(tauriMock.calls("extract_page")).toHaveLength(1);
+  });
+
+  it("forgets the text of pages it evicts", async () => {
+    tauriMock.handle("extract_page", () => pageText());
+    await loadPageText(500, 0);
+    expect(shownPageText(500, 0, EMPTY_EDITS)).toBeDefined();
+    for (let i = 1; i <= 500; i++) loadPageText(500, i);
+    expect(shownPageText(500, 0, EMPTY_EDITS)).toBeUndefined();
   });
 
   it("evicts the least recently used entry beyond 500 pages", async () => {

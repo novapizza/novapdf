@@ -1313,6 +1313,59 @@ describe("DocumentView: editing text", () => {
     expect(edits(0).blocks[0].text).toBe("First, and more");
   });
 
+  describe("a table row the file drew as one object", () => {
+    // Three cells, each a paragraph that draws with object 60.
+    const cell = (id: number, text: string, x: number) =>
+      paragraph(id, { objectIndices: [60], text, wrap: false, lineCount: 1, firstBaseline: 110, bounds: { x, y: 100, width: 40, height: 12 } });
+    const text = [pageText({ paragraphs: [cell(1, "Alpha", 80), cell(2, "Beta", 140), cell(3, "Gamma", 200)] })];
+    const overlay = (x: number) =>
+      [...surface(1).querySelectorAll<HTMLElement>(".ov-para")].find((o) => Math.abs(parseFloat(o.style.left) - x * (parseFloat(surface(1).style.width) / 612)) < 1)!;
+
+    it("typing into one cell keeps the others, as blocks of their own", async () => {
+      const { edits } = setup({ text, pages: 1 });
+      await paraOverlay(1);
+      fireEvent.click(overlay(140));
+      fireEvent.change(editor(), { target: { value: "Delta" } });
+      fireEvent.blur(editor());
+      expect(edits(0).removedObjects).toEqual([60]);
+      expect(edits(0).blocks.map((b) => [b.text, b.x])).toEqual([
+        ["Delta", 140],
+        ["Alpha", 80],
+        ["Gamma", 200],
+      ]);
+    });
+
+    it("deleting one cell keeps the others", async () => {
+      const { edits } = setup({ text, pages: 1 });
+      await paraOverlay(1);
+      fireEvent.click(overlay(80));
+      fireEvent.blur(editor()); // unchanged: it stays picked
+      press({ key: "Delete" });
+      expect(edits(0).removedObjects).toEqual([60]);
+      expect(edits(0).blocks.map((b) => b.text)).toEqual(["Beta", "Gamma"]);
+    });
+
+    it("moving one cell by its handle draws it again where it goes, and the others where they are", async () => {
+      const { edits } = setup({ text, pages: 1 });
+      await paraOverlay(1);
+      const scale = parseFloat(surface(1).style.width) / 612;
+      const at = (x: number, y: number) => ({ clientX: x * scale, clientY: y * scale });
+      const handle = () => surface(1).querySelector<HTMLElement>(".move-handle")!;
+      fireEvent.pointerMove(surface(1), at(150, 106));
+      // 40 pt down, Alt held so it does not snap.
+      fireEvent.pointerDown(handle(), { button: 0, ...at(130, 106), pointerId: 1 });
+      fireEvent.pointerMove(handle(), { ...at(130, 146), pointerId: 1, altKey: true });
+      fireEvent.pointerUp(handle(), { pointerId: 1, altKey: true });
+      expect(edits(0).movedObjects).toBeUndefined();
+      expect(edits(0).removedObjects).toEqual([60]);
+      expect(edits(0).blocks.map((b) => [b.text, b.x, b.baseline])).toEqual([
+        ["Beta", 140, expect.closeTo(150, 0)],
+        ["Alpha", 80, 110],
+        ["Gamma", 200, 110],
+      ]);
+    });
+  });
+
   it("says when there is nothing below to move, or no room on the page for it", async () => {
     // The default paragraph is the last thing on its page.
     setup({ layoutLines: () => 20 });

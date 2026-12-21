@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { block, paragraph } from "../test/fixtures";
+import { block, pageText, paragraph } from "../test/fixtures";
 import { previewRegion, wantsPreview, withDraft } from "./preview";
 import { EMPTY_EDITS } from "./types";
 
@@ -27,6 +27,16 @@ describe("withDraft", () => {
     const out = withDraft(edits, { draft: d, paragraph: paragraph(3, { objectIndices: [30, 31] }), isNew: true })!;
     expect(out.removedObjects).toEqual([1, 30, 31]);
     expect(out.blocks.map((b) => b.id)).toEqual(["a", "b", "d"]);
+  });
+
+  it("keeps the other cells of a row the file drew as one object, with the same ids each time", () => {
+    const row = [paragraph(1, { objectIndices: [60], text: "Alpha" }), paragraph(2, { objectIndices: [60], text: "Beta" })];
+    const e = { draft: block("d", { text: "Delta" }), paragraph: row[1], isNew: true };
+    const text = pageText({ paragraphs: row });
+    const out = withDraft(edits, e, text)!;
+    expect(out.removedObjects).toEqual([1, 60]);
+    expect(out.blocks.map((b) => [b.id, b.text])).toEqual([["a", "Hello"], ["b", "Hello"], ["d", "Delta"], ["kept-1", "Alpha"]]);
+    expect(withDraft(edits, e, text)).toEqual(out);
   });
 
   it("adds a new text box, and replaces one that was there", () => {

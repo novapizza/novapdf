@@ -1091,6 +1091,71 @@ not really".to_vec();
     // ---- 35. A line in several styles keeps them through an edit: each part is
     // drawn as the run it came from, and typed text takes the style beside it.
     styled_runs_section(&lib, &mut fonts);
+
+    // ---- 36. A table row Word wrote as one text object: cut at its column borders
+    // into a paragraph per cell, and one cell edited with the others kept.
+    row_object_section(&lib, &mut fonts);
+}
+
+/// One Letter page with a table row drawn as Word draws it: the three cells in one
+/// `TJ` (10 pt Helvetica from x 80, baseline at y 500), spaced apart to their
+/// columns, and the column borders as thin filled rectangles, one per cell side.
+fn row_object_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    // "Alpha" ends at 105.6, "Beta" is 135.6 to 156.2, "Gamma" starts at 186.2.
+    let content = "BT /F1 10 Tf 1 0 0 1 80 500 Tm [(Alpha) -3000 (Beta) -3000 (Gamma)] TJ ET \
+                   74 488 0.5 26 re f 120 488 0.5 26 re f 120.4 488 0.5 26 re f 171 488 0.5 26 re f 240 488 0.5 26 re f";
+    let content = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn row_object_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = row_object_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    let texts: Vec<&str> = before.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts, ["Alpha", "Beta", "Gamma"], "a paragraph per cell");
+    let object = before.paragraphs[0].object_indices.clone();
+    assert!(before.paragraphs.iter().all(|p| p.object_indices == object), "each draws with the row's object");
+    // Each cell starts where its text does.
+    let xs: Vec<f32> = before.paragraphs.iter().map(|p| p.bounds.x).collect();
+    for (x, want) in xs.iter().zip([80.0, 135.6, 186.2]) {
+        assert!((x - want).abs() < 1.0, "{xs:?}");
+    }
+
+    // Typing into "Beta" takes the row's object: the app keeps the other cells as
+    // blocks, unchanged. Unchanged, the first could keep the object as it is, and
+    // with it the old "Beta"; an object two blocks came from is drawn again.
+    let mut blocks: Vec<TextBlock> = before.paragraphs.iter().map(|p| block_from(p, &p.text)).collect();
+    blocks[1].text = "Delta".into();
+    for (k, b) in blocks.iter_mut().enumerate() {
+        b.id = format!("cell{k}");
+    }
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src).unwrap());
+    let edits = PageEdits { removed_objects: object, blocks, ..Default::default() };
+    let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+    let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+    assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+    let after = extract::extract_page(&Doc::load(lib, saved.bytes).unwrap(), 0, fonts).unwrap();
+    let texts: Vec<&str> = after.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts, ["Alpha", "Delta", "Gamma"]);
+    for (p, want) in after.paragraphs.iter().zip(&xs) {
+        assert!((p.bounds.x - want).abs() < 1.0, "{} moved: {:?} from {want}", p.text, p.bounds);
+    }
 }
 
 /// One Letter page with one line, baseline at y 500: "Author" with a subscript "1"
@@ -1190,6 +1255,12 @@ fn styled_runs_section(lib: &Lib, fonts: &mut Fonts) {
     assert_eq!((colour, &font), ([0.0; 3], &plain));
     // The saved line can be edited again: it lists the same kinds of runs.
     assert_eq!(text.paragraphs[0].lines[0].runs.len(), 5);
+
+    // The subscript typed over ("1" to "2"): what is typed in its place is the
+    // subscript still, not text on the line.
+    let (content, _) = save(cell("Author2, Fellow and bold red end"), fonts);
+    let (_, x, y, font, size) = written_run(&content, "2");
+    assert!(x > x0 + 30.0 && (y - 497.0).abs() < 0.01 && size == 8.0 && font == plain, "{:?}", (x, y, &font, size));
 
     // The block restyled in the app (another size): one style for all of it.
     let mut larger = cell(typed);

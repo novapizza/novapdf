@@ -4,7 +4,7 @@ import { errorMessage } from "../lib/api";
 import { cssFamily, estimateBlockBox } from "../lib/fontCss";
 import { fontNotice, widthFix } from "../lib/guard";
 import { type SnapTarget, movedText, snapMove } from "../lib/moves";
-import { loadPageText } from "../lib/pageText";
+import { loadPageText, shownPageText } from "../lib/pageText";
 import { previewRegion, wantsPreview, withDraft } from "../lib/preview";
 import type { RenderRequest } from "../lib/api";
 import { cached, requestRender } from "../lib/renderCache";
@@ -89,8 +89,9 @@ export interface SurfaceActions {
   /** Opens the equation editor on an equation. */
   editEquation(pageId: string, target: { kind: "new"; eq: Equation } | { kind: "file"; eq: EquationInfo }): void;
   moveEquation(pageId: string, eq: Equation, dx: number, dy: number): void;
-  /** Moves objects of the file (a paragraph's, a picture, an equation's) as they are. */
-  moveObjects(pageId: string, indices: number[], dx: number, dy: number): void;
+  /** Moves objects of the file (a paragraph's, a picture, an equation's) as they are.
+   *  `para`: the paragraph they draw, when it is one. */
+  moveObjects(pageId: string, indices: number[], dx: number, dy: number, para?: Paragraph): void;
   /** A form field was filled in: the page's new edits. Changes with the same
    *  `merge` key are one undo step. */
   fillField(pageId: string, edits: PageEdits, merge: string): void;
@@ -218,7 +219,8 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   // (a paragraph whose parts keep their styles, mathematics, a font that could not
   // be kept), the page is rendered with the draft on it once typing rests, and the
   // part where the draft is shows under the typing box.
-  const drafted = p.editing && rotation === 0 && wantsPreview(p.editing) ? withDraft(edits, p.editing) : null;
+  const drafted =
+    p.editing && rotation === 0 && wantsPreview(p.editing) ? withDraft(edits, p.editing, shownPageText(page.docId, page.pageIndex, edits)) : null;
   const draftKey = drafted ? JSON.stringify(viewEdits(drafted)) : null;
   const [preview, setPreview] = useState<{ key: string; url: string } | null>(null);
   useEffect(() => {
@@ -304,7 +306,7 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   const pickedImage = sel?.kind === "image" ? sel.image.objectIndex : null;
   const movables = useMemo<Movable[]>(
     () => [
-      ...paragraphs.map((x) => ({ key: `p${x.id}`, indices: x.objectIndices, bounds: x.bounds, baseline: x.firstBaseline, hover: true })),
+      ...paragraphs.map((x) => ({ key: `p${x.id}`, indices: x.objectIndices, bounds: x.bounds, baseline: x.firstBaseline, hover: true, para: x })),
       ...fileEquations.map((eq) => ({ key: `e${eq.objectIndices[0]}`, indices: eq.objectIndices, bounds: eq.bounds, hover: true })),
       ...loose.map((l) => ({
         key: `l${l.objectIndex}`,
@@ -353,14 +355,15 @@ export const PageSurface = memo(function PageSurface(p: Props) {
           ? (e) => {
               const pt = toPage(e);
               // The handle sits left of the box: the way to it is part of the target.
-              const reach = (HANDLE_PX + 4) / scale;
+              const reach = (HANDLE_W + 5) / scale;
+              const tall = HANDLE_LINE / scale;
               const hit = movables.find(
                 (m) =>
                   m.hover &&
                   pt.x >= m.bounds.x - reach &&
                   pt.x <= m.bounds.x + m.bounds.width &&
                   pt.y >= m.bounds.y &&
-                  pt.y <= m.bounds.y + Math.max(m.bounds.height, reach),
+                  pt.y <= m.bounds.y + Math.max(m.bounds.height, tall),
               );
               if ((hit?.key ?? null) !== hover) setHover(hit?.key ?? null);
             }
@@ -617,14 +620,18 @@ export const PageSurface = memo(function PageSurface(p: Props) {
         <>
           <button
             type="button"
-            className={`move-handle absolute z-[6] grid place-items-center rounded bg-accent text-white pointer-events-auto touch-none ${
-              objDrag ? "cursor-grabbing" : "cursor-grab"
+            // A slim grip beside the first line: quiet on the page, the accent's
+            // colour under the pointer and while it is held.
+            className={`move-handle absolute z-[6] grid place-items-center rounded-full pointer-events-auto touch-none shadow-sm ring-1 transition-[background-color,color,transform,box-shadow] duration-150 ${
+              objDrag
+                ? "cursor-grabbing bg-accent text-white ring-accent scale-110 shadow-md"
+                : "cursor-grab bg-elevated text-fg-tertiary ring-line hover:bg-accent hover:text-white hover:ring-accent"
             }`}
             style={{
-              width: HANDLE_PX,
-              height: HANDLE_PX,
-              left: Math.max(0, (moveTarget.bounds.x + (snap?.dx ?? 0)) * scale - HANDLE_PX - 2),
-              top: (moveTarget.bounds.y + (snap?.dy ?? 0)) * scale,
+              width: HANDLE_W,
+              height: HANDLE_H,
+              left: Math.max(0, (moveTarget.bounds.x + (snap?.dx ?? 0)) * scale - HANDLE_W - 3),
+              top: (moveTarget.bounds.y + (snap?.dy ?? 0)) * scale + Math.max(0, (Math.min(moveTarget.bounds.height * scale, HANDLE_LINE) - HANDLE_H) / 2),
             }}
             aria-label="Move"
             data-tip="Drag to move (Shift: straight, Alt: no snapping)"
@@ -642,12 +649,12 @@ export const PageSurface = memo(function PageSurface(p: Props) {
               const to = snapOf({ ...objDrag, straight: e.shiftKey, free: e.altKey });
               setObjDrag(null);
               // Less than half a point is a click on the handle, not a move.
-              if (Math.hypot(to.dx, to.dy) >= 0.5) actions.moveObjects(page.id, objDrag.target.indices, to.dx, to.dy);
+              if (Math.hypot(to.dx, to.dy) >= 0.5) actions.moveObjects(page.id, objDrag.target.indices, to.dx, to.dy, objDrag.target.para);
             }}
             onPointerCancel={() => setObjDrag(null)}
             onClick={(e) => e.stopPropagation()}
           >
-            <Icon name="move" className="text-[12px]" />
+            <Icon name="grip" className="text-[14px]" />
           </button>
           {objDrag && snap && (
             <>
@@ -907,6 +914,8 @@ interface Movable extends SnapTarget {
   indices: number[];
   /** Offered when the pointer is over it (a picture is offered when it is picked). */
   hover: boolean;
+  /** The paragraph it is, when it is one. */
+  para?: Paragraph;
 }
 
 /** A drag of the move handle: screen px from where it started, and the keys held. */
@@ -921,7 +930,11 @@ interface ObjDrag {
 }
 
 /** Side of the move handle, and how near a drag snaps, in screen px. */
-const HANDLE_PX = 18;
+/** The move handle: a pill as tall as a line of text, centred on the first line
+ *  (`HANDLE_LINE` px tall at most). */
+const HANDLE_W = 14;
+const HANDLE_H = 22;
+const HANDLE_LINE = 28;
 const SNAP_PX = 6;
 
 /** Extra room at the typing box's right for the caret, in screen px. */
