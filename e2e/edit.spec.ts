@@ -1,7 +1,8 @@
 // Editing round trips: edit in the app, save a real PDF, open it in a fresh app
 // instance and check what PDFium reads back.
 import type { Page } from "@playwright/test";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { inflateSync } from "node:zlib";
 import { basename, dirname, join } from "node:path";
 import { FIXTURES, WORK_DIR } from "./paths";
 import { type App, docBar, docTab, expect, launchApp, pageCards, pageField, pickTool, showView, test, toast, unsavedDot } from "./app";
@@ -120,6 +121,66 @@ test.describe("text editing", () => {
       expect(after).toContain("Edited by the end-to-end test.");
       expect(after).toContain(SAMPLE.heading);
       expect(after.join("\n")).not.toContain("survey team");
+    });
+  });
+});
+
+/** Everything a saved PDF's streams hold, unpacked where they are compressed: the
+ *  page content among it, to look for operators in. */
+function streamsOf(file: string): string {
+  const pdf = readFileSync(file);
+  let out = "";
+  let at = 0;
+  for (;;) {
+    const start = pdf.indexOf("stream", at);
+    if (start < 0) break;
+    const end = pdf.indexOf("endstream", start);
+    if (end < 0) break;
+    let from = start + 6;
+    if (pdf[from] === 13) from++;
+    if (pdf[from] === 10) from++;
+    const body = pdf.subarray(from, end);
+    try {
+      out += inflateSync(body).toString("latin1");
+    } catch {
+      out += body.toString("latin1");
+    }
+    out += "\n";
+    at = end + 9;
+  }
+  return out;
+}
+
+test.describe("an edit keeps the lines it did not touch", () => {
+  const saved = outPath("kept-lines");
+  test.use({ appOptions: { grants: [FIXTURES.sample], saveTo: saved } });
+
+  test("a word changed in the last line: the lines above it are saved as the file wrote them", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.sample, 3);
+    await editParagraph(page, 1, "The survey team");
+    const edited = PARA1.replace("laboratory analysis", "lab work");
+    expect(edited).not.toBe(PARA1);
+    await inlineEditor(page).fill(edited);
+    const img = surface(page, 1).locator("img.page-image");
+    const oldSrc = await img.getAttribute("src");
+    await inlineEditor(page).press("Control+Enter");
+    await expect(img).not.toHaveAttribute("src", oldSrc!);
+    await saveAs(app, saved);
+
+    // The first two lines are still the file's own operators; the third was drawn again.
+    const content = streamsOf(saved);
+    const [one, two, three] = SAMPLE.para1 as string[];
+    expect(content).toContain(`(${one}) Tj`);
+    expect(content).toContain(`(${two}) Tj`);
+    expect(content).not.toContain(`(${three}) Tj`);
+
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 3);
+      const after = await paragraphTexts(fresh.page, 1);
+      // Kept lines and the new one still read as one paragraph.
+      expect(after).toContain(edited);
+      expect(after).toContain(SAMPLE.heading);
     });
   });
 });

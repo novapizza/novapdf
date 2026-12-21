@@ -88,6 +88,64 @@ pub struct TextBlock {
     /// in the text. A `$…$` whose LaTeX is not here is drawn as text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub math: Vec<InlineMath>,
+    /// The paragraph of the file this block replaces, as it was. While the block
+    /// still has that paragraph's place and style, the lines the edit left alone
+    /// are kept as the file drew them, and only the rest is drawn again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+}
+
+/// A paragraph of the file as a text block was made from it: its text and lines, and
+/// the place and style the block started with (what `Paragraph` gave, as the app
+/// rounded it).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Origin {
+    pub text: String,
+    pub lines: Vec<ParaLine>,
+    pub x: f32,
+    pub baseline: f32,
+    pub width: Option<f32>,
+    pub font: FontSpec,
+    pub size: f32,
+    pub color: [u8; 3],
+    pub line_height: f32,
+    #[serde(default)]
+    pub align: Align,
+    #[serde(default)]
+    pub indent: f32,
+    #[serde(default = "one")]
+    pub h_scale: f32,
+}
+
+/// One line of a paragraph of the file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParaLine {
+    /// Where the line starts in the paragraph's text, in characters (code points).
+    pub start: u32,
+    pub baseline: f32,
+    /// The text objects that draw it (indices on the original page).
+    pub objects: Vec<u32>,
+}
+
+/// Most lines of one paragraph listed.
+pub const MAX_PARA_LINES: usize = 5000;
+
+impl Origin {
+    pub fn validate(&self) -> Result<(), String> {
+        let bad = || Err("Text block has an invalid original paragraph".to_string());
+        if self.text.chars().count() > MAX_TEXT_CHARS || self.lines.len() > MAX_PARA_LINES {
+            return bad();
+        }
+        if self.lines.iter().map(|l| l.objects.len()).sum::<usize>() > MAX_INDEX_LIST {
+            return bad();
+        }
+        if self.lines.iter().any(|l| !coord_ok(l.baseline)) || !coord_ok(self.x) || !coord_ok(self.baseline) {
+            return bad();
+        }
+        validate_font(&self.font)
+    }
 }
 
 /// One `$…$` of a block's text, typeset: its LaTeX, its box and baseline (down from
@@ -490,6 +548,9 @@ pub struct Paragraph {
     /// set when the whole paragraph is in one font.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_object: Option<u32>,
+    /// Its lines, in order: an edit keeps the ones it leaves alone (`TextBlock.origin`).
+    #[serde(default)]
+    pub lines: Vec<ParaLine>,
 }
 
 /// A text object that is not part of an editable paragraph (rotated, invisible,
@@ -1260,6 +1321,9 @@ impl PageEdits {
             validate_font(&b.font)?;
             if let Some(s) = &b.source {
                 validate_font(&s.font)?;
+            }
+            if let Some(o) = &b.origin {
+                o.validate()?;
             }
         }
         if self.annotations.len() > MAX_ANNOTS_PER_PAGE || self.changed_annots.len() > MAX_ANNOTS_PER_PAGE {

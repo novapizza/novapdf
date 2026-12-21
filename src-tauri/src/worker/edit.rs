@@ -27,7 +27,8 @@ use super::pdf::{
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
-    Align, DocId, Equation, FontSpec, ImageFormat, InlineMath, InlineSize, MAX_MISSING_CHARS, OutputPage, PageEdits, SourceFont, SourceUse,
+    Align, DocId, Equation, FontSpec, ImageFormat, InlineMath, InlineSize, MAX_MISSING_CHARS, Origin, OutputPage, PageEdits, SourceFont,
+    SourceUse,
     TextBlock, Watermark,
 };
 
@@ -54,6 +55,18 @@ pub fn layout(
     indent: f32,
     measure: &mut dyn FnMut(&str) -> f32,
 ) -> Vec<LaidLine> {
+    layout_from(text, wrap, indent, false, measure)
+}
+
+/// `layout`, for text that may carry on from lines above it (`continued`): its first
+/// line is then no paragraph's first, and is not indented.
+pub fn layout_from(
+    text: &str,
+    wrap: Option<f32>,
+    indent: f32,
+    continued: bool,
+    measure: &mut dyn FnMut(&str) -> f32,
+) -> Vec<LaidLine> {
     let mut out = Vec::new();
     fn push(out: &mut Vec<LaidLine>, measure: &mut dyn FnMut(&str) -> f32, s: &str, start: usize) {
         let t = s.trim_end().to_string();
@@ -68,6 +81,7 @@ pub fn layout(
             continue;
         };
         let first_line = out.len();
+        let indent = if continued && hard_start == 0 { 0.0 } else { indent };
         let limit = |out: &Vec<LaidLine>| if out.len() == first_line { max - indent } else { max };
         let mut current = String::new();
         let mut cur_start = hard_start;
@@ -245,6 +259,122 @@ fn starts_paragraph(text: &str, lines: &[LaidLine], i: usize) -> bool {
     i == 0 || text[..lines[i].start].ends_with('\n')
 }
 
+// ---------- keeping the lines an edit left alone ----------
+
+/// Where an edited paragraph's text first differs from the original's, by lines:
+/// the original's first `lead` lines are whole before the change.
+#[derive(Debug, PartialEq)]
+pub(super) struct Split {
+    pub lead: usize,
+    /// Where the line after them starts in the typed text: in bytes, and in characters.
+    pub rest: usize,
+    pub rest_char: usize,
+    /// From this character on, the typed text is the original's end.
+    pub tail_from: usize,
+    /// How many characters longer the typed text is than the original.
+    pub longer: isize,
+}
+
+/// Compares `typed` with the paragraph it came from. Line starts are in characters;
+/// `None` when they are not a paragraph's (not rising from 0, or past the text).
+pub(super) fn split_at_change(origin: &Origin, typed: &str) -> Option<Split> {
+    let old: Vec<char> = origin.text.chars().collect();
+    let new: Vec<char> = typed.chars().collect();
+    let starts: Vec<usize> = origin.lines.iter().map(|l| l.start as usize).collect();
+    if starts.first() != Some(&0) || starts.windows(2).any(|w| w[0] >= w[1]) || starts.last().is_some_and(|&s| s > old.len()) {
+        return None;
+    }
+    let same = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(new.len()) - same;
+    let tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    // A line is whole before the change when the next one starts at or before it;
+    // the last line, only when nothing changed at all.
+    let unchanged = old == new;
+    let lead = (0..starts.len())
+        .take_while(|&i| match starts.get(i + 1) {
+            Some(&next) => next <= same,
+            None => unchanged,
+        })
+        .count();
+    let rest_char = starts.get(lead).copied().unwrap_or(new.len());
+    let rest = typed.char_indices().nth(rest_char).map_or(typed.len(), |(b, _)| b);
+    Some(Split { lead, rest, rest_char, tail_from: new.len() - tail, longer: new.len() as isize - old.len() as isize })
+}
+
+/// Whether the text left to draw comes back to the original's lines: the first of
+/// its lines (`starts`: where each starts in the typed text, in characters) that
+/// starts where an original line did, with only unchanged text from there on. Gives
+/// that line's place among the new lines and among the original's: from it on, the
+/// original lines can stay.
+pub(super) fn rejoins(origin: &Origin, split: &Split, starts: &[usize]) -> Option<(usize, usize)> {
+    starts.iter().enumerate().find_map(|(m, &c)| {
+        if c < split.tail_from {
+            return None;
+        }
+        let was = usize::try_from(c as isize - split.longer).ok()?;
+        let j = origin.lines.iter().position(|l| l.start as usize == was)?;
+        (j >= split.lead).then_some((m, j))
+    })
+}
+
+/// How far a block is from the paragraph it came from, when it still has that
+/// paragraph's width and style: only then can lines of the original stand in for
+/// lines of the block.
+pub(super) fn moved_only(b: &TextBlock, o: &Origin) -> Option<(f32, f32)> {
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let width = match (b.width, o.width) {
+        (None, None) => true,
+        (Some(a), Some(b)) => near(a, b),
+        _ => false,
+    };
+    let same = width
+        && b.font == o.font
+        && b.color == o.color
+        && b.align == o.align
+        && near(b.size, o.size)
+        && near(b.line_height, o.line_height)
+        && near(b.indent, o.indent)
+        && near(b.h_scale, o.h_scale);
+    same.then_some((b.x - o.x, b.baseline - o.baseline))
+}
+
+/// The part of a block that is drawn when lines of the original stand for the rest.
+pub struct Part {
+    text: String,
+    /// Baseline of its first line.
+    baseline: f32,
+    /// Lines of the original are kept above it: its first line starts no paragraph.
+    continued: bool,
+    /// How many of its lines are drawn, when lines of the original are kept below.
+    lines: Option<usize>,
+}
+
+/// How one block is drawn: in which font, and which part of it.
+pub struct BlockPlan {
+    source: Option<FPDF_FONT>,
+    part: Option<Part>,
+}
+
+/// What a page's edits come to, worked out on the page as the file has it, before
+/// anything on it changes.
+pub struct EditPlan {
+    /// Objects the edits remove that stay after all: lines of a paragraph its edit
+    /// left alone. With each, how far it moves, in display space.
+    keep: HashMap<u32, (f32, f32)>,
+    blocks: Vec<BlockPlan>,
+}
+
+impl EditPlan {
+    /// The objects that go: the ones the edits remove, less the ones kept.
+    pub fn removed(&self, page: &Page, edits: &PageEdits) -> Vec<u32> {
+        let count = page.object_count().max(0) as u32;
+        let mut out: Vec<u32> = edits.removed_objects.iter().copied().filter(|i| *i < count && !self.keep.contains_key(i)).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 // ---------- writing text into a document ----------
 
 /// A block's text ready for layout, with what its mathematics needs.
@@ -399,13 +529,14 @@ impl<'a, 'l> Writer<'a, 'l> {
     ) -> Result<Vec<LaidLine>, String> {
         let set = Inline::new(text, math.iter().map(|m| (m.latex.as_str(), m.width)), size);
         let (_, metrics) = self.font_for(font, if set.prose.is_empty() { " " } else { &set.prose })?;
-        Ok(self.lay_out(&set, metrics, size, width, indent, h_scale))
+        Ok(self.lay_out(&set, metrics, size, width, indent, h_scale, false))
     }
 
     /// Lines of prepared text, their starts as offsets into the text it was made from.
-    fn lay_out(&self, set: &Inline, mut metrics: Metrics, size: f32, width: Option<f32>, indent: f32, h_scale: f32) -> Vec<LaidLine> {
+    #[allow(clippy::too_many_arguments)]
+    fn lay_out(&self, set: &Inline, mut metrics: Metrics, size: f32, width: Option<f32>, indent: f32, h_scale: f32, continued: bool) -> Vec<LaidLine> {
         let mut measure = |s: &str| inline::measure(s, &set.widths, &mut |t| self.measure(&mut metrics, size, t) * h_scale);
-        let mut lines = layout(&set.text.text, width, indent, &mut measure);
+        let mut lines = layout_from(&set.text.text, width, indent, continued, &mut measure);
         for l in &mut lines {
             l.start = set.text.original(l.start);
         }
@@ -447,7 +578,7 @@ impl<'a, 'l> Writer<'a, 'l> {
     ) -> Result<(Vec<LaidLine>, SourceUse), String> {
         let set = Inline::new(text, math.iter().map(|m| (m.latex.as_str(), m.width)), size);
         match self.source_probe(page, src, font, &set.prose) {
-            Ok(f) => Ok((self.lay_out(&set, Metrics::Pdf(f), size, width, indent, h_scale), SourceUse { kept: true, missing: String::new() })),
+            Ok(f) => Ok((self.lay_out(&set, Metrics::Pdf(f), size, width, indent, h_scale, false), SourceUse { kept: true, missing: String::new() })),
             Err(missing) => {
                 let lines = self.measure_lines(text, font, size, width, indent, h_scale, math)?;
                 Ok((lines, SourceUse { kept: false, missing }))
@@ -535,6 +666,95 @@ impl<'a, 'l> Writer<'a, 'l> {
     /// on the page: the caller removes them from the saved content bytes instead (see
     /// `content.rs`), because PDFium rewriting the original content damages it.
     pub fn apply_edits_with(&mut self, page: &Page, edits: &PageEdits, remove_objects: bool) -> Result<bool, String> {
+        let plan = self.plan(page, edits)?;
+        self.apply_planned(page, edits, &plan, remove_objects)
+    }
+
+    /// Works out how the page's blocks are drawn: each one's font, and for a block
+    /// made from a paragraph of the file (`TextBlock.origin`), which of that
+    /// paragraph's lines stay as the file drew them.
+    ///
+    /// The lines before the first change stay where they are. The text from there on
+    /// is laid out again; if one of its lines starts where an original line started,
+    /// with nothing changed after it, the original lines from that one on stay too,
+    /// moved up or down to follow. Only the lines in between are drawn.
+    pub fn plan(&mut self, page: &Page, edits: &PageEdits) -> Result<EditPlan, String> {
+        self.plan_with(page, edits, true)
+    }
+
+    /// `plan`; with `keep_lines` false every block is drawn whole, as if none had
+    /// come from a paragraph of the file.
+    pub fn plan_with(&mut self, page: &Page, edits: &PageEdits, keep_lines: bool) -> Result<EditPlan, String> {
+        edits.validate()?;
+        let removed: HashSet<u32> = edits.removed_objects.iter().copied().collect();
+        let mut plan = EditPlan { keep: HashMap::new(), blocks: Vec::with_capacity(edits.blocks.len()) };
+        for bl in &edits.blocks {
+            let typed = bl.text.replace("\r\n", "\n").replace('\r', "\n");
+            let from = bl.origin.as_ref().filter(|_| keep_lines).and_then(|o| {
+                let by = moved_only(bl, o)?;
+                let split = split_at_change(o, &typed)?;
+                self.lines_can_stay(page, o, &removed, &plan.keep).then_some((o, by, split))
+            });
+            // The font must have the characters drawn as text, not the LaTeX's.
+            let font_for = |w: &Self, text: &str| {
+                let set = Inline::new(text, bl.math.iter().map(|m| (m.latex.as_str(), m.width)), bl.size);
+                let source = bl.source.as_ref().and_then(|s| w.source_font(page, s, &bl.font, &set.prose));
+                (set, source)
+            };
+            let Some((o, (tx, ty), split)) = from.filter(|(_, _, s)| s.lead > 0 || s.tail_from < typed.chars().count()) else {
+                plan.blocks.push(BlockPlan { source: font_for(self, &bl.text).1, part: None });
+                continue;
+            };
+            let stay = |keep: &mut HashMap<u32, (f32, f32)>, lines: &[crate::protocol::ParaLine], by: (f32, f32)| {
+                keep.extend(lines.iter().flat_map(|l| l.objects.iter().map(move |&i| (i, by))));
+            };
+            stay(&mut plan.keep, &o.lines[..split.lead], (tx, ty));
+            let Some(first) = o.lines.get(split.lead) else {
+                // Nothing changed: every line stays, and nothing is drawn.
+                let part = Part { text: String::new(), baseline: bl.baseline, continued: true, lines: Some(0) };
+                plan.blocks.push(BlockPlan { source: None, part: Some(part) });
+                continue;
+            };
+            let rest = &typed[split.rest..];
+            let (set, source) = font_for(self, rest);
+            let metrics = match source {
+                Some(f) => Metrics::Pdf(f),
+                None => self.font_for(&bl.font, if set.prose.trim().is_empty() { " " } else { &set.prose })?.1,
+            };
+            let continued = split.lead > 0;
+            let lines = self.lay_out(&set, metrics, bl.size, bl.width, bl.indent, bl.h_scale, continued);
+            let starts: Vec<usize> = lines.iter().map(|l| split.rest_char + rest[..l.start].chars().count()).collect();
+            let baseline = if continued { first.baseline + ty } else { bl.baseline };
+            let back = rejoins(o, &split, &starts);
+            if let Some((m, j)) = back {
+                let to = baseline + m as f32 * bl.size * bl.line_height;
+                stay(&mut plan.keep, &o.lines[j..], (tx, to - o.lines[j].baseline));
+            }
+            let part = Part { text: rest.to_string(), baseline, continued, lines: back.map(|(m, _)| m) };
+            plan.blocks.push(BlockPlan { source, part: Some(part) });
+        }
+        Ok(plan)
+    }
+
+    /// Whether the lines of `o` can stand for lines of a block: each object of them
+    /// is a text object of the page that the edits remove, and is in no other line
+    /// or block.
+    fn lines_can_stay(&self, page: &Page, o: &Origin, removed: &HashSet<u32>, kept: &HashMap<u32, (f32, f32)>) -> bool {
+        let b = self.doc.lib.b();
+        let count = page.object_count().max(0) as u32;
+        let mut seen = HashSet::new();
+        !o.lines.is_empty()
+            && o.lines.iter().flat_map(|l| &l.objects).all(|&i| {
+                i < count
+                    && removed.contains(&i)
+                    && !kept.contains_key(&i)
+                    && seen.insert(i)
+                    && unsafe { b.FPDFPageObj_GetType(page.object(i as i32)) } == FPDF_PAGEOBJ_TEXT
+            })
+    }
+
+    /// Applies edits as `plan` (made for this page and these edits) has them.
+    pub fn apply_planned(&mut self, page: &Page, edits: &PageEdits, plan: &EditPlan, remove_objects: bool) -> Result<bool, String> {
         edits.validate()?;
         let b = self.doc.lib.b();
         let display = page.display_matrix();
@@ -546,9 +766,7 @@ impl<'a, 'l> Writer<'a, 'l> {
 
         // Collect handles first: removing shifts the indices of later objects.
         let count = page.object_count().max(0) as u32;
-        let mut indices: Vec<u32> = edits.removed_objects.iter().copied().filter(|&i| i < count).collect();
-        indices.sort_unstable();
-        indices.dedup();
+        let mut indices = plan.removed(page, edits);
         if !remove_objects {
             indices.clear();
         }
@@ -577,7 +795,7 @@ impl<'a, 'l> Writer<'a, 'l> {
         // object is drawn under moves with it, so it is never cut off.
         let mut moved = 0;
         if remove_objects {
-            for m in page_moves(page, edits) {
+            for m in page_moves(page, edits, plan) {
                 let obj = page.object(m.index as i32);
                 if obj.is_null() {
                     continue;
@@ -593,18 +811,9 @@ impl<'a, 'l> Writer<'a, 'l> {
         // Blocks are drawn before the objects they replace are removed: a block may
         // write with the font of one of them (`source_font`), which lives only as long
         // as some object uses it. Object indices refer to the original page, so every
-        // block's font is found before anything is added.
-        let sources: Vec<Option<FPDF_FONT>> = edits
-            .blocks
-            .iter()
-            .map(|bl| {
-                // The font must have the characters drawn as text, not the LaTeX's.
-                let set = Inline::new(&bl.text, bl.math.iter().map(|m| (m.latex.as_str(), m.width)), bl.size);
-                bl.source.as_ref().and_then(|s| self.source_font(page, s, &bl.font, &set.prose))
-            })
-            .collect();
-        for (block, source) in edits.blocks.iter().zip(sources) {
-            self.draw_block(page, &inv, block, source)?;
+        // block's font was found (`plan`) before anything is added.
+        for (block, how) in edits.blocks.iter().zip(&plan.blocks) {
+            self.draw_block(page, &inv, block, how.source, how.part.as_ref())?;
         }
         for eq in &edits.equations {
             self.draw_equation(page, &inv, eq)?;
@@ -716,11 +925,18 @@ impl<'a, 'l> Writer<'a, 'l> {
     }
 
     /// Draws a block, in `source` (a font of the page, see `source_font`) when given.
-    fn draw_block(&mut self, page: &Page, inv: &Matrix, block: &TextBlock, source: Option<FPDF_FONT>) -> Result<(), String> {
-        let typed = block.text.replace("\r\n", "\n").replace('\r', "\n");
+    /// `part`: the part of it to draw, when lines of the file stand for the rest.
+    fn draw_block(&mut self, page: &Page, inv: &Matrix, block: &TextBlock, source: Option<FPDF_FONT>, part: Option<&Part>) -> Result<(), String> {
+        let typed = match part {
+            Some(p) => p.text.clone(),
+            None => block.text.replace("\r\n", "\n").replace('\r', "\n"),
+        };
         if typed.trim().is_empty() {
             return Ok(());
         }
+        let continued = part.is_some_and(|p| p.continued);
+        let first_baseline = part.map_or(block.baseline, |p| p.baseline);
+        let drawn_lines = part.and_then(|p| p.lines).unwrap_or(usize::MAX);
         // Each `$…$` with outlines is one character from here on, as wide as they are.
         let set = Inline::new(&typed, block.math.iter().map(|m| (m.latex.as_str(), m.width)), block.size);
         let text = set.text.text.as_str();
@@ -739,18 +955,16 @@ impl<'a, 'l> Writer<'a, 'l> {
         let mut drawn: Vec<(f32, usize, Result<String, usize>)> = Vec::new();
         {
             let mut measure = |s: &str| inline::measure(s, &set.widths, &mut |t| self.measure(&mut metrics, size, t) * hs);
-            let lines = layout(text, block.width, block.indent, &mut measure);
-            let widest = lines
-                .iter()
-                .enumerate()
-                .map(|(i, l)| l.width + if starts_paragraph(text, &lines, i) { block.indent } else { 0.0 })
-                .fold(0.0, f32::max);
+            let lines = layout_from(text, block.width, block.indent, continued, &mut measure);
+            // Text that carries on from kept lines does not start with a paragraph's first line.
+            let indent_of = |i: usize| if starts_paragraph(text, &lines, i) && !(continued && i == 0) { block.indent } else { 0.0 };
+            let widest = lines.iter().enumerate().map(|(i, l)| l.width + indent_of(i)).fold(0.0, f32::max);
             let box_width = block.width.unwrap_or(widest);
-            for (i, line) in lines.iter().enumerate() {
+            for (i, line) in lines.iter().enumerate().take(drawn_lines) {
                 if line.text.is_empty() {
                     continue;
                 }
-                let indent = if starts_paragraph(text, &lines, i) { block.indent } else { 0.0 };
+                let indent = indent_of(i);
                 let left = block.x + indent;
                 let avail = box_width - indent;
                 let last_line = i + 1 == lines.len();
@@ -804,7 +1018,7 @@ impl<'a, 'l> Writer<'a, 'l> {
             }
         }
         for (x, i, what) in drawn {
-            let y = block.baseline + i as f32 * line_step;
+            let y = first_baseline + i as f32 * line_step;
             match what {
                 Ok(t) => {
                     let m = scale.then(&Matrix::glyph_to_display(x, y, 0.0)).then(inv);
@@ -1083,8 +1297,12 @@ pub fn save(
         warnings.extend(form_warning);
         Saved { bytes, warnings }
     };
-    for _ in 0..2 {
-        let Built { bytes, removals, embedded, form } = build(lib, docs, pages, watermark, sanitize, fonts, pictures, &fallback)?;
+    // Before that, a page that kept lines of edited paragraphs (`Writer::plan`) is
+    // built once more with those paragraphs drawn whole: a kept line that has to
+    // move may be one the content bytes cannot move.
+    let mut whole: HashSet<usize> = HashSet::new();
+    for _ in 0..3 {
+        let Built { bytes, removals, embedded, form } = build(lib, docs, pages, watermark, sanitize, fonts, pictures, &fallback, &whole)?;
         if removals.is_empty() {
             return Ok(finish(bytes, &embedded, &fallback, &form));
         }
@@ -1097,7 +1315,14 @@ pub fn save(
                 }
                 return Ok(finish(bytes, &embedded, &fallback, &form));
             }
-            Err(content::RemovalError::Pages(failed)) => fallback.extend(failed),
+            Err(content::RemovalError::Pages(failed)) => {
+                for page in failed {
+                    let kept_lines = pages[page].edits.as_ref().is_some_and(|e| e.blocks.iter().any(|b| b.origin.is_some()));
+                    if !(kept_lines && whole.insert(page)) {
+                        fallback.insert(page);
+                    }
+                }
+            }
             Err(content::RemovalError::Document(_)) => fallback.extend(removals.iter().map(|r| r.page)),
         }
     }
@@ -1115,24 +1340,31 @@ fn fallback_warnings(pages: &HashSet<usize>) -> Vec<String> {
     vec![format!("NovaQuire rebuilt {what} {}. Check the layout.", list.join(", "))]
 }
 
-/// The objects `e` moves on `page` (a copy of the original page), each once and by a
-/// distance in page space: one that is also removed is left out, and the first move
-/// that names an object counts.
-fn page_moves(page: &Page, e: &PageEdits) -> Vec<content::Move> {
+/// The objects that move on `page` (a copy of the original page), each once and by a
+/// distance in page space: the ones `e` moves (one that is removed is left out, and
+/// the first move that names an object counts), and the lines `plan` keeps of
+/// paragraphs that were edited, which move with their block and with the text
+/// drawn above them.
+fn page_moves(page: &Page, e: &PageEdits, plan: &EditPlan) -> Vec<content::Move> {
     let Some(inv) = page.display_matrix().invert() else { return Vec::new() };
     let count = page.object_count().max(0) as u32;
-    let mut seen: HashSet<u32> = e.removed_objects.iter().copied().collect();
-    let (x0, y0) = inv.apply(0.0, 0.0);
-    let mut out = Vec::new();
+    let mut seen: HashSet<u32> = e.removed_objects.iter().copied().filter(|i| !plan.keep.contains_key(i)).collect();
+    let mut by: std::collections::BTreeMap<u32, (f32, f32)> = std::collections::BTreeMap::new();
     for m in &e.moved_objects {
-        let (x, y) = inv.apply(m.dx, m.dy);
-        let (dx, dy) = (x - x0, y - y0);
-        if dx == 0.0 && dy == 0.0 {
-            continue;
-        }
-        out.extend(m.indices.iter().filter(|&&i| i < count && seen.insert(i)).map(|&index| content::Move { index, dx, dy }));
+        by.extend(m.indices.iter().filter(|&&i| i < count && seen.insert(i)).map(|&i| (i, (m.dx, m.dy))));
     }
-    out
+    for (&i, &(dx, dy)) in plan.keep.iter().filter(|(i, _)| **i < count) {
+        let at = by.entry(i).or_default();
+        *at = (at.0 + dx, at.1 + dy);
+    }
+    let (x0, y0) = inv.apply(0.0, 0.0);
+    by.into_iter()
+        .filter_map(|(index, (dx, dy))| {
+            let (x, y) = inv.apply(dx, dy);
+            let (dx, dy) = (x - x0, y - y0);
+            (dx != 0.0 || dy != 0.0).then_some(content::Move { index, dx, dy })
+        })
+        .collect()
 }
 
 /// The pictures replaced on `page` (a copy of the original page), for the save's
@@ -1168,6 +1400,7 @@ fn build<'d>(
     fonts: &mut Fonts,
     pictures: &Pictures,
     pdfium_removal: &HashSet<usize>,
+    whole_blocks: &HashSet<usize>,
 ) -> Result<Built<'d>, String> {
     // Form values are filled into a second copy of each source, and its pages are
     // the ones copied: PDFium has then written each value and redrawn its field.
@@ -1229,17 +1462,16 @@ fn build<'d>(
             let mut changed = false;
             if let Some(e) = edits {
                 let in_pdfium = pdfium_removal.contains(&k);
-                let count = page.object_count().max(0) as u32;
-                let mut remove: Vec<u32> = e.removed_objects.iter().copied().filter(|&i| i < count).collect();
-                remove.sort_unstable();
-                remove.dedup();
+                // Before anything on the page changes: what stays of edited paragraphs.
+                let plan = writer.plan_with(&page, e, !whole_blocks.contains(&k))?;
+                let remove = plan.removed(&page, e);
                 let replace = if in_pdfium { Vec::new() } else { replacements(&page, e, pictures)? };
-                let moves = if in_pdfium { Vec::new() } else { page_moves(&page, e) };
+                let moves = if in_pdfium { Vec::new() } else { page_moves(&page, e, &plan) };
                 if !in_pdfium && (!remove.is_empty() || !replace.is_empty() || !moves.is_empty()) {
                     // Describe the original objects before new ones are added.
                     removals.push(content::PageRemoval { page: k, objects: content::describe_objects(&page), remove, replace, moves });
                 }
-                changed |= writer.apply_edits_with(&page, e, in_pdfium)?;
+                changed |= writer.apply_planned(&page, e, &plan, in_pdfium)?;
             }
             if quarter != 0 {
                 page.set_rotation(page.rotation() + quarter);

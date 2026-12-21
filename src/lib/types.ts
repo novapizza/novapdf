@@ -34,6 +34,36 @@ export interface TextBlock {
   /** The mathematics in the text (`$…$`), typeset. Only on what is sent to the
    *  worker (`editsWithMath` in inlineMath.ts): the text is all the workspace keeps. */
   math?: InlineMath[];
+  /** The paragraph of the file this block was made from, as it was. While the block
+   *  keeps that paragraph's width and style, the worker leaves the lines the edit
+   *  did not touch as the file drew them and draws only the rest again. */
+  origin?: Origin;
+}
+
+/** A paragraph of the file as a text block was made from it (mirrors `Origin` in
+ *  protocol.rs): its text and lines, and the place and style the block started with. */
+export interface Origin {
+  text: string;
+  lines: ParaLine[];
+  x: number;
+  baseline: number;
+  width: number | null;
+  font: FontSpec;
+  size: number;
+  color: [number, number, number];
+  lineHeight: number;
+  align: Align;
+  indent: number;
+  hScale: number;
+}
+
+/** One line of a paragraph of the file. */
+export interface ParaLine {
+  /** Where the line starts in the paragraph's text, in characters (code points). */
+  start: number;
+  baseline: number;
+  /** The text objects that draw it. */
+  objects: number[];
 }
 
 /** One `$…$` of a text box, typeset: its box and baseline (down from the top) in
@@ -262,6 +292,8 @@ export interface Paragraph {
   mixedStyles: boolean;
   /** Set when the paragraph is in one font: an edit keeps that font (`TextBlock.source`). */
   sourceObject?: number | null;
+  /** Its lines, in order. Absent from older workers' replies. */
+  lines?: ParaLine[];
 }
 
 export interface LooseText {

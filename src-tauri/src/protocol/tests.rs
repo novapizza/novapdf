@@ -24,6 +24,7 @@ fn block() -> TextBlock {
         continues: false,
         source: None,
         math: Vec::new(),
+        origin: None,
     }
 }
 
@@ -628,6 +629,7 @@ fn results_serialize_with_ts_field_names() {
         h_scale: 1.0,
         mixed_styles: false,
         source_object: Some(0),
+        lines: vec![],
     };
     let loose = LooseText {
         object_index: 5,
@@ -646,7 +648,7 @@ fn results_serialize_with_ts_field_names() {
         keys,
         [
             "align", "bounds", "color", "firstBaseline", "font", "hScale", "id", "indent", "lineCount",
-            "lineHeight", "mixedStyles", "objectIndices", "size", "sourceFont", "sourceObject", "text", "wrap"
+            "lineHeight", "lines", "mixedStyles", "objectIndices", "size", "sourceFont", "sourceObject", "text", "wrap"
         ]
     );
     assert_eq!(v["paragraphs"][0]["align"], "center");
@@ -1089,6 +1091,50 @@ fn equations_validate() {
     // The UI's names.
     let v = serde_json::to_value(equation()).unwrap();
     assert!(v.get("cmds").is_some() && v.get("latex").is_some() && v.get("width").is_some());
+}
+
+#[test]
+fn a_block_origin_validates_and_serializes() {
+    let origin = || Origin {
+        text: "aaa bbb".into(),
+        lines: vec![ParaLine { start: 0, baseline: 100.0, objects: vec![3] }, ParaLine { start: 4, baseline: 114.0, objects: vec![4, 5] }],
+        x: 72.0,
+        baseline: 100.0,
+        width: Some(200.0),
+        font: font(),
+        size: 12.0,
+        color: [0, 0, 0],
+        line_height: 1.2,
+        align: Align::Left,
+        indent: 0.0,
+        h_scale: 1.0,
+    };
+    let with = |o: Origin| edits_with(TextBlock { origin: Some(o), ..block() });
+    assert!(with(origin()).validate().is_ok());
+    let bad = [
+        Origin { text: "x".repeat(MAX_TEXT_CHARS + 1), ..origin() },
+        Origin { lines: vec![ParaLine { start: 0, baseline: 0.0, objects: vec![] }; MAX_PARA_LINES + 1], ..origin() },
+        Origin { lines: vec![ParaLine { start: 0, baseline: 0.0, objects: vec![0; MAX_INDEX_LIST + 1] }], ..origin() },
+        Origin { lines: vec![ParaLine { start: 0, baseline: f32::NAN, objects: vec![] }], ..origin() },
+        Origin { x: f32::INFINITY, ..origin() },
+        Origin { baseline: 30_000.0, ..origin() },
+        Origin { font: FontSpec { family: "f".repeat(300), ..font() }, ..origin() },
+    ];
+    for o in bad {
+        assert!(with(o).validate().is_err());
+    }
+    // On the wire: camelCase, left out of a block that has none, and the style's
+    // optional parts default when a sender leaves them out.
+    let json = serde_json::to_value(TextBlock { origin: Some(origin()), ..block() }).unwrap();
+    assert_eq!(json["origin"]["lineHeight"], json!(1.2f32));
+    assert_eq!(json["origin"]["lines"][1], json!({"start": 4, "baseline": 114.0, "objects": [4, 5]}));
+    assert!(serde_json::to_value(block()).unwrap().get("origin").is_none());
+    let short: Origin = serde_json::from_value(json!({
+        "text": "a", "lines": [], "x": 1.0, "baseline": 2.0, "width": null,
+        "font": {"family": "Helvetica", "bold": false, "italic": false}, "size": 12.0, "color": [0, 0, 0], "lineHeight": 1.2
+    }))
+    .unwrap();
+    assert_eq!((short.align, short.indent, short.h_scale), (Align::Left, 0.0, 1.0));
 }
 
 #[test]

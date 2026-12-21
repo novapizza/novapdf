@@ -1114,6 +1114,49 @@ describe("DocumentView: editing text", () => {
     expect(edits(0).blocks[0].source).toEqual({ object: 11, font });
   });
 
+  it("a paragraph's block carries the paragraph as it was, so untouched lines can stay", async () => {
+    const lines = [
+      { start: 0, baseline: 700, objects: [10] },
+      { start: 10, baseline: 715, objects: [11] },
+    ];
+    const text = TEXT.map((t, i) => (i === 0 ? { ...t, paragraphs: t.paragraphs.map((p) => ({ ...p, lines })) } : t));
+    const { edits } = setup({ text });
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.change(editor(), { target: { value: "Bottom of page 1" } });
+    fireEvent.blur(editor());
+    const b = edits(0).blocks[0];
+    // The place and style the block started with, and the lines of the file.
+    expect(b.origin).toEqual({
+      text: "Bottom of page one",
+      lines,
+      x: 72,
+      baseline: 700,
+      width: 306,
+      font: b.font,
+      size: 12,
+      color: [0, 0, 0],
+      lineHeight: 1.25,
+      align: "left",
+      indent: 0,
+      hScale: 1,
+    });
+    // Every object of the paragraph is still named as removed: the worker keeps
+    // the lines it can.
+    expect(edits(0).removedObjects).toEqual([10, 11]);
+    // It stays with the block when the block is restyled or moved.
+    await userEvent.click(screen.getByRole("button", { name: "Bold" }));
+    expect(edits(0).blocks[0].origin).toEqual(b.origin);
+    expect(edits(0).blocks[0].font.bold).toBe(true);
+  });
+
+  it("a paragraph without listed lines (an older worker) has no origin", async () => {
+    const { edits } = setup();
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.change(editor(), { target: { value: "Bottom of page 1" } });
+    fireEvent.blur(editor());
+    expect("origin" in edits(0).blocks[0]).toBe(false);
+  });
+
   it("a paragraph in mixed fonts has no source: its lines are measured in the installed font", async () => {
     setup();
     fireEvent.click(await paraOverlay(1));

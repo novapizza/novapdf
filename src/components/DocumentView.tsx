@@ -345,22 +345,29 @@ export function DocumentView(props: DocumentViewProps) {
   // ---------- inline editing ----------
 
   /** The text box a paragraph from the file becomes as it is typed into. */
-  const paragraphDraft = (p: Paragraph, id = newBlockId("para")): TextBlock => ({
-    id,
-    x: round2(p.bounds.x),
-    baseline: round2(p.firstBaseline),
-    width: p.wrap ? paragraphWidth(p) : null,
-    text: p.text,
-    font: p.font,
-    size: round2(p.size),
-    color: p.color,
-    lineHeight: round2(p.lineHeight),
-    align: p.align,
-    indent: round2(p.indent ?? 0),
-    hScale: p.hScale ?? 1,
-    // Keep the file's own font while it has the characters typed.
-    ...(p.sourceObject != null ? { source: { object: p.sourceObject, font: p.font } } : {}),
-  });
+  const paragraphDraft = (p: Paragraph, id = newBlockId("para")): TextBlock => {
+    const start = {
+      x: round2(p.bounds.x),
+      baseline: round2(p.firstBaseline),
+      width: p.wrap ? paragraphWidth(p) : null,
+      text: p.text,
+      font: p.font,
+      size: round2(p.size),
+      color: p.color,
+      lineHeight: round2(p.lineHeight),
+      align: p.align,
+      indent: round2(p.indent ?? 0),
+      hScale: p.hScale ?? 1,
+    };
+    return {
+      id,
+      ...start,
+      // Keep the file's own font while it has the characters typed.
+      ...(p.sourceObject != null ? { source: { object: p.sourceObject, font: p.font } } : {}),
+      // And the lines the edit leaves alone, as the file drew them.
+      ...(p.lines?.length ? { origin: { ...start, lines: p.lines } } : {}),
+    };
+  };
   /** Whether a paragraph's draft differs from the paragraph: its text, or a
    *  style or position the text callout changed. */
   const draftChanged = (d: TextBlock, p: Paragraph) => {

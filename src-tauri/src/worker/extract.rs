@@ -17,7 +17,7 @@ use super::pdf::{
 use crate::geometry::Matrix;
 use crate::protocol::{
     Align, EquationInfo, FontSpec, ImageInfo, LooseText, MAX_EQUATIONS_PER_PAGE, MAX_LATEX_CHARS, MAX_LISTED_IMAGES, MAX_WM_CANDIDATES, MAX_WM_KEY_CHARS, PageText,
-    PageWatermarks, Paragraph, Rect, WatermarkCandidate, WatermarkScan,
+    PageWatermarks, ParaLine, Paragraph, Rect, WatermarkCandidate, WatermarkScan,
 };
 
 const MAX_TEXT_OBJECTS: i32 = 50_000;
@@ -1004,20 +1004,35 @@ fn make_paragraph(
     let top = ls.iter().map(|l| l.top).fold(f32::MAX, f32::min);
     let bottom = ls.iter().map(|l| l.bottom).fold(f32::MIN, f32::max);
 
-    // The lines joined: as their characters, and with mathematics as `$…$`.
+    // The lines joined: as their characters, and with mathematics as `$…$`. With
+    // them, where each line starts in the joined text, in characters.
     let joined = |of: &dyn Fn(&Line) -> &str| {
         let mut text = String::new();
+        let mut starts = Vec::with_capacity(ls.len());
+        let mut chars = 0u32;
         for (i, l) in ls.iter().enumerate() {
             let t = of(l).trim();
             if i > 0 && !text.ends_with('-') && !cjk_join(&text, t) {
                 text.push(' ');
+                chars += 1;
             }
+            starts.push(chars);
             text.push_str(t);
+            chars += t.chars().count() as u32;
         }
-        text
+        (text, starts)
     };
-    let flat = joined(&|l| &l.text);
-    let text = if ls.iter().any(|l| l.source.is_some()) { joined(&|l| l.source.as_deref().unwrap_or(&l.text)) } else { flat.clone() };
+    let (flat, flat_starts) = joined(&|l| &l.text);
+    let (text, starts) = if ls.iter().any(|l| l.source.is_some()) {
+        joined(&|l| l.source.as_deref().unwrap_or(&l.text))
+    } else {
+        (flat.clone(), flat_starts)
+    };
+    let para_lines = ls
+        .iter()
+        .zip(starts)
+        .map(|(l, start)| ParaLine { start, baseline: l.baseline, objects: l.items.iter().map(|&i| items[i].index).collect() })
+        .collect();
 
     let spread = |f: &dyn Fn(&Line) -> f32, range: std::ops::Range<usize>| {
         let vals: Vec<f32> = ls[range].iter().map(|l| f(l)).collect();
@@ -1087,6 +1102,7 @@ fn make_paragraph(
         h_scale: 1.0,
         mixed_styles: mixed,
         source_object: (!mixed).then_some(style.index),
+        lines: para_lines,
     };
     (para, line_widths)
 }

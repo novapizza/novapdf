@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use novapdf_lib::protocol::{
     Align, AnnotChange, AnnotShape, CompressLevel, FieldEdit, FieldInfo, FontSpec, ImageFormat, NewAnnot,
-    Equation, ImageReplace, InlineMath, InlineSize, ObjectMove, OutputPage, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
+    Equation, ImageReplace, InlineMath, InlineSize, ObjectMove, Origin, OutputPage, Paragraph, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
 };
 use novapdf_lib::shared::Backing;
 use novapdf_lib::worker::annots;
@@ -43,6 +43,7 @@ fn block(id: &str, x: f32, baseline: f32, width: Option<f32>, text: &str) -> Tex
         continues: false,
         source: None,
         math: Vec::new(),
+        origin: None,
     }
 }
 
@@ -1077,6 +1078,201 @@ not really".to_vec();
     // ---- 32. Moved objects: text, a picture and a shape moved as they are, in
     // renders and in saves, with everything else where it was.
     move_section(&lib, &mut fonts);
+
+    // ---- 33. An edited paragraph keeps the lines the edit left alone: they stay
+    // as the file drew them, and only the lines that changed are drawn again.
+    kept_lines_section(&lib, &mut fonts);
+}
+
+const KEPT_LINES: [&str; 4] = ["Alpha beta gamma delta", "epsilon zeta eta theta", "iota kappa lambda mu", "nu xi omicron pi"];
+
+/// One Letter page with a four-line paragraph, 14 points from line to line, a word
+/// of the second line in bold.
+fn kept_lines_pdf() -> Vec<u8> {
+    kept_lines_pdf_in("")
+}
+
+/// `kept_lines_pdf`, its text drawn under `clip` (operators that set one).
+fn kept_lines_pdf_in(clip: &str) -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let bold = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold" });
+    let [a, _, c, d] = KEPT_LINES;
+    let content = format!(
+        "q {clip} BT /F1 12 Tf 72 700 Td ({a}) Tj 0 -14 Td (epsilon ) Tj /F2 12 Tf (zeta) Tj /F1 12 Tf ( eta theta) Tj 0 -14 Td ({c}) Tj 0 -14 Td ({d}) Tj ET Q"
+    );
+    let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font, "F2" => bold } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// The text block the app makes of a paragraph when it is typed into, with `text`.
+fn block_from(p: &Paragraph, text: &str) -> TextBlock {
+    let mut b = TextBlock {
+        id: "para".into(),
+        x: p.bounds.x,
+        baseline: p.first_baseline,
+        width: Some(p.bounds.width + 6.0),
+        text: p.text.clone(),
+        font: p.font.clone(),
+        size: p.size,
+        color: p.color,
+        line_height: p.line_height,
+        align: p.align,
+        indent: p.indent,
+        h_scale: p.h_scale,
+        continues: false,
+        source: None,
+        math: Vec::new(),
+        origin: None,
+    };
+    b.origin = Some(Origin {
+        text: p.text.clone(),
+        lines: p.lines.clone(),
+        x: b.x,
+        baseline: b.baseline,
+        width: b.width,
+        font: b.font.clone(),
+        size: b.size,
+        color: b.color,
+        line_height: b.line_height,
+        align: b.align,
+        indent: b.indent,
+        h_scale: b.h_scale,
+    });
+    b.text = text.into();
+    b
+}
+
+fn kept_lines_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = kept_lines_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    assert_eq!(before.paragraphs.len(), 1, "{:?}", before.paragraphs.iter().map(|p| &p.text).collect::<Vec<_>>());
+    let para = &before.paragraphs[0];
+    let [a, b, c, d] = KEPT_LINES;
+    assert_eq!(para.text, KEPT_LINES.join(" "));
+    // The paragraph lists its lines: where each starts in its text, and its objects.
+    let starts: Vec<u32> = para.lines.iter().map(|l| l.start).collect();
+    assert_eq!(starts, [0, 23, 46, 67]);
+    let objects: Vec<&[u32]> = para.lines.iter().map(|l| l.objects.as_slice()).collect();
+    assert_eq!(objects, [&[0u32][..], &[1, 2, 3], &[4], &[5]]);
+    assert!(para.mixed_styles, "the bold word makes it mixed");
+
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src.clone()).unwrap());
+    let save = |block: TextBlock, fonts: &mut Fonts| {
+        let edits = PageEdits { removed_objects: para.object_indices.clone(), blocks: vec![block], ..Default::default() };
+        let view = edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits), None, fonts, &Default::default()).unwrap();
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+        let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+        assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+        let content = String::from_utf8_lossy(&page_content(&saved.bytes)).into_owned();
+        let out = Doc::load(lib, saved.bytes).unwrap();
+        // What the page view shows is what the saved file shows.
+        let png = edit::render(lib, &out, 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap();
+        assert_eq!(ink_box(&view), ink_box(&png));
+        let text = extract::extract_page(&out, 0, fonts).unwrap();
+        (content, text)
+    };
+    // Whether a line of the file is still in the content as the file wrote it; the
+    // second line is three runs, the middle one in bold.
+    let drawn = |content: &str, line: &str| {
+        if line == KEPT_LINES[1] {
+            // A run that is removed while a later one starts where it ends is hidden, not cut.
+            ["(epsilon ) Tj", "(zeta) Tj", "( eta theta) Tj"].iter().all(|run| content.contains(run)) && !content.contains("3 Tr (epsilon ) Tj")
+        } else {
+            content.contains(&format!("({line}) Tj"))
+        }
+    };
+    let baselines = |p: &Paragraph| p.lines.iter().map(|l| l.baseline).collect::<Vec<f32>>();
+    let near = |got: &[f32], want: &[f32]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.05);
+    let was = baselines(para);
+
+    // A word changed in the third line: the first two lines stay, the last comes back
+    // to its line start and stays, and only the third is drawn again.
+    let (content, text) = save(block_from(para, &format!("{a} {b} iota KAPPA lambda mu {d}")), fonts);
+    assert!(drawn(&content, a) && drawn(&content, b) && drawn(&content, d), "{content}");
+    assert!(!drawn(&content, c), "the changed line is gone: {content}");
+    // The bold word is still bold: its line was never drawn again.
+    assert!(content.contains("/F2 12 Tf (zeta) Tj /F1 12 Tf"), "{content}");
+    assert_eq!(text.paragraphs.len(), 1);
+    assert_eq!(text.paragraphs[0].text, format!("{a} {b} iota KAPPA lambda mu {d}"));
+    assert!(near(&baselines(&text.paragraphs[0]), &was), "{:?}", baselines(&text.paragraphs[0]));
+
+    // A line's worth of text typed at the start of the third line: the two lines
+    // after it stay as they were drawn, one line further down.
+    let (content, text) = save(block_from(para, &format!("{a} {b} {a} {c} {d}")), fonts);
+    assert!(KEPT_LINES.iter().all(|l| drawn(&content, l)), "{content}");
+    let p = &text.paragraphs[0];
+    assert_eq!(p.text, format!("{a} {b} {a} {c} {d}"));
+    assert!(near(&baselines(p), &[was[0], was[1], was[2], was[2] + 14.0, was[3] + 14.0]), "{:?}", baselines(p));
+
+    // The second line cut: the lines after it move up, and nothing is drawn.
+    let (content, text) = save(block_from(para, &format!("{a} {c} {d}")), fonts);
+    assert!(drawn(&content, a) && drawn(&content, c) && drawn(&content, d) && !drawn(&content, b), "{content}");
+    assert!(!content.contains("FXF"), "no new text is drawn: {content}");
+    assert_eq!(text.paragraphs[0].text, format!("{a} {c} {d}"));
+    assert!(near(&baselines(&text.paragraphs[0]), &was[..3]), "{:?}", baselines(&text.paragraphs[0]));
+
+    // Text added at the end: every line but the last stays.
+    let (content, text) = save(block_from(para, &format!("{} and more", para.text)), fonts);
+    assert!(drawn(&content, a) && drawn(&content, b) && drawn(&content, c) && !drawn(&content, d), "{content}");
+    assert!(text.paragraphs[0].text.ends_with("omicron pi and more"));
+
+    // Dragged after a change in the last line: the kept lines go with the block.
+    let mut dragged = block_from(para, &format!("{a} {b} {c} nu xi OMICRON pi"));
+    dragged.x += 30.0;
+    dragged.baseline += 20.0;
+    let (content, text) = save(dragged, fonts);
+    assert!(drawn(&content, a) && drawn(&content, b) && drawn(&content, c), "{content}");
+    let p = &text.paragraphs[0];
+    assert!((p.bounds.x - (para.bounds.x + 30.0)).abs() < 0.05, "{:?}", p.bounds);
+    assert!(near(&baselines(p), &was.iter().map(|y| y + 20.0).collect::<Vec<_>>()), "{:?}", baselines(p));
+
+    // Another size: no line of the file can stand for a line of the block.
+    let mut larger = block_from(para, &format!("{a} {b} {c} nu xi OMICRON pi"));
+    larger.size = 13.0;
+    let (content, _) = save(larger, fonts);
+    assert!(KEPT_LINES.iter().all(|l| !drawn(&content, l)), "{content}");
+
+    // A kept line that cannot be moved where the content is: the paragraph sits under
+    // a clip that ends just below it, and a new line pushes its last lines out of
+    // it. The page is not handed to PDFium for that: the paragraph is drawn whole.
+    {
+        let clipped = kept_lines_pdf_in("60 650 400 70 re W n");
+        let doc = Doc::load(lib, clipped.clone()).unwrap();
+        let para = extract::extract_page(&doc, 0, fonts).unwrap().paragraphs.remove(0);
+        let mut docs = HashMap::new();
+        docs.insert(1, doc);
+        let longer = block_from(&para, &format!("{a} {b} {a} {c} {d}"));
+        let edits = PageEdits { removed_objects: para.object_indices.clone(), blocks: vec![longer], ..Default::default() };
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+        let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+        assert!(saved.warnings.is_empty(), "not rebuilt by PDFium: {:?}", saved.warnings);
+        let content = String::from_utf8_lossy(&page_content(&saved.bytes)).into_owned();
+        assert!(KEPT_LINES.iter().all(|l| !drawn(&content, l)), "{content}");
+        let text = extract::extract_page(&Doc::load(lib, saved.bytes).unwrap(), 0, fonts).unwrap();
+        assert_eq!(text.paragraphs[0].text, format!("{a} {b} {a} {c} {d}"));
+        assert_eq!(text.paragraphs[0].lines.len(), 5);
+    }
+
+    // Lines the edits do not remove, or name twice, are not kept: drawn whole.
+    let mut twice = block_from(para, &format!("{a} {b} {c} nu xi OMICRON pi"));
+    twice.origin.as_mut().unwrap().lines[1].objects = vec![0];
+    let (content, _) = save(twice, fonts);
+    assert!(KEPT_LINES.iter().all(|l| !drawn(&content, l)), "{content}");
 }
 
 /// One Letter page: two runs on one line under a page-sized clip (the second starts
