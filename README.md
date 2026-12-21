@@ -33,7 +33,10 @@ a bump also updates the hashes.
 |---|---|
 | Tabs | Each opened or dropped PDF gets its own tab with its own pages and undo history. Opening a file that is already open (and unchanged on disk) switches to its tab. Ctrl+Tab / Ctrl+Shift+Tab switch, Ctrl+W or middle-click closes |
 | Pages | Thumbnails, multi-select (Ctrl/Shift, or drag a rectangle over empty space; a click on empty space deselects), drag to reorder, rotate (R / Shift+R), delete, merge more PDFs into the current tab, or with nothing open combine several into one new tab (*Merge PDFs*, Ctrl+Shift+O), undo/redo |
-| Edit text | In *Edit* (the top bar's Read \| Edit \| Organize switch; files open in Read), with the *Pointer* (V) a paragraph shows the text cursor; click it to edit it inline, also on a page you turned. Drag over text to select it. Lines are grouped into paragraphs (columns and tables are kept apart). The edited paragraph is re-typeset with wrapping and alignment |
+| Edit text | In *Edit* (the top bar's Read \| Edit \| Organize switch; files open in Read), with the *Pointer* (V) a paragraph shows the text cursor; click it to edit it inline, also on a page you turned. Drag over text to select it. Lines are grouped into paragraphs (columns and tables are kept apart). An edit keeps as much of the file as it can: the lines it leaves alone stay as the file drew them, and in a changed line each part is drawn as it was, in its own font, size and colour, so a bold word, a coloured link or a subscript survives. A character you type takes the style of the text it replaces or follows. A character the file's font lacks goes to another font on its own; the rest of the line keeps the file's font. When the saved result can look different from the plain typing box (a paragraph in several styles, mathematics, a font that could not be kept), it shows under the box once you stop typing |
+| Move | In Edit, a handle shows beside the paragraph, equation or loose text under the pointer, and beside a picture you picked. Drag it to move the item as it is: nothing is drawn again, so text keeps its font exactly. The drag snaps to the edges, centres and baselines around it, with guide lines and the room above and below in points. Shift keeps the drag straight, Alt turns snapping off |
+| Table cells | Each cell is edited on its own. A cell takes the alignment of its column, so a longer number in a right-aligned column grows to the left and the column's edge stays straight. A row Word wrote as one piece of text is split into its cells where the table has column borders |
+| Guard rails | While you type, a pill under the typing box warns when the text outgrows its place. Too wide for its row (it would run into the next cell): *Tighten to fit* narrows the letters by up to 6%, or *Shrink to X pt* makes the text smaller, never below half its size. More lines than there is room for: *Tighten to fit*, or *Move it down*, which moves everything under the edit down by the lines added. A second pill says when the file's font could not be kept and which characters it lacks |
 | Add text | *Add text* (T) places text boxes with font, size, colour, bold/italic, alignment, line height and wrap width. Drag to move |
 | Equations | *Equation* (E) in Edit: click the page and type LaTeX (TeX with the AMS packages); a live preview shows the result and any mistake in the LaTeX. *Insert* draws it as vector shapes (MathJax's glyph outlines, one path object per glyph or rule), tagged with its LaTeX, so NovaQuire opens it as LaTeX again after saving. Click an equation to edit it, drag to move it. An equation Word or LaTeX drew opens with LaTeX rebuilt from where its characters sit (fractions, sums and their limits, scripts, roots, accents, brackets, words), with a note to check it; *Update* replaces it on its own baseline. Simple equations come back exact; matrices, `cases` and aligned lines come back roughly, to fix in the editor. Word's script-size letters and stretched brackets, which its PDFs map to no character, are read through the installed Cambria Math. Characters outside MathJax's TeX fonts (CJK inside `\text{}`, say) can't be drawn and are refused. MathJax loads the first time the editor opens |
 | Mathematics in a paragraph | Mathematics inside a sentence opens as LaTeX between dollars in the paragraph's text (`the scope and $q_t^{final}$ is…`), rebuilt from the page like an equation. Edit the words and the LaTeX together; type `$…$` in any text box to add some. It is drawn in the line, on its baseline, and a line never breaks inside it. LaTeX with a mistake in it is drawn as the text typed. Prices are left alone (`$5 and $6`), and `\$` is a dollar sign. After saving, each piece is an equation of its own in the file: opened again, it is edited with the Equation editor, not as part of the paragraph |
@@ -156,9 +159,20 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
 
 ## Known limitations
 
-* Editing a paragraph applies one style to it (a warning is shown for mixed styles), drops
-  first-line indents and justification, and reflows with the substituted font, so line
-  breaks can differ slightly from the original.
+* Editing text: the typing box is plain text in one font, so styles come from the file.
+  There is no way to type new bold or a new subscript inside a paragraph, and changing a
+  paragraph's font, size or colour gives all of it one style. Lines that are drawn again
+  can break slightly differently from the original. A paragraph linked across a page
+  break is drawn again whole.
+* A font that is not installed is replaced by a serif, sans-serif or fixed-width font of
+  the same weight and slant, scaled to the original's letter height; it is not the same
+  design. Glyphs are looked for in the font's other copies on the same page only, not on
+  other pages.
+* Moved text: selecting text and Find in Read use the file's positions until the document
+  is saved and reopened. *Move it down* moves text, pictures and equations, but not rules,
+  table borders or shaded bands, which the editor does not track.
+* Table cells: a column whose cells are all the same width is edited as left-aligned,
+  and an empty cell cannot be clicked (there is no text there to find).
 * Text inside Form XObjects, rotated text and invisible OCR text are not editable as
   paragraphs (rotated text can still be deleted).
 * Watermarks added by NovaQuire are tagged `/Artifact` with `/Subtype (Watermark)`, a
@@ -216,8 +230,8 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
 |---|---|---|
 | Electron + PDFium WASM | Tauri 2 + native PDFium | ~20 MB vs ~150 MB, no WASM heap limit, and OS-level sandboxing of the parser |
 | Strip text, render the background to canvas, overlay HTML, export via `printToPDF` | Edit the PDF itself with PDFium page objects | `printToPDF` would rasterise every page and drop links, forms, bookmarks and metadata |
-| Reuse extracted embedded fonts in `FontFace` | The file's font in the PDF when it has every character typed, else standard-14 or installed TrueType | A subset lacks characters the document never used, and CFF/Type1 fonts can't be embedded again; the PDF keeps referring to the font it already has, so nothing is re-embedded |
-| TipTap/Lexical rich text | Plain text per paragraph with block-level style | Smaller attack surface; per-run styling is a possible next step |
+| Reuse extracted embedded fonts in `FontFace` | The file's font in the PDF for each character it has, else standard-14 or installed TrueType for that character | A subset lacks characters the document never used, and CFF/Type1 fonts can't be embedded again; the PDF keeps referring to the font it already has, so nothing is re-embedded |
+| TipTap/Lexical rich text | Plain text per paragraph; each part keeps the style the file gave it | Smaller attack surface; typing new styles is a possible next step |
 
 ## Developer notes
 
