@@ -2064,7 +2064,7 @@ fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
         let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
         edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap().bytes
     };
-    let original = save_one(blank, PageEdits { blocks: vec![block("o", 72.0, 100.0, Some(400.0), text)], ..Default::default() }, fonts);
+    let original = save_one(blank.clone(), PageEdits { blocks: vec![block("o", 72.0, 100.0, Some(400.0), text)], ..Default::default() }, fonts);
     assert_eq!(type0_fonts(&original), 1);
     let doc = Doc::load(lib, original.clone()).unwrap();
     let para = extract::extract_page(&doc, 0, fonts).unwrap().paragraphs[0].clone();
@@ -2113,6 +2113,75 @@ fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
         let b = TextBlock { source: Some(SourceFont { object, font: para.font.clone() }), ..block("x", 72.0, 300.0, None, "Việt") };
         let saved = save_one(original.clone(), PageEdits { blocks: vec![b], ..Default::default() }, fonts);
         assert_eq!(type0_fonts(&saved), 2);
+    }
+
+    // Fonts of a kind in a PDF: "Type1" are the standard ones, never embedded.
+    let fonts_of = |pdf: &[u8], kind: &[u8]| {
+        let d = lopdf::Document::load_mem(pdf).unwrap();
+        d.objects.values().filter_map(|o| o.as_dict().ok()).filter(|f| f.get(b"Subtype").and_then(lopdf::Object::as_name).ok() == Some(kind)).count()
+    };
+
+    // The same font embedded twice, each copy cut down to other glyphs: a second
+    // paragraph is added in a second save. A character the first copy lacks is
+    // taken from the second, before any other font is asked.
+    {
+        let twice = save_one(original.clone(), PageEdits { blocks: vec![block("t", 72.0, 300.0, Some(400.0), "bước qua ngõ")], ..Default::default() }, fonts);
+        assert_eq!(type0_fonts(&twice), 2, "two copies of the font");
+        let d = Doc::load(lib, twice.clone()).unwrap();
+        let first = extract::extract_page(&d, 0, fonts).unwrap().paragraphs.into_iter().find(|p| p.text.starts_with("Xin")).unwrap();
+        let object = first.source_object.unwrap();
+        // "q" and "b" are only in the second paragraph's copy.
+        let b = TextBlock {
+            font: first.font.clone(),
+            source: Some(SourceFont { object, font: first.font.clone() }),
+            ..block("s", first.bounds.x, first.first_baseline, Some(first.bounds.width), "Xin chào qb")
+        };
+        let edits = PageEdits { removed_objects: first.object_indices.clone(), blocks: vec![b], ..Default::default() };
+        let borrowed = save_one(twice, edits, fonts);
+        assert_eq!(type0_fonts(&borrowed), 2, "no third copy is embedded");
+        assert_eq!(fonts_of(&borrowed, b"Type1"), 0, "and no standard font stands in");
+        assert!(read(&borrowed, fonts).contains("Xin chào qb"), "{}", read(&borrowed, fonts));
+    }
+
+    // A font with no space (TeX's fonts have none: each word is set in its place).
+    // Here a font whose encoding has a bullet where its spaces are. Typing a space keeps the
+    // font: the words are drawn one by one, a third of an em apart.
+    {
+        use lopdf::{Document, Object, Stream, dictionary};
+        let mut pdf = Document::with_version("1.7");
+        let pages_id = pdf.new_object_id();
+        let font = pdf.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "Encoding" => dictionary! { "Type" => "Encoding", "BaseEncoding" => "WinAnsiEncoding", "Differences" => vec![32.into(), Object::Name(b"bullet".to_vec()), 160.into(), Object::Name(b"bullet".to_vec())] },
+        });
+        let content = pdf.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf 72 700 Td (Solidtext) Tj ET".to_vec()));
+        let page = pdf.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        pdf.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+        let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        pdf.trailer.set("Root", catalog);
+        let mut solid = Vec::new();
+        pdf.save_to(&mut solid).unwrap();
+
+        let d = Doc::load(lib, solid.clone()).unwrap();
+        let para = extract::extract_page(&d, 0, fonts).unwrap().paragraphs[0].clone();
+        let object = para.source_object.unwrap();
+        let b = TextBlock {
+            font: para.font.clone(),
+            source: Some(SourceFont { object, font: para.font.clone() }),
+            ..block("s", para.bounds.x, para.first_baseline, None, "So lid text")
+        };
+        let edits = PageEdits { removed_objects: para.object_indices.clone(), blocks: vec![b], ..Default::default() };
+        let spaced = save_one(solid, edits, fonts);
+        assert_eq!((type0_fonts(&spaced), fonts_of(&spaced, b"Type1")), (0, 1), "the file's font, and no other");
+        assert_eq!(read(&spaced, fonts), "So lid text");
+        // Each word is a run of its own, set where it goes: 4 pt (a third of 12) apart.
+        let content = String::from_utf8_lossy(&page_content(&spaced)).into_owned();
+        let starts: Vec<f32> = ["So", "lid", "text"].iter().map(|w| written_run(&content, w).1).collect();
+        assert!(starts[0] == 72.0 && starts[1] > starts[0] + 12.0 && starts[2] > starts[1] + 12.0, "{starts:?} in {content}");
     }
 
     // Layout measures in the font that is drawn: the same line breaks as the original.

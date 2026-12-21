@@ -557,3 +557,14 @@ mod kept_lines {
         assert_eq!(texts(layout_from("aaa bbb\nccc ddd eee", Some(10.0), 4.0, true, &mut |_, s| mono(s))), ["aaa bbb", "ccc", "ddd eee"]);
     }
 }
+
+#[test]
+fn a_subset_tag_is_not_part_of_a_fonts_name() {
+    assert_eq!(base_font_name("ABCDEF+Times-Roman"), "Times-Roman");
+    assert_eq!(base_font_name("Times-Roman"), "Times-Roman");
+    // Six capitals and a plus, nothing else, make a tag.
+    assert_eq!(base_font_name("ABCDE+Times"), "ABCDE+Times");
+    assert_eq!(base_font_name("abcdef+Times"), "abcdef+Times");
+    assert_eq!(base_font_name("ABCDEF+A+B"), "A+B");
+    assert_eq!(base_font_name(""), "");
+}

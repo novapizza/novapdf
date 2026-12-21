@@ -23,7 +23,7 @@ use super::fonts::{FontSource, Fonts, is_cjk};
 use super::pdf::{
     Doc, FPDF_ANNOT_FILEATTACHMENT, FPDF_ANNOT_LINK, FPDF_ANNOT_MOVIE, FPDF_ANNOT_RICHMEDIA,
     FPDF_ANNOT_SCREEN, FPDF_ANNOT_SOUND, FPDF_ANNOT_THREED, FPDF_FONT_TRUETYPE, FontCache, Lib,
-    FPDF_BITMAP_BGRA, FPDF_BITMAP_BGRX, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_TEXT, PDFACTION_GOTO, PDFACTION_URI, Page, Widgets, obj_matrix, read_utf16, to_wide,
+    FPDF_BITMAP_BGRA, FPDF_BITMAP_BGRX, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_TEXT, PDFACTION_GOTO, PDFACTION_URI, Page, Widgets, obj_matrix, read_cstr, read_utf16, to_wide,
 };
 use crate::geometry::Matrix;
 use crate::protocol::{
@@ -524,6 +524,24 @@ struct Style {
     drop: f32,
     /// Horizontal glyph scale.
     hs: f32,
+    /// For a font with no space glyph (many of LaTeX's): how wide a space is left
+    /// between words, in ems. The words are then drawn one by one.
+    gap: Option<f32>,
+}
+
+/// The space left between words drawn in a font that has no space glyph, in ems.
+const WORD_GAP: f32 = 1.0 / 3.0;
+/// Most other copies of a font on a page asked for a character one of them lacks.
+const MAX_SIBLING_FONTS: usize = 8;
+/// Most page objects looked at for those copies.
+const MAX_FONT_SCAN: i32 = 50_000;
+
+/// A font's name without the tag a subset has before it ("ABCDEF+Times" is Times).
+pub(super) fn base_font_name(name: &str) -> &str {
+    match name.split_once('+') {
+        Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
+        _ => name,
+    }
 }
 
 /// The styles a text is drawn in. A plain block has one; a block made from a
@@ -559,6 +577,10 @@ struct Was<'o> {
 enum Look {
     Run(u32),
     Source,
+    /// Another copy of the font on the page (its handle), in the look of an object
+    /// (`Some`) or of the block: files often embed one font as several subsets, and
+    /// one may have the glyph another lacks.
+    Sibling(Option<u32>, usize),
     Installed(Option<u32>),
 }
 
@@ -935,6 +957,24 @@ impl<'a, 'l> Writer<'a, 'l> {
             }
         }
         let drawable: HashMap<usize, HashSet<char>> = wanted.iter().map(|(&f, set)| (f, self.covers(page, f as FPDF_FONT, set))).collect();
+        // A character a font lacks may be in another copy of that font on the page.
+        let mut stand_in: HashMap<(usize, char), usize> = HashMap::new();
+        for (&f, set) in &wanted {
+            let mut missing: std::collections::BTreeSet<char> = set.iter().copied().filter(|c| !drawable[&f].contains(c)).collect();
+            if missing.is_empty() {
+                continue;
+            }
+            for other in self.siblings(page, f as FPDF_FONT) {
+                let has = self.covers(page, other, &missing);
+                for c in has {
+                    missing.remove(&c);
+                    stand_in.insert((f, c), other as usize);
+                }
+                if missing.is_empty() {
+                    break;
+                }
+            }
+        }
 
         // Each character's look; a space goes with what is before it.
         let mut looks: Vec<(Look, f32)> = Vec::with_capacity(chars.len());
@@ -942,8 +982,14 @@ impl<'a, 'l> Writer<'a, 'l> {
             let look = match asked[k] {
                 _ if (c.is_whitespace() || in_math(at)) && k > 0 => looks[k - 1],
                 Some((look, f, line)) if c.is_whitespace() || c.is_control() || drawable.get(&(f as usize)).is_some_and(|d| d.contains(&c)) => (look, line),
-                Some((Look::Run(o), _, line)) => (Look::Installed(Some(o)), line),
-                _ => (Look::Installed(None), 0.0),
+                Some((look, f, line)) => {
+                    let like = if let Look::Run(o) = look { Some(o) } else { None };
+                    match stand_in.get(&(f as usize, c)) {
+                        Some(&other) => (Look::Sibling(like, other), line),
+                        None => (Look::Installed(like), if like.is_some() { line } else { 0.0 }),
+                    }
+                }
+                None => (Look::Installed(None), 0.0),
             };
             looks.push(look);
         }
@@ -972,24 +1018,36 @@ impl<'a, 'l> Writer<'a, 'l> {
             let read = |i: u32| objects.get(&i).and_then(|o| o.as_ref());
             let has = theirs[look].as_str();
             let has = if has.trim().is_empty() { " " } else { has };
-            let style = match *look {
-                Look::Source => Style { font: source.unwrap_or(std::ptr::null_mut()), metrics: Metrics::Pdf(source.unwrap_or(std::ptr::null_mut())), size: bl.size, color: bl.color, drop: 0.0, hs: bl.h_scale },
-                Look::Installed(None) => {
-                    let (font, metrics) = self.font_for(&bl.font, has)?;
-                    Style { font, metrics, size: bl.size, color: bl.color, drop: 0.0, hs: bl.h_scale }
-                }
-                Look::Run(o) | Look::Installed(Some(o)) => {
-                    let Some((font, t)) = read(o) else { return Err("A text object of the paragraph could not be read".into()) };
+            // The look of the block, or of the object the characters came from.
+            let (size, color, drop) = match *look {
+                Look::Run(o) | Look::Sibling(Some(o), _) | Look::Installed(Some(o)) => {
+                    let Some((_, t)) = read(o) else { return Err("A text object of the paragraph could not be read".into()) };
                     let drop = t.baseline - lines_of[look];
-                    let drop = if drop.abs() < 0.02 * t.size { 0.0 } else { drop };
-                    if matches!(look, Look::Run(_)) {
-                        Style { font: *font, metrics: Metrics::Pdf(*font), size: t.size, color: t.color, drop, hs: own_scale }
-                    } else {
-                        // An installed font as near the run's as there is: its weight and slant.
-                        let spec = self.fonts.resolve_display(&t.font_spec, t.font_flags, has);
-                        let (font, metrics) = self.font_for(&spec, has)?;
-                        Style { font, metrics, size: t.size, color: t.color, drop, hs: bl.h_scale }
-                    }
+                    (t.size, t.color, if drop.abs() < 0.02 * t.size { 0.0 } else { drop })
+                }
+                _ => (bl.size, bl.color, 0.0),
+            };
+            // A font of the page, or an installed one.
+            let of_page = match *look {
+                Look::Run(o) => read(o).map(|(f, _)| (*f, own_scale)),
+                Look::Source => source.map(|f| (f, bl.h_scale)),
+                Look::Sibling(like, f) => Some((f as FPDF_FONT, if like.is_some() { own_scale } else { bl.h_scale })),
+                Look::Installed(_) => None,
+            };
+            let style = match of_page {
+                Some((font, hs)) => {
+                    // Words are set apart by hand when the font has no space to set between them.
+                    let gap = (has.contains(' ') && !self.has_space(page, font, has)).then_some(WORD_GAP);
+                    Style { font, metrics: Metrics::Pdf(font), size, color, drop, hs, gap }
+                }
+                None => {
+                    // An installed font as near the run's as there is: its weight and slant.
+                    let spec = match *look {
+                        Look::Installed(Some(o)) => read(o).map(|(_, t)| self.fonts.resolve_display(&t.font_spec, t.font_flags, has)),
+                        _ => None,
+                    };
+                    let (font, metrics) = self.font_for(spec.as_ref().unwrap_or(&bl.font), has)?;
+                    Style { font, metrics, size, color, drop, hs: bl.h_scale, gap: None }
                 }
             };
             styles.push(style);
@@ -1032,6 +1090,52 @@ impl<'a, 'l> Writer<'a, 'l> {
         drawn.into_iter().filter(|c| self.reads(page, font, &c.to_string())).collect()
     }
 
+    /// The other fonts on `page` that are `font` under another tag: the same font
+    /// embedded again, often as a subset with other glyphs.
+    fn siblings(&self, page: &Page, font: FPDF_FONT) -> Vec<FPDF_FONT> {
+        let b = self.doc.lib.b();
+        let name_of = |f: FPDF_FONT| read_cstr(|buf, len| unsafe { b.FPDFFont_GetBaseFontName(f, buf, len) });
+        let name = name_of(font);
+        let wanted = base_font_name(&name);
+        let mut out: Vec<FPDF_FONT> = Vec::new();
+        if wanted.is_empty() {
+            return out;
+        }
+        for i in 0..page.object_count().clamp(0, MAX_FONT_SCAN) {
+            let obj = page.object(i);
+            if obj.is_null() || unsafe { b.FPDFPageObj_GetType(obj) } != FPDF_PAGEOBJ_TEXT {
+                continue;
+            }
+            let f = unsafe { b.FPDFTextObj_GetFont(obj) };
+            if f.is_null() || f == font || out.contains(&f) || base_font_name(&name_of(f)) != wanted {
+                continue;
+            }
+            out.push(f);
+            if out.len() == MAX_SIBLING_FONTS {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Whether `font` sets a space between words: `text` (which it can write) reads
+    /// back with its spaces when written with it. A font with no space glyph (TeX
+    /// sets each word in its place) writes one of no width, and the words read as one.
+    fn has_space(&self, page: &Page, font: FPDF_FONT, text: &str) -> bool {
+        let Some(c) = text.chars().find(|c| !c.is_whitespace()) else { return true };
+        let mut width = 0f32;
+        let wide = unsafe { self.doc.lib.b().FPDFFont_GetGlyphWidth(font, ' ' as u32, 12.0, &mut width) } != 0 && width > 0.0;
+        wide && self.reads(page, font, &format!("{c} {c}"))
+    }
+
+    /// How wide `t` is in `style`, before its horizontal scale.
+    fn width_in(&self, style: &Style, t: &str) -> f32 {
+        match style.gap {
+            None => self.measure(&style.metrics, style.size, t),
+            Some(gap) => t.split(' ').map(|w| self.measure(&style.metrics, style.size, w)).sum::<f32>() + t.matches(' ').count() as f32 * gap * style.size,
+        }
+    }
+
     /// Whether `text`, written with `font` into a probe text object on `page`, reads
     /// back as it was written.
     fn reads(&self, page: &Page, font: FPDF_FONT, text: &str) -> bool {
@@ -1061,7 +1165,7 @@ impl<'a, 'l> Writer<'a, 'l> {
         let mut width = 0.0;
         for (style, piece) in styled_pieces(set, st, at, s) {
             let style = &st.styles[style];
-            width += inline::measure(piece, &set.widths, &mut |t| self.measure(&style.metrics, style.size, t) * style.hs);
+            width += inline::measure(piece, &set.widths, &mut |t| self.width_in(style, t) * style.hs);
         }
         width
     }
@@ -1363,6 +1467,18 @@ impl<'a, 'l> Writer<'a, 'l> {
                 let look = &st.styles[style];
                 for part in inline::pieces(piece) {
                     match part {
+                        // In a font with no space, each word is set where it goes.
+                        inline::Piece::Text(s) if look.gap.is_some() => {
+                            for (n, word) in s.split(' ').enumerate() {
+                                if n > 0 {
+                                    x += look.gap.unwrap_or(0.0) * look.size * look.hs;
+                                }
+                                if !word.is_empty() {
+                                    drawn.push((x, i, Ok((style, word.to_string()))));
+                                    x += self.measure(&look.metrics, look.size, word) * look.hs;
+                                }
+                            }
+                        }
                         inline::Piece::Text(s) => {
                             drawn.push((x, i, Ok((style, s.to_string()))));
                             x += self.measure(&look.metrics, look.size, s) * look.hs;
