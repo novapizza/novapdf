@@ -39,7 +39,7 @@ fn texts(lines: &[Line]) -> Vec<&str> {
 }
 
 fn paragraphs(items: &[TextObj]) -> (Vec<Line>, Vec<Vec<usize>>) {
-    let lines = build_lines(items);
+    let lines = build_lines(items, &[]);
     let groups = group_paragraphs(&lines, items, &[]);
     (lines, groups)
 }
@@ -92,14 +92,14 @@ fn collapse_spaces_merges_runs_of_spaces_only() {
 
 #[test]
 fn no_items_no_lines() {
-    assert!(build_lines(&[]).is_empty());
+    assert!(build_lines(&[], &[]).is_empty());
 }
 
 #[test]
 fn runs_on_a_baseline_join_in_x_order() {
     // Given right-to-left on purpose.
     let items = [run(0, "world", 110.0, 100.0, 30.0, 12.0), run(1, "Hello", 72.0, 100.0, 30.0, 12.0)];
-    let lines = build_lines(&items);
+    let lines = build_lines(&items, &[]);
     assert_eq!(texts(&lines), ["Hello world"]);
     let l = &lines[0];
     assert_eq!(l.items, [1, 0]);
@@ -113,33 +113,33 @@ fn runs_on_a_baseline_join_in_x_order() {
 fn small_gaps_do_not_insert_spaces() {
     // 0.5 pt is kerning, not a word gap (threshold 0.18 em).
     let items = [run(0, "Hel", 72.0, 100.0, 20.0, 12.0), run(1, "lo", 92.5, 100.0, 10.0, 12.0)];
-    assert_eq!(texts(&build_lines(&items)), ["Hello"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["Hello"]);
     // A run that already carries the space does not get a second one.
     let items = [run(0, "Hello ", 72.0, 100.0, 30.0, 12.0), run(1, "world", 110.0, 100.0, 30.0, 12.0)];
-    assert_eq!(texts(&build_lines(&items)), ["Hello world"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["Hello world"]);
     let items = [run(0, "Hello", 72.0, 100.0, 30.0, 12.0), run(1, "  world  ", 110.0, 100.0, 30.0, 12.0)];
-    assert_eq!(texts(&build_lines(&items)), ["Hello world"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["Hello world"]);
 }
 
 #[test]
 fn wide_gaps_split_columns() {
     // Gap of 1.2 em (14.4 pt) or more starts a new line segment.
     let items = [run(0, "Left", 72.0, 100.0, 30.0, 12.0), run(1, "Right", 117.0, 100.0, 30.0, 12.0)];
-    assert_eq!(texts(&build_lines(&items)), ["Left", "Right"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["Left", "Right"]);
     let items = [run(0, "Left", 72.0, 100.0, 30.0, 12.0), run(1, "Right", 116.0, 100.0, 30.0, 12.0)];
-    assert_eq!(texts(&build_lines(&items)), ["Left Right"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["Left Right"]);
 }
 
 #[test]
 fn baseline_tolerance_is_three_tenths_of_an_em() {
     let items = [run(0, "a", 72.0, 100.0, 6.0, 12.0), run(1, "b", 80.0, 103.0, 6.0, 12.0)];
-    assert_eq!(build_lines(&items).len(), 1);
+    assert_eq!(build_lines(&items, &[]).len(), 1);
     let items = [run(0, "a", 72.0, 100.0, 6.0, 12.0), run(1, "b", 80.0, 104.0, 6.0, 12.0)];
-    let lines = build_lines(&items);
+    let lines = build_lines(&items, &[]);
     assert_eq!(texts(&lines), ["a", "b"]);
     // Lines come out top to bottom regardless of input order.
     let items = [run(0, "low", 72.0, 300.0, 20.0, 12.0), run(1, "high", 72.0, 100.0, 20.0, 12.0)];
-    assert_eq!(texts(&build_lines(&items)), ["high", "low"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["high", "low"]);
 }
 
 // ---------- scripts ----------
@@ -160,7 +160,7 @@ fn scripts_stay_on_their_line() {
         script(3, "inal", 105.3, -5.0, 12.0),
         run(4, ", answer", 118.0, 100.0, 40.0, 10.0),
     ];
-    let lines = build_lines(&items);
+    let lines = build_lines(&items, &[]);
     assert_eq!(texts(&lines), ["SQL qtfinal, answer"]);
     // The line keeps its own size, baseline and height.
     let l = &lines[0];
@@ -179,20 +179,20 @@ fn a_script_of_several_runs_on_two_rows_is_one_script() {
         script(2, "0.95n", 78.2, 2.4, 16.0),
         script(3, ")", 94.4, 2.4, 3.0),
     ];
-    assert_eq!(texts(&build_lines(&items)), ["l(0.95n)"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["l(0.95n)"]);
 }
 
 #[test]
 fn what_is_not_a_script_keeps_its_row() {
     // A limit under an operator sits lower than a subscript does.
     let items = [run(0, "S", 72.0, 100.0, 8.0, 10.0), script(1, "i=1", 72.5, 11.0, 7.0)];
-    assert_eq!(texts(&build_lines(&items)), ["S", "i=1"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["S", "i=1"]);
     // Small text that starts well after the larger text is not its script.
     let items = [run(0, "Body", 72.0, 100.0, 30.0, 10.0), script(1, "note", 110.0, -5.0, 14.0)];
-    assert_eq!(texts(&build_lines(&items)), ["note", "Body"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["note", "Body"]);
     // Nor is text of the line's own size on the next line.
     let items = [run(0, "one", 72.0, 100.0, 30.0, 10.0), run(1, "two", 72.0, 104.0, 30.0, 10.0)];
-    assert_eq!(build_lines(&items).len(), 2);
+    assert_eq!(build_lines(&items, &[]).len(), 2);
 }
 
 // ---------- mathematics in a line ----------
@@ -219,7 +219,7 @@ fn math_run(index: u32, text: &str, x: f32, baseline: f32, size: f32, w: f32) ->
 fn with_math(parts: Vec<(TextObj, Vec<Glyph>)>, budget: &mut usize) -> Vec<Line> {
     let glyphs: HashMap<usize, Vec<Glyph>> = parts.iter().enumerate().filter(|(_, p)| !p.1.is_empty()).map(|(i, p)| (i, p.1.clone())).collect();
     let items: Vec<TextObj> = parts.into_iter().map(|p| p.0).collect();
-    let mut lines = build_lines(&items);
+    let mut lines = build_lines(&items, &[]);
     inline_math(&mut lines, &items, &glyphs, &[], budget);
     lines
 }
@@ -271,7 +271,7 @@ fn a_paragraph_carries_its_mathematics_and_is_not_measured_by_it() {
     ];
     let glyphs: HashMap<usize, Vec<Glyph>> = HashMap::from([(1, parts[1].1.clone())]);
     let items: Vec<TextObj> = parts.into_iter().map(|p| p.0).collect();
-    let mut lines = build_lines(&items);
+    let mut lines = build_lines(&items, &[]);
     inline_math(&mut lines, &items, &glyphs, &[], &mut 1000);
     let groups = group_paragraphs(&lines, &items, &[]);
     assert_eq!(groups.len(), 1);
@@ -285,7 +285,7 @@ fn a_paragraph_carries_its_mathematics_and_is_not_measured_by_it() {
 #[test]
 fn dominant_style_covers_most_characters() {
     let items = [run(0, "Hi", 72.0, 100.0, 12.0, 12.0), run(1, "much longer text", 86.0, 100.0, 60.0, 8.0)];
-    let lines = build_lines(&items);
+    let lines = build_lines(&items, &[]);
     assert_eq!(lines.len(), 1);
     let l = &lines[0];
     assert_eq!(l.style, 1);
@@ -298,21 +298,21 @@ fn near_identical_styles_are_not_mixed() {
     let mut b = run(1, "world", 110.0, 100.0, 30.0, 12.5);
     b.color = [20, 20, 20];
     let items = [run(0, "Hello", 72.0, 100.0, 30.0, 12.0), b];
-    assert!(!build_lines(&items)[0].mixed);
+    assert!(!build_lines(&items, &[])[0].mixed);
     let mut c = run(1, "world", 110.0, 100.0, 30.0, 12.0);
     c.color = [200, 0, 0];
     let items = [run(0, "Hello", 72.0, 100.0, 30.0, 12.0), c];
-    assert!(build_lines(&items)[0].mixed, "red word in black text");
+    assert!(build_lines(&items, &[])[0].mixed, "red word in black text");
     let mut d = run(1, "world", 110.0, 100.0, 30.0, 12.0);
     d.font_name = "Helvetica-Bold".into();
     let items = [run(0, "Hello", 72.0, 100.0, 30.0, 12.0), d];
-    assert!(build_lines(&items)[0].mixed, "bold word");
+    assert!(build_lines(&items, &[])[0].mixed, "bold word");
 }
 
 #[test]
 fn trailing_spaces_are_trimmed_and_inner_ones_collapsed() {
     let items = [run(0, "a  b   ", 72.0, 100.0, 30.0, 12.0)];
-    assert_eq!(texts(&build_lines(&items)), ["a b"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["a b"]);
 }
 
 // ---------- group_paragraphs ----------
@@ -388,7 +388,7 @@ fn a_rule_between_lines_keeps_table_cells_apart() {
         ("and-more", 72.0, 160.0, 128.0),
         ("Row-filters", 72.0, 160.0, 142.0),
     ]);
-    let lines = build_lines(&items);
+    let lines = build_lines(&items, &[]);
     let borders = [rule(66.0, 170.0, 104.0), rule(66.0, 170.0, 132.0)];
     assert_eq!(group_paragraphs(&lines, &items, &borders), [vec![0], vec![1, 2], vec![3]]);
     // Without them the cells read as one paragraph.
@@ -438,7 +438,7 @@ fn step_numbers_are_told_from_other_text() {
 #[test]
 fn an_underline_does_not_split_a_paragraph() {
     let items = lines_of(&[("one", 72.0, 372.0, 100.0), ("two", 72.0, 372.0, 114.0)]);
-    let lines = build_lines(&items);
+    let lines = build_lines(&items, &[]);
     // Under the first line, as wide as its text; and a strike through the second.
     let marks = [rule(72.0, 372.0, 101.5), rule(60.0, 380.0, 110.0)];
     assert_eq!(group_paragraphs(&lines, &items, &marks), [vec![0, 1]]);
@@ -597,10 +597,10 @@ fn watermark_keys_ignore_case_and_spacing_and_are_bounded() {
 fn cjk_runs_join_without_spaces() {
     // A gap between CJK runs is spacing, not a word break.
     let items = vec![run(0, "中文", 0.0, 100.0, 24.0, 12.0), run(1, "文本", 30.0, 100.0, 24.0, 12.0)];
-    assert_eq!(texts(&build_lines(&items)), ["中文文本"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["中文文本"]);
     // Latin next to CJK keeps the space a gap stands for.
     let items = vec![run(0, "中文", 0.0, 100.0, 24.0, 12.0), run(1, "PDF", 30.0, 100.0, 20.0, 12.0)];
-    assert_eq!(texts(&build_lines(&items)), ["中文 PDF"]);
+    assert_eq!(texts(&build_lines(&items, &[])), ["中文 PDF"]);
 }
 
 #[test]
@@ -618,4 +618,206 @@ fn cjk_join_needs_cjk_on_both_sides() {
     assert!(!cjk_join("中", "a"));
     assert!(!cjk_join("a", "文"));
     assert!(!cjk_join("", "文"));
+}
+
+// ---------- column_align ----------
+
+mod columns {
+    use super::*;
+
+    /// A one-line paragraph from `x0` to `x1` on the row at `y`.
+    fn cell(x0: f32, x1: f32, y: f32) -> Paragraph {
+        Paragraph {
+            id: 0,
+            object_indices: vec![],
+            bounds: Rect { x: x0, y, width: x1 - x0, height: 10.0 },
+            text: "x".into(),
+            font: FontSpec { family: "Helvetica".into(), bold: false, italic: false },
+            source_font: "Helvetica".into(),
+            size: 10.0,
+            color: [0, 0, 0],
+            line_height: 1.2,
+            first_baseline: y + 8.0,
+            align: Align::Left,
+            wrap: false,
+            line_count: 1,
+            indent: 0.0,
+            h_scale: 1.0,
+            mixed_styles: false,
+            source_object: None,
+            lines: vec![],
+        }
+    }
+
+    fn aligned(mut cells: Vec<Paragraph>) -> Vec<Align> {
+        column_align(&mut cells);
+        cells.iter().map(|c| c.align).collect()
+    }
+
+    #[test]
+    fn a_column_of_numbers_that_share_a_right_edge_is_right_aligned() {
+        // "600", "140", "90", "56", "56": two pairs as wide as each other.
+        let got = aligned(vec![cell(380.0, 400.0, 100.0), cell(380.0, 400.0, 120.0), cell(386.7, 400.0, 140.0), cell(386.7, 400.0, 160.0), cell(393.3, 400.0, 180.0)]);
+        assert_eq!(got, [Align::Right; 5]);
+    }
+
+    #[test]
+    fn a_column_that_shares_a_left_edge_or_both_edges_stays_left_aligned() {
+        assert_eq!(aligned(vec![cell(72.0, 100.0, 100.0), cell(72.0, 130.0, 120.0), cell(72.0, 90.0, 140.0)]), [Align::Left; 3]);
+        // Cells as wide as each other share every edge.
+        assert_eq!(aligned(vec![cell(72.0, 100.0, 100.0), cell(72.0, 100.0, 120.0)]), [Align::Left; 2]);
+        // A line alone, and lines that share nothing.
+        assert_eq!(aligned(vec![cell(72.0, 100.0, 100.0)]), [Align::Left]);
+        assert_eq!(aligned(vec![cell(72.0, 100.0, 100.0), cell(80.0, 130.0, 120.0)]), [Align::Left; 2]);
+    }
+
+    #[test]
+    fn a_column_that_shares_a_centre_is_centred() {
+        assert_eq!(aligned(vec![cell(190.0, 210.0, 100.0), cell(180.0, 220.0, 120.0), cell(195.0, 205.0, 140.0)]), [Align::Center; 3]);
+    }
+
+    #[test]
+    fn only_one_line_paragraphs_of_the_same_size_in_the_same_column_count() {
+        // Beside it, not over or under it: another column.
+        assert_eq!(aligned(vec![cell(380.0, 400.0, 100.0), cell(300.0, 380.0, 100.0), cell(410.0, 430.0, 100.0)]), [Align::Left; 3]);
+        // A heading in larger text ending at the same edge says nothing.
+        let mut heading = cell(300.0, 400.0, 60.0);
+        heading.size = 16.0;
+        assert_eq!(aligned(vec![heading, cell(380.0, 400.0, 100.0)]), [Align::Left; 2]);
+        // A paragraph of several lines keeps the alignment its own lines gave it,
+        // and is no witness for a cell.
+        let mut para = cell(350.0, 400.0, 200.0);
+        para.line_count = 3;
+        para.align = Align::Justify;
+        let got = aligned(vec![para, cell(380.0, 400.0, 100.0)]);
+        assert_eq!(got, [Align::Justify, Align::Left]);
+    }
+}
+
+// ---------- table columns ----------
+
+mod table_columns {
+    use super::*;
+
+    /// A thin vertical rule at `x`, from `y0` down to `y1`.
+    fn post(x: f32, y0: f32, y1: f32) -> Bar {
+        Bar { index: 0, x0: x - 0.25, y0, x1: x + 0.25, y1 }
+    }
+
+    /// The characters of `text` set from `x`, each `w` wide, the pen moved on `gap`
+    /// more after those in `gaps` (by character index), as `TJ` spaces a row's cells
+    /// apart.
+    fn chars(text: &str, x: f32, w: f32, gaps: &[usize], gap: f32) -> Vec<CutChar> {
+        let mut at = x;
+        text.chars()
+            .enumerate()
+            .map(|(k, ch)| {
+                let c = CutChar { ch, x0: at, x1: at + w, ox: at, generated: false };
+                at += w + if gaps.contains(&k) { gap } else { 0.0 };
+                c
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_post_is_a_thin_vertical_rule() {
+        assert!(is_post(100.0, 10.0, 100.5, 40.0));
+        assert!(!is_post(100.0, 10.0, 102.0, 40.0), "too wide");
+        assert!(!is_post(100.0, 10.0, 100.5, 11.0), "too short");
+        assert!(!is_post(10.0, 100.0, 40.0, 100.5), "a horizontal rule");
+    }
+
+    #[test]
+    fn a_border_cuts_a_run_between_its_characters() {
+        // "67,618 records 106,206 records" at 9 pt from x 100 to 260, baseline 130.
+        let t = run(76, "67,618 records 106,206 records", 100.0, 130.0, 160.0, 9.0);
+        assert_eq!(cuts_through(&t, &[post(180.0, 120.0, 160.0)]), [180.0]);
+        // Word draws one rule per cell: two side by side are one border.
+        assert_eq!(cuts_through(&t, &[post(180.0, 120.0, 160.0), post(180.4, 120.0, 160.0)]).len(), 1);
+        // A border at the run's ends, or one that stops above its line, cuts nothing.
+        assert!(cuts_through(&t, &[post(100.5, 120.0, 160.0), post(259.5, 120.0, 160.0)]).is_empty());
+        assert!(cuts_through(&t, &[post(180.0, 100.0, 120.0)]).is_empty());
+    }
+
+    #[test]
+    fn a_run_cut_at_a_border_is_one_run_per_cell() {
+        let text = "67,618 records 106,206 records";
+        let t = run(76, text, 100.0, 130.0, 160.0, 9.0);
+        // After the space after "records" (index 14) is where the row's gap is.
+        let cs = chars(text, 100.0, 4.0, &[14], 36.0);
+        let parts = cut_run(&t, &[160.0], &cs).unwrap();
+        assert_eq!(parts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["67,618 records ", "106,206 records"]);
+        assert!(parts.iter().all(|p| p.index == 76), "each draws with the object");
+        assert_eq!((parts[0].ox, parts[0].x0, parts[0].x1), (100.0, 100.0, 156.0));
+        assert_eq!((parts[1].ox, parts[1].x0), (196.0, 196.0));
+        assert_eq!(parts[1].baseline, 130.0);
+    }
+
+    #[test]
+    fn a_run_with_only_spaces_past_a_border_starts_where_its_text_does() {
+        // Word's " 27 tables ": the first space is in the cell before.
+        let text = " 27 tables";
+        let t = run(67, text, 90.0, 130.0, 50.0, 9.0);
+        let cs = chars(text, 90.0, 4.0, &[0], 11.0);
+        let parts = cut_run(&t, &[104.5], &cs).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!((parts[0].text.as_str(), parts[0].ox), ("27 tables", 105.0));
+    }
+
+    #[test]
+    fn a_space_pdfium_put_in_goes_by_its_origin() {
+        let t = run(5, "ab cd", 100.0, 130.0, 60.0, 9.0);
+        let mut cs = chars("ab cd", 100.0, 5.0, &[2], 40.0);
+        // A generated space has no box: where it starts says which cell it is in.
+        cs[2] = CutChar { ch: ' ', x0: 0.0, x1: 0.0, ox: 110.0, generated: true };
+        let parts = cut_run(&t, &[130.0], &cs).unwrap();
+        assert_eq!(parts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["ab ", "cd"]);
+    }
+
+    #[test]
+    fn characters_that_do_not_read_as_the_run_cut_nothing() {
+        let t = run(5, "ab cd", 100.0, 130.0, 60.0, 9.0);
+        assert!(cut_run(&t, &[130.0], &chars("ab ce", 100.0, 5.0, &[2], 40.0)).is_none());
+        assert!(cut_run(&t, &[130.0], &[]).is_none());
+    }
+
+    #[test]
+    fn runs_with_a_border_between_them_are_two_lines() {
+        // Cells packed close: the gap is less than the one that splits a row.
+        let items = vec![run(0, "4 records", 100.0, 130.0, 40.0, 9.0), run(1, "383 records", 145.0, 130.0, 50.0, 9.0)];
+        assert_eq!(texts(&build_lines(&items, &[])), ["4 records 383 records"]);
+        assert_eq!(texts(&build_lines(&items, &[post(142.5, 120.0, 160.0)])), ["4 records", "383 records"]);
+        // A border of another row runs past neither.
+        assert_eq!(texts(&build_lines(&items, &[post(142.5, 140.0, 180.0)])), ["4 records 383 records"]);
+    }
+
+    #[test]
+    fn a_row_border_drawn_in_pieces_is_one_rule() {
+        let joined = join_rules(&[rule(412.0, 483.0, 98.8), rule(341.0, 411.7, 98.8), rule(270.0, 340.4, 98.9), rule(500.0, 550.0, 98.8)]);
+        let spans: Vec<(f32, f32)> = joined.iter().map(|r| (r.x0, r.x1)).collect();
+        assert_eq!(spans, [(270.0, 483.0), (500.0, 550.0)], "touching pieces join; a gap keeps them apart");
+        // Rules of two rows stay two.
+        assert_eq!(join_rules(&[rule(0.0, 10.0, 50.0), rule(10.0, 20.0, 60.0)]).len(), 2);
+    }
+
+    #[test]
+    fn a_heading_over_a_cell_stays_apart_across_a_border_in_pieces() {
+        // "Seed Data" spans the columns; "Learning" is in the second, set a little
+        // to its left, so it reads as the second line of an indented paragraph.
+        let items = vec![run(0, "Seed Data", 392.5, 94.6, 38.6, 9.0), run(1, "Learning", 358.5, 108.2, 35.5, 9.0)];
+        let lines = build_lines(&items, &[]);
+        assert_eq!(group_paragraphs(&lines, &items, &[]).len(), 1);
+        // The border under the heading, one piece per cell below it.
+        let pieces = [rule(340.9, 411.7, 98.85), rule(411.7, 412.1, 98.85), rule(412.1, 483.0, 98.85)];
+        assert_eq!(group_paragraphs(&lines, &items, &pieces).len(), 2);
+    }
+
+    #[test]
+    fn a_paragraph_names_each_object_once() {
+        // Two runs of one object, on two lines of one paragraph.
+        let items = vec![run(7, "first line of it", 72.0, 100.0, 100.0, 12.0), run(7, "second line", 72.0, 114.0, 70.0, 12.0)];
+        let p = paragraph(&items);
+        assert_eq!(p.object_indices, [7]);
+        assert!(p.lines.iter().all(|l| l.objects == [7]));
+    }
 }

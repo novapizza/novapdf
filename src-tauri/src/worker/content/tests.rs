@@ -3,7 +3,7 @@
 use super::*;
 
 fn text(x: f32, y: f32) -> ObjDesc {
-    ObjDesc { kind: ObjKind::Text, origin: Some((x, y)) }
+    ObjDesc { kind: ObjKind::Text, origin: Some((x, y)), bounds: None }
 }
 fn run(content: &str, objects: &[ObjDesc], remove: &[u32]) -> String {
     String::from_utf8(remove_objects(content.as_bytes(), objects, remove).unwrap()).unwrap()
@@ -35,20 +35,168 @@ fn uses_the_ctm_for_positions() {
 #[test]
 fn swaps_an_inline_picture_and_keeps_the_rest() {
     let c = "q 20 0 0 10 5 5 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x7f EI Q (x) Tj";
-    let objects = [ObjDesc { kind: ObjKind::Image, origin: None }];
-    let out = rewrite_objects(c.as_bytes(), &objects, &[], &[(0, b"q /New Do Q".to_vec())]).unwrap();
+    let objects = [ObjDesc { kind: ObjKind::Image, origin: None, bounds: None }];
+    let out = rewrite_objects(c.as_bytes(), &objects, &[], &[(0, b"q /New Do Q".to_vec())], &[]).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "q 20 0 0 10 5 5 cm q /New Do Q Q (x) Tj");
     // Replacing and removing the same picture is refused.
-    assert!(rewrite_objects(c.as_bytes(), &objects, &[0], &[(0, b"x".to_vec())]).is_err());
+    assert!(rewrite_objects(c.as_bytes(), &objects, &[0], &[(0, b"x".to_vec())], &[]).is_err());
     // Nothing to do: the content as it was.
-    assert_eq!(rewrite_objects(c.as_bytes(), &objects, &[], &[]).unwrap(), c.as_bytes());
+    assert_eq!(rewrite_objects(c.as_bytes(), &objects, &[], &[], &[]).unwrap(), c.as_bytes());
+}
+
+fn mv(index: u32, dx: f32, dy: f32) -> Move {
+    Move { index, dx, dy }
+}
+fn moved_by(content: &str, objects: &[ObjDesc], moves: &[Move]) -> Result<String, String> {
+    rewrite_objects(content.as_bytes(), objects, &[], &[], moves).map(|b| String::from_utf8(b).unwrap())
+}
+fn at(kind: ObjKind, bounds: [f32; 4]) -> ObjDesc {
+    ObjDesc { kind, origin: None, bounds: Some(bounds) }
+}
+
+#[test]
+fn moves_a_run_and_leaves_the_runs_after_it_where_they_were() {
+    // 12 pt text: 6 pt along the line is half an em (-500), 3 pt up is the rise.
+    let c = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (A) Tj (B) Tj ET";
+    let objs = [text(72.0, 700.0), ObjDesc { kind: ObjKind::Text, origin: None, bounds: None }];
+    let out = moved_by(c, &objs, &[mv(0, 6.0, 3.0)]).unwrap();
+    assert_eq!(out, "BT /F1 12 Tf 1 0 0 1 72 700 Tm [-500] TJ 3 Ts (A) Tj [500] TJ 0 Ts (B) Tj ET");
+    // A run that starts where another ended is moved the same way: no matrix needed.
+    let out = moved_by(c, &objs, &[mv(1, -12.0, 0.0)]).unwrap();
+    assert_eq!(out, "BT /F1 12 Tf 1 0 0 1 72 700 Tm (A) Tj [1000] TJ 0 Ts (B) Tj [-1000] TJ 0 Ts ET");
+}
+
+#[test]
+fn a_moved_run_follows_its_matrix_scale_and_rise() {
+    // Text twice as large through the matrix, 50% wide, already raised by 2.
+    let c = "BT /F1 10 Tf 50 Tz 2 Ts 2 0 0 2 10 20 Tm (x) Tj ET";
+    let out = moved_by(c, &[text(10.0, 24.0)], &[mv(0, 10.0, -4.0)]).unwrap();
+    assert_eq!(out, "BT /F1 10 Tf 50 Tz 2 Ts 2 0 0 2 10 20 Tm [-1000] TJ 0 Ts (x) Tj [1000] TJ 2 Ts ET");
+    // Turned a quarter: along the line is up the page.
+    let c = "BT /F1 10 Tf 0 1 -1 0 100 100 Tm (x) Tj ET";
+    let out = moved_by(c, &[text(100.0, 100.0)], &[mv(0, 0.0, 5.0)]).unwrap();
+    assert_eq!(out, "BT /F1 10 Tf 0 1 -1 0 100 100 Tm [-500] TJ 0 Ts (x) Tj [500] TJ 0 Ts ET");
+    // The state q saved comes back: the second run is 20 pt again.
+    let c = "BT /F1 20 Tf q /F1 10 Tf Q 1 0 0 1 0 0 Tm (x) Tj ET";
+    let out = moved_by(c, &[text(0.0, 0.0)], &[mv(0, 10.0, 0.0)]).unwrap();
+    assert!(out.contains("[-500] TJ 0 Ts (x) Tj"));
+}
+
+#[test]
+fn quote_operators_move_to_their_line_before_the_run_is_moved() {
+    let c = "BT /F1 10 Tf 14 TL 1 0 0 1 72 700 Tm (a) ' 1 2 (b) \" ET";
+    let objs = [text(72.0, 686.0), text(72.0, 672.0)];
+    let out = moved_by(c, &objs, &[mv(0, 10.0, 0.0), mv(1, 0.0, 1.0)]).unwrap();
+    assert_eq!(
+        out,
+        "BT /F1 10 Tf 14 TL 1 0 0 1 72 700 Tm T* [-1000] TJ 0 Ts (a) Tj [1000] TJ 0 Ts 1 Tw 2 Tc T* [0] TJ 1 Ts (b) Tj [0] TJ 0 Ts ET"
+    );
+}
+
+#[test]
+fn text_that_cannot_be_moved_in_place_is_refused() {
+    // No font size seen, and a matrix that flattens the text.
+    assert!(moved_by("BT 1 0 0 1 0 0 Tm (x) Tj ET", &[text(0.0, 0.0)], &[mv(0, 1.0, 0.0)]).is_err());
+    assert!(moved_by("BT /F1 10 Tf 0 0 0 0 5 5 Tm (x) Tj ET", &[text(5.0, 5.0)], &[mv(0, 1.0, 0.0)]).is_err());
+}
+
+#[test]
+fn moves_paths_and_pictures_inside_q_and_keeps_the_rest() {
+    let path = ObjDesc { kind: ObjKind::Path, origin: None, bounds: None };
+    let image = ObjDesc { kind: ObjKind::Image, origin: None, bounds: None };
+    let c = "1 w 0 0 m 10 0 l S q 2 0 0 2 0 0 cm /Im1 Do Q sh";
+    let objs = [path.clone(), image.clone(), ObjDesc { kind: ObjKind::Shading, origin: None, bounds: None }];
+    // The path from its first operator; the picture by half the distance, inside
+    // the doubling it is drawn under.
+    let out = moved_by(c, &objs, &[mv(0, 5.0, -2.5), mv(1, 4.0, 2.0), mv(2, 1.0, 1.0)]).unwrap();
+    assert_eq!(
+        out,
+        "1 w q 1 0 0 1 5 -2.5 cm 0 0 m 10 0 l S Q q 2 0 0 2 0 0 cm q 1 0 0 1 2 1 cm /Im1 Do Q Q q 1 0 0 1 1 1 cm sh Q"
+    );
+    // A path that also sets the clip cannot be wrapped: what follows needs the clip.
+    assert!(moved_by("0 0 10 10 re W f", &[path.clone()], &[mv(0, 1.0, 0.0)]).is_err());
+    // A flattened space has no way back.
+    assert!(moved_by("q 0 0 0 0 0 0 cm /Im1 Do Q", &[image], &[mv(0, 1.0, 0.0)]).is_err());
+}
+
+#[test]
+fn a_removed_object_is_not_moved_and_only_the_first_move_counts() {
+    let c = "BT /F1 10 Tf 1 0 0 1 0 0 Tm (a) Tj ET /Im1 Do";
+    let objs = [text(0.0, 0.0), ObjDesc { kind: ObjKind::Image, origin: None, bounds: None }];
+    let out = rewrite_objects(c.as_bytes(), &objs, &[0], &[], &[mv(0, 5.0, 0.0), mv(1, 1.0, 0.0), mv(1, 9.0, 9.0), mv(7, 1.0, 1.0)]).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "BT /F1 10 Tf 1 0 0 1 0 0 Tm  ET q 1 0 0 1 1 0 cm /Im1 Do Q");
+    // A move by nothing changes nothing.
+    assert_eq!(moved_by(c, &objs, &[mv(1, 0.0, 0.0)]).unwrap(), c);
+}
+
+#[test]
+fn a_replaced_picture_is_moved_as_the_new_picture() {
+    let c = "q 20 0 0 10 5 5 cm /Im1 Do Q";
+    let objs = [ObjDesc { kind: ObjKind::Image, origin: None, bounds: None }];
+    let out = rewrite_objects(c.as_bytes(), &objs, &[], &[(0, b"q /New Do Q".to_vec())], &[mv(0, 20.0, 10.0)]).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "q 20 0 0 10 5 5 cm q 1 0 0 1 1 1 cm q /New Do Q Q Q");
+}
+
+#[test]
+fn a_move_must_stay_inside_the_clip() {
+    // A page-sized clip, as Word writes around each paragraph.
+    let c = "q 0 0 600 800 re W* n BT /F1 10 Tf 1 0 0 1 100 100 Tm (x) Tj ET Q";
+    let obj = ObjDesc { kind: ObjKind::Text, origin: Some((100.0, 100.0)), bounds: Some([100.0, 98.0, 130.0, 110.0]) };
+    assert!(moved_by(c, &[obj.clone()], &[mv(0, 50.0, 50.0)]).is_ok());
+    assert!(moved_by(c, &[obj.clone()], &[mv(0, 480.0, 0.0)]).is_err());
+    // Without bounds there is no telling.
+    assert!(moved_by(c, &[text(100.0, 100.0)], &[mv(0, 1.0, 0.0)]).is_err());
+    // After Q the clip is gone.
+    let c = "q 0 0 10 10 re W n Q /Im1 Do";
+    assert!(moved_by(c, &[at(ObjKind::Image, [0.0, 0.0, 50.0, 50.0])], &[mv(0, 500.0, 0.0)]).is_ok());
+    // Two clips: the area common to both. A closed rectangle is still one.
+    let c = "0 0 100 100 re h W n 50 50 100 100 re W n /Im1 Do";
+    let im = at(ObjKind::Image, [60.0, 60.0, 70.0, 70.0]);
+    assert!(moved_by(c, &[im.clone()], &[mv(0, 20.0, 20.0)]).is_ok());
+    assert!(moved_by(c, &[im.clone()], &[mv(0, 40.0, 0.0)]).is_err());
+    assert!(moved_by(c, &[im.clone()], &[mv(0, -20.0, 0.0)]).is_err());
+    // A clip that is not an upright rectangle: a shape, a turned one, two rectangles.
+    for clip in ["0 0 m 100 0 l 50 100 l h W n", "q 0.7 0.7 -0.7 0.7 0 0 cm 0 0 100 100 re W n", "0 0 9 9 re 0 0 100 100 re W n"] {
+        assert!(moved_by(&format!("{clip} /Im1 Do"), &[im.clone()], &[mv(0, 1.0, 0.0)]).is_err(), "{clip}");
+    }
+    // A quarter turn keeps a rectangle upright.
+    let c = "q 0 1 -1 0 100 0 cm 0 0 100 100 re W n /Im1 Do Q";
+    assert!(moved_by(c, &[im], &[mv(0, 5.0, 5.0)]).is_ok());
+}
+
+#[test]
+fn the_rise_is_part_of_a_run_origin() {
+    // PDFium reports a raised run at its raised origin; it must still pair.
+    let c = "BT /F1 10 Tf 1 0 0 1 10 20 Tm 5 Ts (x) Tj ET";
+    assert_eq!(run(c, &[text(10.0, 25.0)], &[0]), "BT /F1 10 Tf 1 0 0 1 10 20 Tm 5 Ts  ET");
+    assert!(remove_objects(c.as_bytes(), &[text(10.0, 20.0)], &[0]).is_err());
 }
 
 #[test]
 fn hides_a_run_that_a_later_run_depends_on() {
     let c = "BT 1 0 0 1 72 700 Tm (A) Tj (B) Tj ET";
-    let out = run(c, &[text(72.0, 700.0), ObjDesc { kind: ObjKind::Text, origin: None }], &[0]);
+    let out = run(c, &[text(72.0, 700.0), ObjDesc { kind: ObjKind::Text, origin: None, bounds: None }], &[0]);
     assert_eq!(out, "BT 1 0 0 1 72 700 Tm 3 Tr (A) Tj 0 Tr (B) Tj ET");
+}
+
+#[test]
+fn swaps_a_run_a_later_run_depends_on_for_its_gap_when_both_places_are_known() {
+    // "A" is 8 pt wide at 12 pt: two thirds of an em. "B" starts where it ends.
+    let c = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (A) Tj (B) Tj ET";
+    let out = run(c, &[text(72.0, 700.0), text(80.0, 700.0)], &[0]);
+    assert_eq!(out, "BT /F1 12 Tf 1 0 0 1 72 700 Tm [-666.66669] TJ (B) Tj ET");
+    // Under a scaled matrix and a horizontal scale: 16 pt on the page are 8 in text space, at 50%.
+    let c = "BT /F1 10 Tf 50 Tz 2 0 0 2 10 20 Tm (A) Tj (B) Tj ET";
+    let out = run(c, &[text(10.0, 20.0), text(26.0, 20.0)], &[0]);
+    assert_eq!(out, "BT /F1 10 Tf 50 Tz 2 0 0 2 10 20 Tm [-1600] TJ (B) Tj ET");
+    // ' and " keep their line move before the gap.
+    let c = "BT /F1 10 Tf 14 TL 1 0 0 1 72 700 Tm (a) ' (b) Tj 1 2 (c) \" (d) Tj ET";
+    let objs = [text(72.0, 686.0), text(77.0, 686.0), text(72.0, 672.0), text(82.0, 672.0)];
+    let out = run(c, &objs, &[0, 2]);
+    assert_eq!(out, "BT /F1 10 Tf 14 TL 1 0 0 1 72 700 Tm T* [-500] TJ (b) Tj 1 Tw 2 Tc T* [-1000] TJ (d) Tj ET");
+    // No font size seen: nothing to make a gap of, so the run is hidden.
+    let c = "BT 1 0 0 1 72 700 Tm (A) Tj (B) Tj ET";
+    assert_eq!(run(c, &[text(72.0, 700.0), text(80.0, 700.0)], &[0]), "BT 1 0 0 1 72 700 Tm 3 Tr (A) Tj 0 Tr (B) Tj ET");
 }
 
 #[test]
@@ -63,11 +211,11 @@ fn keeps_line_moves_of_quote_operators() {
 fn paths_images_and_shadings() {
     let c = "0 0 10 10 re f /Im1 Do 5 5 m 6 6 l S /Sh1 sh BI /W 1 /H 1 ID \x01EI\x02 EI Q";
     let objs = [
-        ObjDesc { kind: ObjKind::Path, origin: None },
-        ObjDesc { kind: ObjKind::Image, origin: None },
-        ObjDesc { kind: ObjKind::Path, origin: None },
-        ObjDesc { kind: ObjKind::Shading, origin: None },
-        ObjDesc { kind: ObjKind::Image, origin: None },
+        ObjDesc { kind: ObjKind::Path, origin: None, bounds: None },
+        ObjDesc { kind: ObjKind::Image, origin: None, bounds: None },
+        ObjDesc { kind: ObjKind::Path, origin: None, bounds: None },
+        ObjDesc { kind: ObjKind::Shading, origin: None, bounds: None },
+        ObjDesc { kind: ObjKind::Image, origin: None, bounds: None },
     ];
     let out = run(c, &objs, &[0, 1, 3, 4]);
     assert_eq!(out, "0 0 10 10 re n  5 5 m 6 6 l S   Q");
@@ -129,7 +277,7 @@ mod removal_tests {
     }
 
     fn text(x: f32, y: f32) -> ObjDesc {
-        ObjDesc { kind: ObjKind::Text, origin: Some((x, y)) }
+        ObjDesc { kind: ObjKind::Text, origin: Some((x, y)), bounds: None }
     }
 
     fn page_content(bytes: &[u8], page: u32) -> String {
@@ -144,7 +292,7 @@ mod removal_tests {
     #[test]
     fn removes_text_across_streams_and_drops_old_streams() {
         let src = pdf(&[&[S1, S2]]);
-        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![0], replace: vec![] };
+        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![0], replace: vec![], moves: vec![] };
         let out = apply_removals(&src, &[removal]).unwrap();
         let content = page_content(&out, 1);
         assert!(!content.contains("(Line one)"), "{content}");
@@ -163,7 +311,7 @@ mod removal_tests {
     #[test]
     fn only_listed_pages_change() {
         let src = pdf(&[&[S1, S2], &["BT /F1 12 Tf 1 0 0 1 72 700 Tm (Keep me) Tj ET"]]);
-        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![1], replace: vec![] };
+        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![1], replace: vec![], moves: vec![] };
         let out = apply_removals(&src, &[removal]).unwrap();
         assert!(page_content(&out, 1).contains("(Line one) Tj"));
         assert!(!page_content(&out, 1).contains("(Line two)"));
@@ -173,8 +321,8 @@ mod removal_tests {
     #[test]
     fn unmatched_or_missing_pages_are_reported_and_nothing_changes() {
         let src = pdf(&[&[S1, S2]]);
-        let wrong = PageRemoval { page: 0, objects: vec![text(300.0, 300.0)], remove: vec![0], replace: vec![] };
-        let missing = PageRemoval { page: 5, objects: vec![text(72.0, 700.0)], remove: vec![0], replace: vec![] };
+        let wrong = PageRemoval { page: 0, objects: vec![text(300.0, 300.0)], remove: vec![0], replace: vec![], moves: vec![] };
+        let missing = PageRemoval { page: 5, objects: vec![text(72.0, 700.0)], remove: vec![0], replace: vec![], moves: vec![] };
         match apply_removals(&src, &[wrong, missing]) {
             Err(RemovalError::Pages(p)) => assert_eq!(p, [0, 5]),
             other => panic!("expected page failures, got {:?}", other.map(|b| b.len())),
@@ -182,7 +330,7 @@ mod removal_tests {
     }
 
     fn picture() -> ObjDesc {
-        ObjDesc { kind: ObjKind::Image, origin: None }
+        ObjDesc { kind: ObjKind::Image, origin: None, bounds: None }
     }
 
     fn replacement(index: u32, smask: bool) -> Replacement {
@@ -196,7 +344,7 @@ mod removal_tests {
         let page1 = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (Caption) Tj ET q 100 0 0 50 72 600 cm /Im0 Do Q BT 1 0 0 1 72 580 Tm (After) Tj ET";
         let src = pdf(&[&[page1], &["q 10 0 0 10 0 0 cm /Im0 Do Q"]]);
         let objects = vec![text(72.0, 700.0), picture(), text(72.0, 580.0)];
-        let removal = PageRemoval { page: 0, objects, remove: vec![], replace: vec![replacement(1, true)] };
+        let removal = PageRemoval { page: 0, objects, remove: vec![], replace: vec![replacement(1, true)], moves: vec![] };
         let out = apply_removals(&src, &[removal]).unwrap();
         let content = page_content(&out, 1);
         assert_eq!(
@@ -228,7 +376,7 @@ mod removal_tests {
         src.clear();
         let mut doc = doc;
         doc.save_to(&mut src).unwrap();
-        let removal = PageRemoval { page: 0, objects: vec![picture(), picture()], remove: vec![], replace: vec![replacement(1, false)] };
+        let removal = PageRemoval { page: 0, objects: vec![picture(), picture()], remove: vec![], replace: vec![replacement(1, false)], moves: vec![] };
         let out = apply_removals(&src, &[removal]).unwrap();
         let content = page_content(&out, 1);
         assert!(content.contains("/NQImg0 Do Q q 1 0 0 1 0 0 cm q 1 0 0 0.5 0 0.25 cm /NQImg1 Do Q Q"), "{content}");
@@ -243,7 +391,7 @@ mod removal_tests {
         d.get_dictionary_mut(parent).unwrap().set("Resources", res);
         let mut src = Vec::new();
         d.save_to(&mut src).unwrap();
-        let removal = PageRemoval { page: 0, objects: vec![picture()], remove: vec![], replace: vec![replacement(0, false)] };
+        let removal = PageRemoval { page: 0, objects: vec![picture()], remove: vec![], replace: vec![replacement(0, false)], moves: vec![] };
         let out = apply_removals(&src, &[removal]).unwrap();
         let doc = lopdf::Document::load_mem(&out).unwrap();
         let res = doc.get_dictionary(doc.get_pages()[&1]).unwrap().get(b"Resources").unwrap().as_dict().unwrap().clone();
@@ -253,15 +401,15 @@ mod removal_tests {
     #[test]
     fn a_replacement_that_is_not_a_picture_fails_the_page() {
         let src = pdf(&[&[S1, S2]]);
-        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![], replace: vec![replacement(0, false)] };
+        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0), text(72.0, 660.0)], remove: vec![], replace: vec![replacement(0, false)], moves: vec![] };
         assert!(matches!(apply_removals(&src, &[removal]), Err(RemovalError::Pages(p)) if p == [0]));
-        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0)], remove: vec![], replace: vec![replacement(4, false)] };
+        let removal = PageRemoval { page: 0, objects: vec![text(72.0, 700.0)], remove: vec![], replace: vec![replacement(4, false)], moves: vec![] };
         assert!(matches!(apply_removals(&src, &[removal]), Err(RemovalError::Pages(p)) if p == [0]));
     }
 
     #[test]
     fn unreadable_documents_are_a_document_error() {
-        let removal = PageRemoval { page: 0, objects: vec![], remove: vec![], replace: vec![] };
+        let removal = PageRemoval { page: 0, objects: vec![], remove: vec![], replace: vec![], moves: vec![] };
         assert!(matches!(
             apply_removals(b"%PDF-1.7\ngarbage", &[removal]),
             Err(RemovalError::Document(_))
@@ -419,9 +567,9 @@ mod watermark_tests {
     }
 
     fn text(x: f32, y: f32) -> ObjDesc {
-        ObjDesc { kind: ObjKind::Text, origin: Some((x, y)) }
+        ObjDesc { kind: ObjKind::Text, origin: Some((x, y)), bounds: None }
     }
-    const PATH: ObjDesc = ObjDesc { kind: ObjKind::Path, origin: None };
+    const PATH: ObjDesc = ObjDesc { kind: ObjKind::Path, origin: None, bounds: None };
 
     #[test]
     fn pairs_pdfium_objects_with_their_sections() {

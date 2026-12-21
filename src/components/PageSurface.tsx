@@ -2,7 +2,10 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 
 import { errorMessage } from "../lib/api";
 import { cssFamily, estimateBlockBox } from "../lib/fontCss";
-import { loadPageText } from "../lib/pageText";
+import { fontNotice, widthFix } from "../lib/guard";
+import { type SnapTarget, movedText, snapMove } from "../lib/moves";
+import { loadPageText, shownPageText } from "../lib/pageText";
+import { previewRegion, wantsPreview, withDraft } from "../lib/preview";
 import type { RenderRequest } from "../lib/api";
 import { cached, requestRender } from "../lib/renderCache";
 import type { Equation, EquationInfo, ImageInfo, LooseText, NewAnnot, PageEdits, PageText, Paragraph, TextBlock, Watermark } from "../lib/types";
@@ -42,6 +45,8 @@ export const STRIP_W = 176;
 /** Pages that mount further from the reader wait this long, so pages that fly past
  *  while scrolling never hit the worker. */
 const RENDER_DELAY_MS = 90;
+/** How long typing rests before the draft's real look is rendered. */
+const PREVIEW_DELAY_MS = 300;
 
 export type Selection =
   | { kind: "block"; id: string }
@@ -57,8 +62,13 @@ export interface Editing {
   /** Set when the draft replaces an original paragraph that is not yet removed. */
   paragraph: Paragraph | null;
   isNew: boolean;
-  /** Lines the text uses vs. lines available before it reaches the content below. */
-  budget?: { lines: number | null; capacity: number | null };
+  /** Lines the text uses vs. lines available before it reaches the content below.
+   *  For a line that does not wrap, also how wide it is as drawn vs. the room it has
+   *  before it reaches what is beside it. */
+  budget?: { lines: number | null; capacity: number | null; width?: number | null; room?: number | null };
+  /** Whether a draft that asked for the file's own font is drawn in it (see
+   *  `LayoutResult.sourceFont`); null when it did not ask. */
+  font?: { kept: boolean; missing: string } | null;
 }
 
 /** Callbacks from a page to the document view. The object is stable across renders. */
@@ -72,9 +82,16 @@ export interface SurfaceActions {
   finishEditing(cancel: boolean): void;
   /** Narrow the glyphs slightly so the edited text fits its line budget. */
   fitDraft(): void;
+  /** Make a line that is wider than its room fit (`widthFix`). */
+  fitWidth(): void;
+  /** Move what is under the text being typed down, to make room for its new lines. */
+  pushBelow(): void;
   /** Opens the equation editor on an equation. */
   editEquation(pageId: string, target: { kind: "new"; eq: Equation } | { kind: "file"; eq: EquationInfo }): void;
   moveEquation(pageId: string, eq: Equation, dx: number, dy: number): void;
+  /** Moves objects of the file (a paragraph's, a picture, an equation's) as they are.
+   *  `para`: the paragraph they draw, when it is one. */
+  moveObjects(pageId: string, indices: number[], dx: number, dy: number, para?: Paragraph): void;
   /** A form field was filled in: the page's new edits. Changes with the same
    *  `merge` key are one undo step. */
   fillField(pageId: string, edits: PageEdits, merge: string): void;
@@ -197,6 +214,37 @@ export const PageSurface = memo(function PageSurface(p: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page.docId, page.pageIndex, renderWidth, rotation, editsKey, wmKey]);
 
+  // ---- the real look of what is being typed ----
+  // The typing box is plain text in one font. When what is saved may look different
+  // (a paragraph whose parts keep their styles, mathematics, a font that could not
+  // be kept), the page is rendered with the draft on it once typing rests, and the
+  // part where the draft is shows under the typing box.
+  const drafted =
+    p.editing && rotation === 0 && wantsPreview(p.editing) ? withDraft(edits, p.editing, shownPageText(page.docId, page.pageIndex, edits)) : null;
+  const draftKey = drafted ? JSON.stringify(viewEdits(drafted)) : null;
+  const [preview, setPreview] = useState<{ key: string; url: string } | null>(null);
+  useEffect(() => {
+    if (!drafted || !draftKey) {
+      setPreview(null);
+      return;
+    }
+    let alive = true;
+    const ctrl = new AbortController();
+    const t = setTimeout(() => {
+      requestRender({ ...viewRequest(), edits: viewEdits(drafted) }, ctrl.signal, () => 0).then(
+        (url) => alive && setPreview({ key: draftKey, url }),
+        // A draft that cannot be drawn yet (LaTeX half typed) just has no preview.
+        () => alive && setPreview(null),
+      );
+    }, PREVIEW_DELAY_MS);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+      ctrl.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey, renderWidth, wmKey]);
+
   // ---- text (edit mode only) ----
   const [pageText, setPageText] = useState<PageText | null>(null);
   const [textError, setTextError] = useState<string | null>(null);
@@ -219,21 +267,23 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   }, [editMode, page.docId, page.pageIndex, attempt]);
 
   const removed = useMemo(() => new Set(edits.removedObjects), [edits.removedObjects]);
+  // What was moved is shown, picked and edited where it now is.
+  const text = useMemo(() => pageText && movedText(pageText, edits), [pageText, edits]);
   const paragraphs = useMemo(
-    () => (pageText?.paragraphs ?? []).filter((x) => !x.objectIndices.some((i) => removed.has(i))),
-    [pageText, removed],
+    () => (text?.paragraphs ?? []).filter((x) => !x.objectIndices.some((i) => removed.has(i))),
+    [text, removed],
   );
   const images = useMemo(
-    () => (pageText?.images ?? []).filter((im) => !removed.has(im.objectIndex)),
-    [pageText, removed],
+    () => (text?.images ?? []).filter((im) => !removed.has(im.objectIndex)),
+    [text, removed],
   );
   const fileEquations = useMemo(
-    () => (pageText?.equations ?? []).filter((eq) => !eq.objectIndices.some((i) => removed.has(i))),
-    [pageText, removed],
+    () => (text?.equations ?? []).filter((eq) => !eq.objectIndices.some((i) => removed.has(i))),
+    [text, removed],
   );
   const loose = useMemo(
-    () => (pageText?.loose ?? []).filter((l) => !removed.has(l.objectIndex)),
-    [pageText, removed],
+    () => (text?.loose ?? []).filter((l) => !removed.has(l.objectIndex)),
+    [text, removed],
   );
 
   // ---- block dragging ----
@@ -247,6 +297,42 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   const px = (n: number) => `${n * scale}px`;
   const sel = p.selection;
   const interactive = editMode && !p.locked;
+
+  // ---- moving what is in the file ----
+  // A handle shows beside the paragraph, equation or loose text under the pointer,
+  // and beside the picked picture (a picture can fill the page, so it is not offered
+  // on hover). Dragging it moves the objects themselves: nothing is drawn again.
+  const canMove = interactive && p.tool === "select" && !p.pickTarget && !p.editing;
+  const pickedImage = sel?.kind === "image" ? sel.image.objectIndex : null;
+  const movables = useMemo<Movable[]>(
+    () => [
+      ...paragraphs.map((x) => ({ key: `p${x.id}`, indices: x.objectIndices, bounds: x.bounds, baseline: x.firstBaseline, hover: true, para: x })),
+      ...fileEquations.map((eq) => ({ key: `e${eq.objectIndices[0]}`, indices: eq.objectIndices, bounds: eq.bounds, hover: true })),
+      ...loose.map((l) => ({
+        key: `l${l.objectIndex}`,
+        indices: [l.objectIndex],
+        bounds: l.bounds,
+        // A watermark's box covers the page: it is no target for a passing pointer.
+        hover: !l.rotated && !l.watermarkMark && !l.transparent,
+      })),
+      ...images.map((im) => ({ key: `i${im.objectIndex}`, indices: [im.objectIndex], bounds: im.bounds, hover: false })),
+    ],
+    [paragraphs, fileEquations, loose, images],
+  );
+  const [hover, setHover] = useState<string | null>(null);
+  const [objDrag, setObjDrag] = useState<ObjDrag | null>(null);
+  const moveTarget = !canMove
+    ? null
+    : (objDrag?.target ?? movables.find((m) => (pickedImage != null ? m.key === `i${pickedImage}` : m.hover && m.key === hover)) ?? null);
+  const snapOf = (d: ObjDrag) => {
+    const by = deltaToUnrotated(d.dx, d.dy, rotation);
+    const others: SnapTarget[] = [
+      ...movables.filter((m) => m.key !== d.target.key && (m.hover || m.key.startsWith("i"))),
+      ...edits.blocks.map((b) => ({ bounds: estimateBlockBox(b), baseline: b.baseline })),
+    ];
+    return snapMove(d.target, others, by.dx / scale, by.dy / scale, SNAP_PX / scale, { straight: d.straight, free: d.free });
+  };
+  const snap = objDrag ? snapOf(objDrag) : null;
   // Form fields are filled in with the Pointer, in either mode.
   const fillable = !p.locked && !p.editing && (editMode ? p.tool === "select" : p.readTool === "pointer");
   const showParas = editMode && (p.tool === "select" || p.pickTarget);
@@ -264,6 +350,26 @@ export const PageSurface = memo(function PageSurface(p: Props) {
         if (!interactive || p.editing) return;
         actions.clickEmpty(page.id, toPage(e));
       }}
+      onPointerMove={
+        canMove && !objDrag
+          ? (e) => {
+              const pt = toPage(e);
+              // The handle sits left of the box: the way to it is part of the target.
+              const reach = (HANDLE_W + 5) / scale;
+              const tall = HANDLE_LINE / scale;
+              const hit = movables.find(
+                (m) =>
+                  m.hover &&
+                  pt.x >= m.bounds.x - reach &&
+                  pt.x <= m.bounds.x + m.bounds.width &&
+                  pt.y >= m.bounds.y &&
+                  pt.y <= m.bounds.y + Math.max(m.bounds.height, tall),
+              );
+              if ((hit?.key ?? null) !== hover) setHover(hit?.key ?? null);
+            }
+          : undefined
+      }
+      onPointerLeave={() => setHover(null)}
     >
       {imageUrl ? (
         <img className={PAGE_IMAGE} src={imageUrl} alt={`Page ${p.number}`} draggable={false} />
@@ -510,6 +616,98 @@ export const PageSurface = memo(function PageSurface(p: Props) {
           );
         })}
 
+      {moveTarget && (
+        <>
+          <button
+            type="button"
+            // A slim grip beside the first line: quiet on the page, the accent's
+            // colour under the pointer and while it is held.
+            className={`move-handle absolute z-[6] grid place-items-center rounded-full pointer-events-auto touch-none shadow-sm ring-1 transition-[background-color,color,transform,box-shadow] duration-150 ${
+              objDrag
+                ? "cursor-grabbing bg-accent text-white ring-accent scale-110 shadow-md"
+                : "cursor-grab bg-elevated text-fg-tertiary ring-line hover:bg-accent hover:text-white hover:ring-accent"
+            }`}
+            style={{
+              width: HANDLE_W,
+              height: HANDLE_H,
+              left: Math.max(0, (moveTarget.bounds.x + (snap?.dx ?? 0)) * scale - HANDLE_W - 3),
+              top: (moveTarget.bounds.y + (snap?.dy ?? 0)) * scale + Math.max(0, (Math.min(moveTarget.bounds.height * scale, HANDLE_LINE) - HANDLE_H) / 2),
+            }}
+            aria-label="Move"
+            data-tip="Drag to move (Shift: straight, Alt: no snapping)"
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              e.stopPropagation();
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              setObjDrag({ target: moveTarget, x0: e.clientX, y0: e.clientY, dx: 0, dy: 0, straight: e.shiftKey, free: e.altKey });
+            }}
+            onPointerMove={(e) =>
+              objDrag && setObjDrag({ ...objDrag, dx: e.clientX - objDrag.x0, dy: e.clientY - objDrag.y0, straight: e.shiftKey, free: e.altKey })
+            }
+            onPointerUp={(e) => {
+              if (!objDrag) return;
+              const to = snapOf({ ...objDrag, straight: e.shiftKey, free: e.altKey });
+              setObjDrag(null);
+              // Less than half a point is a click on the handle, not a move.
+              if (Math.hypot(to.dx, to.dy) >= 0.5) actions.moveObjects(page.id, objDrag.target.indices, to.dx, to.dy, objDrag.target.para);
+            }}
+            onPointerCancel={() => setObjDrag(null)}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Icon name="grip" className="text-[14px]" />
+          </button>
+          {objDrag && snap && (
+            <>
+              <div
+                // What is being moved, as the page shows it now, at where it would land.
+                className="move-ghost absolute z-[5] ring-1 ring-accent opacity-80 pointer-events-none"
+                style={{
+                  left: px(moveTarget.bounds.x + snap.dx),
+                  top: px(moveTarget.bounds.y + snap.dy),
+                  width: px(moveTarget.bounds.width),
+                  height: px(moveTarget.bounds.height),
+                  ...(imageUrl && rotation === 0
+                    ? {
+                        backgroundImage: `url(${imageUrl})`,
+                        backgroundSize: `${cssW}px ${cssH}px`,
+                        backgroundPosition: `${-moveTarget.bounds.x * scale}px ${-moveTarget.bounds.y * scale}px`,
+                      }
+                    : {}),
+                }}
+              />
+              {snap.guides.map((g) => (
+                <div
+                  key={g.axis}
+                  className="move-guide absolute z-[5] bg-accent pointer-events-none"
+                  style={
+                    g.axis === "x"
+                      ? { left: px(g.at), top: px(g.from), width: 1, height: px(g.to - g.from) }
+                      : { top: px(g.at), left: px(g.from), height: 1, width: px(g.to - g.from) }
+                  }
+                />
+              ))}
+              {(["above", "below"] as const).map((side) => {
+                const gap = snap[side];
+                if (gap == null) return null;
+                const y = moveTarget.bounds.y + snap.dy;
+                return (
+                  <div
+                    key={side}
+                    className="move-gap absolute z-[6] px-1 rounded bg-accent text-white text-[10px] leading-4 whitespace-nowrap pointer-events-none"
+                    style={{
+                      left: px(moveTarget.bounds.x + snap.dx + moveTarget.bounds.width / 2),
+                      top: side === "above" ? (y - gap / 2) * scale - 8 : (y + moveTarget.bounds.height + gap / 2) * scale - 8,
+                    }}
+                  >
+                    {gap.toFixed(1)} pt
+                  </div>
+                );
+              })}
+            </>
+          )}
+        </>
+      )}
+
       {p.editing && (
         <InlineEditor
           editing={p.editing}
@@ -518,6 +716,9 @@ export const PageSurface = memo(function PageSurface(p: Props) {
           onCommit={() => actions.finishEditing(false)}
           onCancel={() => actions.finishEditing(true)}
           onFit={actions.fitDraft}
+          onFitWidth={actions.fitWidth}
+          onPush={actions.pushBelow}
+          preview={preview ? { url: preview.url, pageWidth: cssW, pageHeight: cssH, fresh: preview.key === draftKey } : null}
         />
       )}
         </div>
@@ -547,6 +748,12 @@ function InlineEditor(props: {
   onCommit: () => void;
   onCancel: () => void;
   onFit: () => void;
+  onFitWidth: () => void;
+  onPush: () => void;
+  /** The page rendered with the draft on it, and its size on screen: the part of
+   *  it where the draft is shows under the typing box. `fresh`: it has the text as
+   *  it is now (while typing goes on, the last one stays, dimmed). */
+  preview: { url: string; pageWidth: number; pageHeight: number; fresh: boolean } | null;
 }) {
   const { draft, budget } = props.editing;
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -555,9 +762,18 @@ function InlineEditor(props: {
   const box = estimateBlockBox(draft);
   const s = props.scale;
   const hs = draft.hScale ?? 1;
-  const cssWidth =
-    (draft.width != null ? draft.width * s + 6 : Math.max(box.width + draft.size * 2, 120 / s) * s + 6) + CARET_ROOM;
+  // A box that wraps is as wide as it wraps at; one that does not has room to type
+  // into past its text, on the side it grows to.
+  const wraps = draft.width != null && !draft.noWrap;
+  const inner = wraps ? draft.width! : Math.max(box.width + draft.size * 2, 120 / s);
+  const cssWidth = inner * s + 6 + CARET_ROOM;
+  const spare = wraps || draft.width == null ? 0 : (inner - box.width) * s;
+  const left = box.x * s - 3 - (draft.align === "right" ? spare : draft.align === "center" ? spare / 2 : 0);
   const over = budget?.lines != null && budget.capacity != null ? budget.lines - budget.capacity : 0;
+  // A line that does not wrap and is wider than the room it has on its row.
+  const wide = budget?.width != null && budget.room != null ? budget.width - budget.room : 0;
+  const fix = wide > 0 ? widthFix(draft, budget!.width!, budget!.room!) : null;
+  const notice = fontNotice(draft, props.editing.font);
 
   useEffect(() => {
     const el = ref.current;
@@ -576,7 +792,7 @@ function InlineEditor(props: {
     // The wrapper lets presses through: only the typing box and the line pill take
     // them. As a press target it spread the box's width over the pill's row and
     // blocked the text under it.
-    <div className="editor-box absolute z-[5] pointer-events-none" style={{ left: box.x * s - 3, top: box.y * s - 3, width: cssWidth }}>
+    <div className="editor-box absolute z-[5] pointer-events-none" style={{ left, top: box.y * s - 3, width: cssWidth }}>
     <textarea
       ref={ref}
       // The page's own white with a 1px accent edge (Nova › Text fields, typing).
@@ -623,9 +839,30 @@ function InlineEditor(props: {
         lineHeight: draft.lineHeight,
         color: `rgb(${draft.color.join(",")})`,
         textAlign: draft.align,
-        whiteSpace: draft.width == null ? "pre" : "pre-wrap",
+        whiteSpace: wraps ? "pre-wrap" : "pre",
       }}
     />
+      {props.preview &&
+        (() => {
+          const r = previewRegion(props.editing);
+          return (
+            <div
+              role="img"
+              aria-label="As it will be saved"
+              data-tip="As it will be saved"
+              className={`draft-preview pointer-events-none mt-1.5 bg-white ring-1 ring-line rounded-sm bg-no-repeat${props.preview.fresh ? "" : " opacity-50"}`}
+              style={{
+                // Under the typing box, in line with the text it shows.
+                marginLeft: (r.x - box.x) * s + 3 - (left - (box.x * s - 3)),
+                width: r.width * s,
+                height: r.height * s,
+                backgroundImage: `url(${props.preview.url})`,
+                backgroundSize: `${props.preview.pageWidth}px ${props.preview.pageHeight}px`,
+                backgroundPosition: `${-r.x * s}px ${-r.y * s}px`,
+              }}
+            />
+          );
+        })()}
       {/* Only when the text outgrows its room (Jasper, 2026-12-14): a line count, or
           a "full" note, told nothing worth acting on. */}
       {budget?.capacity != null && budget.lines != null && over > 0 && (
@@ -639,11 +876,66 @@ function InlineEditor(props: {
           <button className={BUTTON.replace("h-8", "h-7")} onClick={props.onFit}>
             Tighten to fit
           </button>
+          <button className={BUTTON.replace("h-8", "h-7")} onClick={props.onPush}>
+            Move it down
+          </button>
+        </div>
+      )}
+      {wide > 0.5 && (
+        <div
+          className={`width-budget pointer-events-auto mt-1.5 w-max max-w-[420px] flex items-center gap-3 ${FLOATING_PILL} text-[10px] font-medium text-warning-text`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span>{Math.ceil(wide)} pt too wide: it runs into what is beside it</span>
+          {fix && (
+            <button className={BUTTON.replace("h-8", "h-7")} onClick={props.onFitWidth}>
+              {fix.label}
+            </button>
+          )}
+        </div>
+      )}
+      {notice && (
+        <div
+          className={`font-notice pointer-events-auto mt-1.5 w-max max-w-[420px] ${FLOATING_PILL} text-[10px] font-medium text-fg-secondary`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {notice}
         </div>
       )}
     </div>
   );
 }
+
+/** Something of the file that can be moved: the objects that draw it, and its box. */
+interface Movable extends SnapTarget {
+  key: string;
+  indices: number[];
+  /** Offered when the pointer is over it (a picture is offered when it is picked). */
+  hover: boolean;
+  /** The paragraph it is, when it is one. */
+  para?: Paragraph;
+}
+
+/** A drag of the move handle: screen px from where it started, and the keys held. */
+interface ObjDrag {
+  target: Movable;
+  x0: number;
+  y0: number;
+  dx: number;
+  dy: number;
+  straight: boolean;
+  free: boolean;
+}
+
+/** Side of the move handle, and how near a drag snaps, in screen px. */
+/** The move handle: a pill as tall as a line of text, centred on the first line
+ *  (`HANDLE_LINE` px tall at most). */
+const HANDLE_W = 14;
+const HANDLE_H = 22;
+const HANDLE_LINE = 28;
+const SNAP_PX = 6;
 
 /** Extra room at the typing box's right for the caret, in screen px. */
 const CARET_ROOM = 2;

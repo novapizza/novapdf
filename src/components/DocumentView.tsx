@@ -8,12 +8,15 @@ import {
   findLinkForBlock,
   linkUpdates,
   normalizeText,
-  paragraphWidth,
   roomBelow,
   roomBelowBox,
   splitLink,
 } from "../lib/links";
-import { loadPageText } from "../lib/pageText";
+import { lineRoom, widthFix } from "../lib/guard";
+import { movedText, withMove } from "../lib/moves";
+import { pushDown } from "../lib/push";
+import { loadPageText, shownPageText } from "../lib/pageText";
+import { newBlockId, paragraphDraft, sharing, takeParagraph } from "../lib/paragraphs";
 import { type ZoomPref, zoomFor } from "../lib/prefs";
 import {
   annotBounds,
@@ -89,8 +92,6 @@ interface Found extends FindResult {
   searching: boolean;
 }
 const NOTHING_FOUND: Found = { hits: [], capped: false, searching: false };
-let blockCounter = 0;
-const newBlockId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${++blockCounter}`;
 
 export interface DocumentViewProps extends HistoryProps {
   pages: PageItem[];
@@ -339,26 +340,11 @@ export function DocumentView(props: DocumentViewProps) {
   latest.current = { pages, links };
 
   const setPageEdits = (pageId: string, edits: PageEdits) => props.onChangeEdits([{ id: pageId, edits }]);
+  /** A page's text as it is shown, when it has been loaded. */
+  const shownText = (page: PageItem) => shownPageText(page.docId, page.pageIndex, page.edits);
 
   // ---------- inline editing ----------
 
-  /** The text box a paragraph from the file becomes as it is typed into. */
-  const paragraphDraft = (p: Paragraph, id = newBlockId("para")): TextBlock => ({
-    id,
-    x: round2(p.bounds.x),
-    baseline: round2(p.firstBaseline),
-    width: p.wrap ? paragraphWidth(p) : null,
-    text: p.text,
-    font: p.font,
-    size: round2(p.size),
-    color: p.color,
-    lineHeight: round2(p.lineHeight),
-    align: p.align,
-    indent: round2(p.indent ?? 0),
-    hScale: p.hScale ?? 1,
-    // Keep the file's own font while it has the characters typed.
-    ...(p.sourceObject != null ? { source: { object: p.sourceObject, font: p.font } } : {}),
-  });
   /** Whether a paragraph's draft differs from the paragraph: its text, or a
    *  style or position the text callout changed. */
   const draftChanged = (d: TextBlock, p: Paragraph) => {
@@ -380,18 +366,19 @@ export function DocumentView(props: DocumentViewProps) {
 
   /** Lines the draft takes, measured in the font it will be drawn in: the page's
    *  own (`source`, on `page`) or an installed one. */
-  const measureLines = (d: TextBlock, page: PageItem | undefined) =>
-    api
-      .layoutText({
+  const measureLines = (d: TextBlock, page: PageItem | undefined) => measure(d, page).then((r) => r.lineStarts.length);
+  /** The draft laid out as it will be drawn: its lines, how wide they are, and
+   *  whether the page's own font is the one used. */
+  const measure = (d: TextBlock, page: PageItem | undefined) =>
+    api.layoutText({
         text: normalizeText(d.text),
         font: d.font,
         size: d.size,
-        width: d.width,
+        width: d.noWrap ? null : d.width,
         indent: d.indent ?? 0,
         hScale: d.hScale ?? 1,
         ...(d.source && page ? { source: { ...d.source, docId: page.docId, pageIndex: page.pageIndex } } : {}),
-      })
-      .then((r) => r.lineStarts.length);
+      });
 
   const editingId = editing ? `${editing.pageId}/${editing.e.draft.id}` : null;
   useEffect(() => {
@@ -401,25 +388,31 @@ export function DocumentView(props: DocumentViewProps) {
     if (!page || (e.isNew && !e.paragraph)) return; // a new text box has no budget
     let alive = true;
     (async () => {
-      const text = await loadPageText(page.docId, page.pageIndex);
+      const text = movedText(await loadPageText(page.docId, page.pageIndex), page.edits);
       const d = e.draft;
       const step = d.size * d.lineHeight;
-      if (e.paragraph) return e.paragraph.lineCount + roomBelow(e.paragraph, text, page.edits, step, d.size);
-      const lines = await measureLines(d, page);
       const box = estimateBlockBox(d);
+      // A line that does not wrap grows to the right: the room it has before it
+      // reaches what is beside it (a table's next cell).
+      const ignore = e.paragraph ? { paragraphId: e.paragraph.id } : { blocks: new Set([d.id]) };
+      const place = e.paragraph?.bounds ?? box;
+      const room = lineRoom(d, place, text, page.edits, ignore);
+      if (e.paragraph) return { room, capacity: e.paragraph.lineCount + roomBelow(e.paragraph, text, page.edits, step, d.size) };
+      const lines = await measureLines(d, page);
       const lastBaseline = d.baseline + (lines - 1) * step;
-      return (
+      const capacity =
         lines +
         roomBelowBox({ x: d.x, width: box.width, lastBaseline }, text, page.edits, step, d.size, {
           blocks: new Set([d.id]),
-        })
-      );
+        });
+      return { room, capacity };
     })().then(
-      (capacity) =>
+      (found) =>
         alive &&
+        found &&
         setEditing((cur) =>
           cur && `${cur.pageId}/${cur.e.draft.id}` === editingId
-            ? { ...cur, e: { ...cur.e, budget: { lines: cur.e.budget?.lines ?? null, capacity } } }
+            ? { ...cur, e: { ...cur.e, budget: { ...cur.e.budget, lines: cur.e.budget?.lines ?? null, ...found } } }
             : cur,
         ),
       () => {},
@@ -436,12 +429,24 @@ export function DocumentView(props: DocumentViewProps) {
     const d = editing.e.draft;
     let alive = true;
     const t = setTimeout(() => {
-      measureLines(d, pageById(editing.pageId)).then(
-        (lines) =>
+      measure(d, pageById(editing.pageId)).then(
+        (r) =>
           alive &&
           setEditing((cur) =>
             cur && cur.e.draft.id === d.id
-              ? { ...cur, e: { ...cur.e, budget: { capacity: cur.e.budget?.capacity ?? null, lines } } }
+              ? {
+                  ...cur,
+                  e: {
+                    ...cur.e,
+                    font: r.sourceFont ?? null,
+                    budget: {
+                      ...cur.e.budget,
+                      capacity: cur.e.budget?.capacity ?? null,
+                      lines: r.lineStarts.length,
+                      width: r.lineWidths?.length ? Math.max(...r.lineWidths) : null,
+                    },
+                  },
+                }
               : cur,
           ),
         () => {},
@@ -482,6 +487,46 @@ export function DocumentView(props: DocumentViewProps) {
     }
   };
 
+  /** Moves what is under the text being typed down by the lines it has outgrown
+   *  its room by, as it is (`pushDown`), so the new lines have a place. */
+  const pushBelow = async () => {
+    const cur = editing;
+    const b = cur?.e.budget;
+    const page = cur && pageById(cur.pageId);
+    if (!cur || !page || b?.lines == null || b.capacity == null || b.lines <= b.capacity) return;
+    const d = cur.e.draft;
+    const over = b.lines - b.capacity;
+    try {
+      const text = movedText(await loadPageText(page.docId, page.pageIndex), page.edits);
+      const box = cur.e.paragraph?.bounds ?? estimateBlockBox(d);
+      const ignore = cur.e.paragraph ? { paragraphId: cur.e.paragraph.id } : { blocks: new Set([d.id]) };
+      const pushed = pushDown({ x: box.x, width: box.width, bottom: box.y + box.height }, over * d.size * d.lineHeight, text, page.edits, ignore);
+      if (!pushed) {
+        toast("No room to move the text below", { kind: "warning", detail: "Shorten the text or tighten it" });
+        return;
+      }
+      setPageEdits(cur.pageId, pushed);
+      // The room it made is the draft's now.
+      setEditing((c) =>
+        c && c.e.draft.id === d.id && c.e.budget?.capacity != null
+          ? { ...c, e: { ...c.e, budget: { ...c.e.budget, capacity: c.e.budget.capacity + over } } }
+          : c,
+      );
+    } catch (e) {
+      toastError("Couldn't move the text below", errorMessage(e));
+    }
+  };
+
+  /** Makes a line that is wider than its room fit: narrower glyphs when it is a
+   *  little over, smaller text when it is more (`widthFix`). */
+  const fitWidth = () => {
+    const b = editing?.e.budget;
+    if (!editing || b?.width == null || b.room == null) return;
+    const id = editing.e.draft.id;
+    const fix = widthFix(editing.e.draft, b.width, b.room);
+    if (fix) setEditing((c) => (c && c.e.draft.id === id ? { ...c, e: { ...c.e, draft: { ...c.e.draft, ...fix.change } } } : c));
+  };
+
   const startEditBlock = (pageId: string, b: TextBlock) => {
     const found = findLinkForBlock(links, b.id);
     if (found) return openDraft(found.link, false);
@@ -502,11 +547,8 @@ export function DocumentView(props: DocumentViewProps) {
     const empty = d.text.trim() === "";
     if (paragraph) {
       if (!draftChanged(d, paragraph)) return; // unchanged: keep the original text
-      setPageEdits(pageId, {
-        ...edits,
-        removedObjects: [...edits.removedObjects, ...paragraph.objectIndices],
-        blocks: empty ? edits.blocks : [...edits.blocks, d],
-      });
+      // The other cells of a table row the file drew as one object stay as blocks.
+      setPageEdits(pageId, takeParagraph(edits, paragraph, shownText(page), empty ? null : d));
       setSel(empty ? null : { pageId, sel: { kind: "block", id: d.id } });
       // A highlight stays where it was drawn, not with the rewritten text.
       if (overlapsMarkup(paragraph.bounds, edits, cachedPageAnnots(page.docId, page.pageIndex)?.annots)) {
@@ -528,7 +570,7 @@ export function DocumentView(props: DocumentViewProps) {
   // ---------- block changes (Inspector, dragging) ----------
 
   function layoutKey(b: TextBlock) {
-    return JSON.stringify([b.text, b.size, b.lineHeight, b.width, b.font, b.indent ?? 0, b.hScale ?? 1]);
+    return JSON.stringify([b.text, b.size, b.lineHeight, b.width, b.font, b.indent ?? 0, b.hScale ?? 1, !!b.noWrap]);
   }
 
 
@@ -624,7 +666,7 @@ export function DocumentView(props: DocumentViewProps) {
         setPageEdits(page.id, { ...edits, blocks: edits.blocks.filter((b) => b.id !== s.id) });
       }
     } else if (s.kind === "para") {
-      setPageEdits(page.id, { ...edits, removedObjects: [...edits.removedObjects, ...s.para.objectIndices] });
+      setPageEdits(page.id, takeParagraph(edits, s.para, shownText(page), null));
     } else if (s.kind === "equation") {
       setPageEdits(page.id, { ...edits, equations: (edits.equations ?? []).filter((q) => q.id !== s.id) });
     } else if (s.kind === "fileEquation") {
@@ -753,7 +795,7 @@ export function DocumentView(props: DocumentViewProps) {
       pick.dir === 1 ? [from, pick.para, to, target] : [to, target, from, pick.para];
     setPick(null);
     try {
-      const textB = await loadPageText(pageB.docId, pageB.pageIndex);
+      const textB = movedText(await loadPageText(pageB.docId, pageB.pageIndex), pageB.edits);
       openDraft(createLink(pageA, paraA, pageB, paraB, textB), true);
     } catch (e) {
       toastError("Couldn't link paragraphs", errorMessage(e));
@@ -865,7 +907,7 @@ export function DocumentView(props: DocumentViewProps) {
       if (now.textSel && !t.closest(".text-sel-bar")) setTextSel(null);
       if (now.annotSel && !t.closest(".annot-card, .annot-hit")) setAnnotSel(null);
       const box = document.activeElement;
-      const keep = !!t.closest(".inline-editor, .line-budget, .text-callout, .text-callout-pop");
+      const keep = !!t.closest(".inline-editor, .line-budget, .width-budget, .font-notice, .draft-preview, .text-callout, .text-callout-pop");
       // A field in the text callout: the press commits it (the page's presses keep
       // focus where it is, so it never blurred), and ends the typing it belongs to.
       const field = box instanceof HTMLElement && box.closest(".text-callout") ? box : null;
@@ -1175,6 +1217,21 @@ export function DocumentView(props: DocumentViewProps) {
       const moved = { ...eq, x: round2(eq.x + dx), y: round2(eq.y + dy) };
       setPageEdits(pageId, { ...page.edits, equations: (page.edits.equations ?? []).map((q) => (q.id === eq.id ? moved : q)) });
     },
+    moveObjects(pageId: string, indices: number[], dx: number, dy: number, para?: Paragraph) {
+      const page = pageById(pageId);
+      if (!page) return;
+      const text = para && shownText(page);
+      if (para && text && sharing(para, text, page.edits).length > 0) {
+        // One cell of a row the file drew as one object: moving the object would
+        // move the row, so the cell is drawn again where it goes, and the others
+        // where they are.
+        const d = paragraphDraft(para);
+        const moved = { ...d, x: round2(d.x + dx), baseline: round2(d.baseline + dy) };
+        setPageEdits(pageId, takeParagraph(page.edits, para, text, moved));
+        return;
+      }
+      setPageEdits(pageId, withMove(page.edits, indices, dx, dy));
+    },
     moveBlock(pageId: string, b: TextBlock, dx: number, dy: number) {
       updateBlock(pageId, { ...b, x: round2(b.x + dx), baseline: round2(b.baseline + dy) });
     },
@@ -1186,6 +1243,10 @@ export function DocumentView(props: DocumentViewProps) {
     finishEditing,
     fitDraft() {
       void fitDraft();
+    },
+    fitWidth,
+    pushBelow() {
+      void pushBelow();
     },
     fillField(pageId: string, edits: PageEdits, merge: string) {
       props.onChangeEdits([{ id: pageId, edits }], undefined, merge);
@@ -1293,9 +1354,12 @@ export function DocumentView(props: DocumentViewProps) {
       editBlock: (a, b) => handlers.current.editBlock(a, b),
       clickEmpty: (a, b) => handlers.current.clickEmpty(a, b),
       moveBlock: (a, b, c, d) => handlers.current.moveBlock(a, b, c, d),
+      moveObjects: (a, b, c, d, e) => handlers.current.moveObjects(a, b, c, d, e),
       changeDraft: (d) => handlers.current.changeDraft(d),
       finishEditing: (c) => handlers.current.finishEditing(c),
       fitDraft: () => handlers.current.fitDraft(),
+      fitWidth: () => handlers.current.fitWidth(),
+      pushBelow: () => handlers.current.pushBelow(),
       fillField: (a, b, c) => handlers.current.fillField(a, b, c),
       error: (m, r) => handlers.current.error(m, r),
     }),

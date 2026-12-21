@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use novapdf_lib::protocol::{
     Align, AnnotChange, AnnotShape, CompressLevel, FieldEdit, FieldInfo, FontSpec, ImageFormat, NewAnnot,
-    Equation, ImageReplace, InlineMath, InlineSize, OutputPage, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
+    Equation, ImageReplace, InlineMath, InlineSize, ObjectMove, Origin, OutputPage, PageText, Paragraph, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
 };
 use novapdf_lib::shared::Backing;
 use novapdf_lib::worker::annots;
@@ -43,6 +43,8 @@ fn block(id: &str, x: f32, baseline: f32, width: Option<f32>, text: &str) -> Tex
         continues: false,
         source: None,
         math: Vec::new(),
+        origin: None,
+        no_wrap: false,
     }
 }
 
@@ -1073,6 +1075,574 @@ not really".to_vec();
     // ---- 31. Mathematics in a text block: each `$…$` sent with its outlines takes
     // the room they need in the line, never breaks, and is drawn on the baseline.
     inline_math_section(&lib, &mut fonts);
+
+    // ---- 32. Moved objects: text, a picture and a shape moved as they are, in
+    // renders and in saves, with everything else where it was.
+    move_section(&lib, &mut fonts);
+
+    // ---- 33. An edited paragraph keeps the lines the edit left alone: they stay
+    // as the file drew them, and only the lines that changed are drawn again.
+    kept_lines_section(&lib, &mut fonts);
+
+    // ---- 34. A table's column of numbers: its cells are right-aligned, and an
+    // edited cell keeps its right edge.
+    column_section(&lib, &mut fonts);
+
+    // ---- 35. A line in several styles keeps them through an edit: each part is
+    // drawn as the run it came from, and typed text takes the style beside it.
+    styled_runs_section(&lib, &mut fonts);
+
+    // ---- 36. A table row Word wrote as one text object: cut at its column borders
+    // into a paragraph per cell, and one cell edited with the others kept.
+    row_object_section(&lib, &mut fonts);
+}
+
+/// One Letter page with a table row drawn as Word draws it: the three cells in one
+/// `TJ` (10 pt Helvetica from x 80, baseline at y 500), spaced apart to their
+/// columns, and the column borders as thin filled rectangles, one per cell side.
+fn row_object_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    // "Alpha" ends at 105.6, "Beta" is 135.6 to 156.2, "Gamma" starts at 186.2.
+    let content = "BT /F1 10 Tf 1 0 0 1 80 500 Tm [(Alpha) -3000 (Beta) -3000 (Gamma)] TJ ET \
+                   74 488 0.5 26 re f 120 488 0.5 26 re f 120.4 488 0.5 26 re f 171 488 0.5 26 re f 240 488 0.5 26 re f";
+    let content = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn row_object_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = row_object_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    let texts: Vec<&str> = before.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts, ["Alpha", "Beta", "Gamma"], "a paragraph per cell");
+    let object = before.paragraphs[0].object_indices.clone();
+    assert!(before.paragraphs.iter().all(|p| p.object_indices == object), "each draws with the row's object");
+    // Each cell starts where its text does.
+    let xs: Vec<f32> = before.paragraphs.iter().map(|p| p.bounds.x).collect();
+    for (x, want) in xs.iter().zip([80.0, 135.6, 186.2]) {
+        assert!((x - want).abs() < 1.0, "{xs:?}");
+    }
+
+    // Typing into "Beta" takes the row's object: the app keeps the other cells as
+    // blocks, unchanged. Unchanged, the first could keep the object as it is, and
+    // with it the old "Beta"; an object two blocks came from is drawn again.
+    let mut blocks: Vec<TextBlock> = before.paragraphs.iter().map(|p| block_from(p, &p.text)).collect();
+    blocks[1].text = "Delta".into();
+    for (k, b) in blocks.iter_mut().enumerate() {
+        b.id = format!("cell{k}");
+    }
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src).unwrap());
+    let edits = PageEdits { removed_objects: object, blocks, ..Default::default() };
+    let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+    let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+    assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+    let after = extract::extract_page(&Doc::load(lib, saved.bytes).unwrap(), 0, fonts).unwrap();
+    let texts: Vec<&str> = after.paragraphs.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts, ["Alpha", "Delta", "Gamma"]);
+    for (p, want) in after.paragraphs.iter().zip(&xs) {
+        assert!((p.bounds.x - want).abs() < 1.0, "{} moved: {:?} from {want}", p.text, p.bounds);
+    }
+}
+
+/// One Letter page with one line, baseline at y 500: "Author" with a subscript "1"
+/// (8 pt, 3 pt under the line), plain text, then "bold red" in bold and red.
+fn styled_runs_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let bold = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold" });
+    let content = "BT /F1 12 Tf 72 500 Td (Author) Tj /F1 8 Tf -3 Ts (1) Tj 0 Ts /F1 12 Tf (, Fellow and ) Tj /F2 12 Tf 1 0 0 rg (bold red) Tj 0 g /F1 12 Tf ( end) Tj ET";
+    let content = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font, "F2" => bold } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// How PDFium wrote the run that shows `text` in a saved page's content: its fill
+/// colour, where it is (x, y), its font's name and its size.
+fn written_run(content: &str, text: &str) -> ([f32; 3], f32, f32, String, f32) {
+    let hex: String = text.bytes().map(|b| format!("{b:02X}")).collect();
+    let line = content.lines().find(|l| l.contains(&format!("[<{hex}>] TJ"))).unwrap_or_else(|| panic!("no run {text:?} in {content}"));
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let before = |op: &str, n: usize| {
+        let at = tokens.iter().rposition(|t| *t == op).unwrap_or_else(|| panic!("no {op} in {line}"));
+        tokens[at - n..at].to_vec()
+    };
+    let num = |t: &str| t.parse::<f32>().unwrap();
+    let rg = before("rg", 3);
+    let tm = before("Tm", 6);
+    let tf = before("Tf", 2);
+    ([num(rg[0]), num(rg[1]), num(rg[2])], num(tm[4]), num(tm[5]), tf[0].to_string(), num(tf[1]))
+}
+
+fn styled_runs_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = styled_runs_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    assert_eq!(before.paragraphs.len(), 1, "{:?}", before.paragraphs.iter().map(|p| &p.text).collect::<Vec<_>>());
+    let para = before.paragraphs[0].clone();
+    assert_eq!(para.text, "Author1, Fellow and bold red end");
+    assert!(para.mixed_styles && para.source_object.is_none());
+    // Each object's run of the line, by where its first visible character is.
+    let runs: Vec<(u32, u32)> = para.lines[0].runs.iter().map(|r| (r.start, r.object)).collect();
+    assert_eq!(runs, [(0, 0), (6, 1), (7, 2), (20, 3), (29, 4)]);
+
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src).unwrap());
+    let save = |block: TextBlock, fonts: &mut Fonts| {
+        let edits = PageEdits { removed_objects: para.object_indices.clone(), blocks: vec![block], ..Default::default() };
+        let view = edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits), None, fonts, &Default::default()).unwrap();
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+        let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+        assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+        let content = String::from_utf8_lossy(&page_content(&saved.bytes)).into_owned();
+        let out = Doc::load(lib, saved.bytes).unwrap();
+        let png = edit::render(lib, &out, 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap();
+        assert_eq!(ink_box(&view), ink_box(&png), "the page view shows what is saved");
+        (content, extract::extract_page(&out, 0, fonts).unwrap())
+    };
+    let cell = |text: &str| {
+        let mut b = block_from(&para, text);
+        // A line that does not wrap, as the app edits it.
+        b.width = None;
+        b.origin.as_mut().unwrap().width = None;
+        b
+    };
+
+    // A word changed in the plain part, one typed over a word of the bold red part,
+    // and text added at the end.
+    let typed = "Author1, Member and bold blue end, more";
+    let (content, text) = save(cell(typed), fonts);
+    assert_eq!(text.paragraphs.len(), 1, "{:?}", text.paragraphs.iter().map(|p| &p.text).collect::<Vec<_>>());
+    assert_eq!(text.paragraphs[0].text, typed);
+    let (black, x0, y, plain, size) = written_run(&content, "Author");
+    assert_eq!((black, x0, y, size), ([0.0; 3], 72.0, 500.0, 12.0));
+    // The subscript is still small and still under the line.
+    let (_, x, y, font, size) = written_run(&content, "1");
+    assert!(x > x0 + 30.0 && (y - 497.0).abs() < 0.01 && size == 8.0 && font == plain, "{:?}", (x, y, &font, size));
+    // What was typed over "Fellow" is plain, on the line.
+    let (colour, _, y, font, size) = written_run(&content, ", Member and ");
+    assert_eq!((colour, y, &font, size), ([0.0; 3], 500.0, &plain, 12.0));
+    // The word typed over "red" is bold and red like the word it replaced.
+    let (colour, _, y, bold, size) = written_run(&content, "bold blue ");
+    assert_eq!((colour, y, size), ([1.0, 0.0, 0.0], 500.0, 12.0));
+    assert_ne!(bold, plain, "the bold run is in the bold font");
+    // The end, and the text added after it, are plain again.
+    let (colour, _, _, font, _) = written_run(&content, "end, more");
+    assert_eq!((colour, &font), ([0.0; 3], &plain));
+    // The saved line can be edited again: it lists the same kinds of runs.
+    assert_eq!(text.paragraphs[0].lines[0].runs.len(), 5);
+
+    // The subscript typed over ("1" to "2"): what is typed in its place is the
+    // subscript still, not text on the line.
+    let (content, _) = save(cell("Author2, Fellow and bold red end"), fonts);
+    let (_, x, y, font, size) = written_run(&content, "2");
+    assert!(x > x0 + 30.0 && (y - 497.0).abs() < 0.01 && size == 8.0 && font == plain, "{:?}", (x, y, &font, size));
+
+    // The block restyled in the app (another size): one style for all of it.
+    let mut larger = cell(typed);
+    larger.size = 14.0;
+    let (content, _) = save(larger, fonts);
+    let (colour, _, _, _, size) = written_run(&content, typed);
+    assert_eq!((colour, size), ([0.0; 3], 14.0));
+
+    // A paragraph listed without runs (an older app) is drawn in one style too.
+    let mut plain_block = cell(typed);
+    plain_block.origin.as_mut().unwrap().lines[0].runs.clear();
+    let (content, _) = save(plain_block, fonts);
+    assert_eq!(written_run(&content, typed).4, 12.0);
+}
+
+/// One Letter page with a ruled table of three rows: labels from x 80, and numbers
+/// (10 pt Helvetica, 5.56 pt a digit) that end at x 250.
+fn column_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let rows = [("Benign", "600", 500), ("Injection", "140", 480), ("Violation", "90", 460)];
+    let mut content = String::new();
+    for (label, number, y) in rows {
+        let x = 250.0 - 5.56 * number.len() as f32;
+        content += &format!("BT /F1 10 Tf 1 0 0 1 80 {y} Tm ({label}) Tj ET BT /F1 10 Tf 1 0 0 1 {x} {y} Tm ({number}) Tj ET 0.5 w 74 {} m 260 {} l S\n", y - 8, y - 8);
+    }
+    let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn column_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = column_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    let find = |text: &PageText, t: &str| text.paragraphs.iter().find(|p| p.text == t).unwrap_or_else(|| panic!("no cell {t:?}")).clone();
+    // Each cell is a paragraph of its own; the numbers share a right edge, the labels a left one.
+    for n in ["600", "140", "90"] {
+        assert_eq!(find(&before, n).align, Align::Right, "{n}");
+    }
+    for l in ["Benign", "Injection", "Violation"] {
+        assert_eq!(find(&before, l).align, Align::Left, "{l}");
+    }
+    let cell = find(&before, "90");
+    let right = cell.bounds.x + cell.bounds.width;
+
+    // The cell as the app edits it: its own width as the box, lines never wrapped.
+    let mut block = block_from(&cell, "1290");
+    block.width = Some(cell.bounds.width);
+    block.no_wrap = true;
+    block.origin = None;
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src).unwrap());
+    let edits = PageEdits { removed_objects: cell.object_indices.clone(), blocks: vec![block.clone()], ..Default::default() };
+    let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+    let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+    assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+    let after = extract::extract_page(&Doc::load(lib, saved.bytes).unwrap(), 0, fonts).unwrap();
+    let edited = find(&after, "1290");
+    // Twice as wide, and it grew to the left: the right edge is where it was.
+    assert!(edited.bounds.width > 1.8 * cell.bounds.width, "{:?}", edited.bounds);
+    assert!((edited.bounds.x + edited.bounds.width - right).abs() < 0.3, "{:?} vs {right}", edited.bounds);
+    assert_eq!(edited.align, Align::Right);
+
+    // The same block that wraps breaks the number over lines, as a paragraph would.
+    let scratch = Doc::new_empty(lib).unwrap();
+    let wrapped = TextBlock { no_wrap: false, ..block.clone() };
+    let mut w = Writer::new(&scratch, fonts);
+    let lines = |b: &TextBlock, w: &mut Writer| w.measure_lines(&b.text, &b.font, b.size, b.wrap_width(), 0.0, 1.0, &[]).unwrap().len();
+    assert_eq!(lines(&block, &mut w), 1);
+    assert!(lines(&wrapped, &mut w) > 1);
+}
+
+const KEPT_LINES: [&str; 4] = ["Alpha beta gamma delta", "epsilon zeta eta theta", "iota kappa lambda mu", "nu xi omicron pi"];
+
+/// One Letter page with a four-line paragraph, 14 points from line to line, a word
+/// of the second line in bold.
+fn kept_lines_pdf() -> Vec<u8> {
+    kept_lines_pdf_in("")
+}
+
+/// `kept_lines_pdf`, its text drawn under `clip` (operators that set one).
+fn kept_lines_pdf_in(clip: &str) -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let bold = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold" });
+    let [a, _, c, d] = KEPT_LINES;
+    let content = format!(
+        "q {clip} BT /F1 12 Tf 72 700 Td ({a}) Tj 0 -14 Td (epsilon ) Tj /F2 12 Tf (zeta) Tj /F1 12 Tf ( eta theta) Tj 0 -14 Td ({c}) Tj 0 -14 Td ({d}) Tj ET Q"
+    );
+    let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font, "F2" => bold } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// The text block the app makes of a paragraph when it is typed into, with `text`.
+fn block_from(p: &Paragraph, text: &str) -> TextBlock {
+    let mut b = TextBlock {
+        id: "para".into(),
+        x: p.bounds.x,
+        baseline: p.first_baseline,
+        width: Some(p.bounds.width + 6.0),
+        text: p.text.clone(),
+        font: p.font.clone(),
+        size: p.size,
+        color: p.color,
+        line_height: p.line_height,
+        align: p.align,
+        indent: p.indent,
+        h_scale: p.h_scale,
+        continues: false,
+        source: None,
+        math: Vec::new(),
+        origin: None,
+        no_wrap: false,
+    };
+    b.origin = Some(Origin {
+        text: p.text.clone(),
+        lines: p.lines.clone(),
+        x: b.x,
+        baseline: b.baseline,
+        width: b.width,
+        font: b.font.clone(),
+        size: b.size,
+        color: b.color,
+        line_height: b.line_height,
+        align: b.align,
+        indent: b.indent,
+        h_scale: b.h_scale,
+    });
+    b.text = text.into();
+    b
+}
+
+fn kept_lines_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = kept_lines_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    assert_eq!(before.paragraphs.len(), 1, "{:?}", before.paragraphs.iter().map(|p| &p.text).collect::<Vec<_>>());
+    let para = &before.paragraphs[0];
+    let [a, b, c, d] = KEPT_LINES;
+    assert_eq!(para.text, KEPT_LINES.join(" "));
+    // The paragraph lists its lines: where each starts in its text, and its objects.
+    let starts: Vec<u32> = para.lines.iter().map(|l| l.start).collect();
+    assert_eq!(starts, [0, 23, 46, 67]);
+    let objects: Vec<&[u32]> = para.lines.iter().map(|l| l.objects.as_slice()).collect();
+    assert_eq!(objects, [&[0u32][..], &[1, 2, 3], &[4], &[5]]);
+    assert!(para.mixed_styles, "the bold word makes it mixed");
+
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src.clone()).unwrap());
+    let save = |block: TextBlock, fonts: &mut Fonts| {
+        let edits = PageEdits { removed_objects: para.object_indices.clone(), blocks: vec![block], ..Default::default() };
+        let view = edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits), None, fonts, &Default::default()).unwrap();
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+        let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+        assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+        let content = String::from_utf8_lossy(&page_content(&saved.bytes)).into_owned();
+        let out = Doc::load(lib, saved.bytes).unwrap();
+        // What the page view shows is what the saved file shows.
+        let png = edit::render(lib, &out, 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap();
+        assert_eq!(ink_box(&view), ink_box(&png));
+        let text = extract::extract_page(&out, 0, fonts).unwrap();
+        (content, text)
+    };
+    // Whether a line of the file is still in the content as the file wrote it; the
+    // second line is three runs, the middle one in bold.
+    let drawn = |content: &str, line: &str| {
+        if line == KEPT_LINES[1] {
+            // A run that is removed while a later one starts where it ends is hidden, not cut.
+            ["(epsilon ) Tj", "(zeta) Tj", "( eta theta) Tj"].iter().all(|run| content.contains(run)) && !content.contains("3 Tr (epsilon ) Tj")
+        } else {
+            content.contains(&format!("({line}) Tj"))
+        }
+    };
+    let baselines = |p: &Paragraph| p.lines.iter().map(|l| l.baseline).collect::<Vec<f32>>();
+    let near = |got: &[f32], want: &[f32]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.05);
+    let was = baselines(para);
+
+    // A word changed in the third line: the first two lines stay, the last comes back
+    // to its line start and stays, and only the third is drawn again.
+    let (content, text) = save(block_from(para, &format!("{a} {b} iota KAPPA lambda mu {d}")), fonts);
+    assert!(drawn(&content, a) && drawn(&content, b) && drawn(&content, d), "{content}");
+    assert!(!drawn(&content, c), "the changed line is gone: {content}");
+    // The bold word is still bold: its line was never drawn again.
+    assert!(content.contains("/F2 12 Tf (zeta) Tj /F1 12 Tf"), "{content}");
+    assert_eq!(text.paragraphs.len(), 1);
+    assert_eq!(text.paragraphs[0].text, format!("{a} {b} iota KAPPA lambda mu {d}"));
+    assert!(near(&baselines(&text.paragraphs[0]), &was), "{:?}", baselines(&text.paragraphs[0]));
+
+    // A line's worth of text typed at the start of the third line: the two lines
+    // after it stay as they were drawn, one line further down.
+    let (content, text) = save(block_from(para, &format!("{a} {b} {a} {c} {d}")), fonts);
+    assert!(KEPT_LINES.iter().all(|l| drawn(&content, l)), "{content}");
+    let p = &text.paragraphs[0];
+    assert_eq!(p.text, format!("{a} {b} {a} {c} {d}"));
+    assert!(near(&baselines(p), &[was[0], was[1], was[2], was[2] + 14.0, was[3] + 14.0]), "{:?}", baselines(p));
+
+    // The second line cut: the lines after it move up, and nothing is drawn.
+    let (content, text) = save(block_from(para, &format!("{a} {c} {d}")), fonts);
+    assert!(drawn(&content, a) && drawn(&content, c) && drawn(&content, d) && !drawn(&content, b), "{content}");
+    assert!(!content.contains("FXF"), "no new text is drawn: {content}");
+    assert_eq!(text.paragraphs[0].text, format!("{a} {c} {d}"));
+    assert!(near(&baselines(&text.paragraphs[0]), &was[..3]), "{:?}", baselines(&text.paragraphs[0]));
+
+    // Text added at the end: every line but the last stays.
+    let (content, text) = save(block_from(para, &format!("{} and more", para.text)), fonts);
+    assert!(drawn(&content, a) && drawn(&content, b) && drawn(&content, c) && !drawn(&content, d), "{content}");
+    assert!(text.paragraphs[0].text.ends_with("omicron pi and more"));
+
+    // Dragged after a change in the last line: the kept lines go with the block.
+    let mut dragged = block_from(para, &format!("{a} {b} {c} nu xi OMICRON pi"));
+    dragged.x += 30.0;
+    dragged.baseline += 20.0;
+    let (content, text) = save(dragged, fonts);
+    assert!(drawn(&content, a) && drawn(&content, b) && drawn(&content, c), "{content}");
+    let p = &text.paragraphs[0];
+    assert!((p.bounds.x - (para.bounds.x + 30.0)).abs() < 0.05, "{:?}", p.bounds);
+    assert!(near(&baselines(p), &was.iter().map(|y| y + 20.0).collect::<Vec<_>>()), "{:?}", baselines(p));
+
+    // Another size: no line of the file can stand for a line of the block.
+    let mut larger = block_from(para, &format!("{a} {b} {c} nu xi OMICRON pi"));
+    larger.size = 13.0;
+    let (content, _) = save(larger, fonts);
+    assert!(KEPT_LINES.iter().all(|l| !drawn(&content, l)), "{content}");
+
+    // A kept line that cannot be moved where the content is: the paragraph sits under
+    // a clip that ends just below it, and a new line pushes its last lines out of
+    // it. The page is not handed to PDFium for that: the paragraph is drawn whole.
+    {
+        let clipped = kept_lines_pdf_in("60 650 400 70 re W n");
+        let doc = Doc::load(lib, clipped.clone()).unwrap();
+        let para = extract::extract_page(&doc, 0, fonts).unwrap().paragraphs.remove(0);
+        let mut docs = HashMap::new();
+        docs.insert(1, doc);
+        let longer = block_from(&para, &format!("{a} {b} {a} {c} {d}"));
+        let edits = PageEdits { removed_objects: para.object_indices.clone(), blocks: vec![longer], ..Default::default() };
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
+        let saved = edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap();
+        assert!(saved.warnings.is_empty(), "not rebuilt by PDFium: {:?}", saved.warnings);
+        let content = String::from_utf8_lossy(&page_content(&saved.bytes)).into_owned();
+        assert!(KEPT_LINES.iter().all(|l| !drawn(&content, l)), "{content}");
+        let text = extract::extract_page(&Doc::load(lib, saved.bytes).unwrap(), 0, fonts).unwrap();
+        assert_eq!(text.paragraphs[0].text, format!("{a} {b} {a} {c} {d}"));
+        assert_eq!(text.paragraphs[0].lines.len(), 5);
+    }
+
+    // Lines the edits do not remove, or name twice, are not kept: drawn whole.
+    let mut twice = block_from(para, &format!("{a} {b} {c} nu xi OMICRON pi"));
+    twice.origin.as_mut().unwrap().lines[1].objects = vec![0];
+    let (content, _) = save(twice, fonts);
+    assert!(KEPT_LINES.iter().all(|l| !drawn(&content, l)), "{content}");
+}
+
+/// One Letter page: two runs on one line under a page-sized clip (the second starts
+/// where the first ends), a picture, and a blue rectangle.
+fn move_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let image = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 2, "Height" => 1, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8 },
+        vec![0, 0],
+    ));
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let content = b"q 0 0 612 792 re W n BT /F1 12 Tf 72 700 Td (First) Tj ( second) Tj ET Q q 40 0 0 20 100 500 cm /Im1 Do Q 0 0 1 rg 300 300 50 20 re f".to_vec();
+    let content = doc.add_object(Stream::new(dictionary! {}, content));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => image }, "Font" => dictionary! { "F1" => font } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn move_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = move_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    let line = before.paragraphs.iter().find(|p| p.text.starts_with("First")).unwrap();
+    assert_eq!((line.text.as_str(), line.object_indices.as_slice()), ("First second", [0u32, 1].as_slice()));
+    let picture = before.images[0].clone();
+    let mv = |indices: &[u32], dx: f32, dy: f32| ObjectMove { indices: indices.to_vec(), dx, dy };
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src.clone()).unwrap());
+    let save = |e: &PageEdits, fonts: &mut Fonts| {
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(e.clone()) };
+        edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap()
+    };
+    let blue = |p: [u8; 3]| p[2] > 200 && p[0] < 60;
+    let white = |p: [u8; 3]| p.iter().all(|&c| c > 240);
+    let dark = |p: [u8; 3]| p.iter().all(|&c| c < 80);
+
+    // The first run goes up 20 pt (display space: y grows downwards), the picture
+    // right and down, the rectangle (object 3) right and down. A removed object
+    // named by a move is still removed; a second move of an object does nothing.
+    let edits = PageEdits {
+        moved_objects: vec![mv(&[0], 0.0, -20.0), mv(&[picture.object_index, 3], 100.0, 50.0), mv(&[0], 300.0, 300.0), mv(&[99], 1.0, 1.0)],
+        ..Default::default()
+    };
+    let check = |png: &[u8], what: &str| {
+        // The rectangle was at (300..350, 472..492) as shown, the picture at (100..140, 272..292).
+        assert!(blue(pixel(png, 425, 532)) && white(pixel(png, 325, 482)), "{what}: the rectangle moved");
+        assert!(dark(pixel(png, 220, 332)) && white(pixel(png, 120, 282)), "{what}: the picture moved");
+    };
+    let view = edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits), None, fonts, &Default::default()).unwrap();
+    check(&view, "render");
+
+    let saved = save(&edits, fonts);
+    assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+    // Nothing is drawn again: the operators are the ones the file had.
+    let content = String::from_utf8_lossy(&page_content(&saved.bytes)).into_owned();
+    assert!(content.contains("(First) Tj") && content.contains("( second) Tj") && content.contains("/Im1 Do"), "{content}");
+    let out = Doc::load(lib, saved.bytes).unwrap();
+    let after = extract::extract_page(&out, 0, fonts).unwrap();
+    let first = after.paragraphs.iter().find(|p| p.text == "First").expect("the moved run is a line of its own");
+    let second = after.paragraphs.iter().find(|p| p.text == "second").unwrap();
+    assert!((first.bounds.x - line.bounds.x).abs() < 0.05 && (first.first_baseline - (line.first_baseline - 20.0)).abs() < 0.05, "{first:?}");
+    // The run after it starts where the first one ended before it moved.
+    let end = line.bounds.x + line.bounds.width;
+    assert!((second.bounds.x + second.bounds.width - end).abs() < 0.05 && (second.first_baseline - line.first_baseline).abs() < 0.05, "{second:?}");
+    let moved = &after.images[0].bounds;
+    assert!((moved.x - (picture.bounds.x + 100.0)).abs() < 0.05 && (moved.y - (picture.bounds.y + 50.0)).abs() < 0.05, "{moved:?}");
+    let png = edit::render(lib, &out, 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap();
+    check(&png, "save");
+    // The render of the edits and the saved file agree on where the ink is.
+    assert_eq!(ink_box(&view), ink_box(&png));
+
+    // A saved move can be moved again: the file's own Ts and TJ pair with PDFium's objects.
+    let mut again = HashMap::new();
+    again.insert(1, out);
+    let back = PageEdits { moved_objects: vec![mv(&first.object_indices, 0.0, 20.0)], ..Default::default() };
+    let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(back) };
+    let restored = edit::save(lib, &again, &[page], None, false, fonts, &Default::default()).unwrap();
+    assert!(restored.warnings.is_empty(), "{:?}", restored.warnings);
+    let restored = extract::extract_page(&Doc::load(lib, restored.bytes).unwrap(), 0, fonts).unwrap();
+    let whole = restored.paragraphs.iter().find(|p| p.text == "First second").expect("back on its line");
+    assert!((whole.bounds.x - line.bounds.x).abs() < 0.05 && (whole.bounds.width - line.bounds.width).abs() < 0.05, "{whole:?}");
+
+    // Moved and removed: gone. Text moved out of its clip: the page is rebuilt by
+    // PDFium, which moves the clip with it, so the text still shows.
+    let gone = save(&PageEdits { removed_objects: vec![0], moved_objects: vec![mv(&[0], 5.0, 5.0)], ..Default::default() }, fonts);
+    let texts = extract::extract_page(&Doc::load(lib, gone.bytes).unwrap(), 0, fonts).unwrap();
+    assert!(texts.paragraphs.iter().all(|p| !p.text.contains("First")));
+    let out_of_clip = save(&PageEdits { moved_objects: vec![mv(&[0, 1], -100.0, 0.0)], ..Default::default() }, fonts);
+    assert_eq!(out_of_clip.warnings.len(), 1, "{:?}", out_of_clip.warnings);
+    let texts = extract::extract_page(&Doc::load(lib, out_of_clip.bytes).unwrap(), 0, fonts).unwrap();
+    let shifted = texts.paragraphs.iter().find(|p| p.text.contains("second")).unwrap();
+    assert!((shifted.bounds.x + shifted.bounds.width - (end - 100.0)).abs() < 0.5, "{shifted:?}");
+
+    // On a turned page the distance is as the reader sees it.
+    let turned = PageEdits { moved_objects: vec![mv(&[3], 40.0, 0.0)], ..Default::default() };
+    let png = edit::render(lib, &doc, 0, 792, ImageFormat::Png, 90, Some(&turned), None, fonts, &Default::default()).unwrap();
+    let plain = edit::render(lib, &doc, 0, 792, ImageFormat::Png, 90, None, None, fonts, &Default::default()).unwrap();
+    assert_ne!(ink_box(&png), ink_box(&plain));
 }
 
 fn inline_math_section(lib: &Lib, fonts: &mut Fonts) {
@@ -1565,7 +2135,7 @@ fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
         let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(edits) };
         edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap().bytes
     };
-    let original = save_one(blank, PageEdits { blocks: vec![block("o", 72.0, 100.0, Some(400.0), text)], ..Default::default() }, fonts);
+    let original = save_one(blank.clone(), PageEdits { blocks: vec![block("o", 72.0, 100.0, Some(400.0), text)], ..Default::default() }, fonts);
     assert_eq!(type0_fonts(&original), 1);
     let doc = Doc::load(lib, original.clone()).unwrap();
     let para = extract::extract_page(&doc, 0, fonts).unwrap().paragraphs[0].clone();
@@ -1594,10 +2164,16 @@ fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
     let (x0, _, x1, _, _, _) = ink_box(&png);
     assert!(x1 > x0 + 100, "the reused font draws its glyphs");
 
-    // A character the subset lacks (Q, Z): an installed font, so nothing goes missing.
+    // Characters the subset lacks (Q, Z): only they go to another font, so nothing
+    // goes missing and the rest keeps the file's font. Q and Z are in a standard
+    // font, which is not embedded: the file's font is still the only one in it.
     let fallback = edit_to("Việt Nam QZ", para.font.clone(), fonts);
-    assert_eq!(type0_fonts(&fallback), 2, "an installed font is embedded");
+    assert_eq!(type0_fonts(&fallback), 1, "the file's font still draws the rest");
     assert_eq!(read(&fallback, fonts), "Việt Nam QZ");
+    let content = String::from_utf8_lossy(&page_content(&fallback)).into_owned();
+    // The removed original's font operator is still there, and then one for each part.
+    assert_eq!(content.matches(" Tf").count(), 3, "two fonts draw the line: {content}");
+    assert!(content.contains("[<515A>] TJ"), "Q and Z are a run of their own: {content}");
 
     // The font changed in the app: the font it names now.
     let bold = edit_to("Việt Nam", FontSpec { bold: true, ..para.font.clone() }, fonts);
@@ -1608,6 +2184,75 @@ fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
         let b = TextBlock { source: Some(SourceFont { object, font: para.font.clone() }), ..block("x", 72.0, 300.0, None, "Việt") };
         let saved = save_one(original.clone(), PageEdits { blocks: vec![b], ..Default::default() }, fonts);
         assert_eq!(type0_fonts(&saved), 2);
+    }
+
+    // Fonts of a kind in a PDF: "Type1" are the standard ones, never embedded.
+    let fonts_of = |pdf: &[u8], kind: &[u8]| {
+        let d = lopdf::Document::load_mem(pdf).unwrap();
+        d.objects.values().filter_map(|o| o.as_dict().ok()).filter(|f| f.get(b"Subtype").and_then(lopdf::Object::as_name).ok() == Some(kind)).count()
+    };
+
+    // The same font embedded twice, each copy cut down to other glyphs: a second
+    // paragraph is added in a second save. A character the first copy lacks is
+    // taken from the second, before any other font is asked.
+    {
+        let twice = save_one(original.clone(), PageEdits { blocks: vec![block("t", 72.0, 300.0, Some(400.0), "bước qua ngõ")], ..Default::default() }, fonts);
+        assert_eq!(type0_fonts(&twice), 2, "two copies of the font");
+        let d = Doc::load(lib, twice.clone()).unwrap();
+        let first = extract::extract_page(&d, 0, fonts).unwrap().paragraphs.into_iter().find(|p| p.text.starts_with("Xin")).unwrap();
+        let object = first.source_object.unwrap();
+        // "q" and "b" are only in the second paragraph's copy.
+        let b = TextBlock {
+            font: first.font.clone(),
+            source: Some(SourceFont { object, font: first.font.clone() }),
+            ..block("s", first.bounds.x, first.first_baseline, Some(first.bounds.width), "Xin chào qb")
+        };
+        let edits = PageEdits { removed_objects: first.object_indices.clone(), blocks: vec![b], ..Default::default() };
+        let borrowed = save_one(twice, edits, fonts);
+        assert_eq!(type0_fonts(&borrowed), 2, "no third copy is embedded");
+        assert_eq!(fonts_of(&borrowed, b"Type1"), 0, "and no standard font stands in");
+        assert!(read(&borrowed, fonts).contains("Xin chào qb"), "{}", read(&borrowed, fonts));
+    }
+
+    // A font with no space (TeX's fonts have none: each word is set in its place).
+    // Here a font whose encoding has a bullet where its spaces are. Typing a space keeps the
+    // font: the words are drawn one by one, a third of an em apart.
+    {
+        use lopdf::{Document, Object, Stream, dictionary};
+        let mut pdf = Document::with_version("1.7");
+        let pages_id = pdf.new_object_id();
+        let font = pdf.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "Encoding" => dictionary! { "Type" => "Encoding", "BaseEncoding" => "WinAnsiEncoding", "Differences" => vec![32.into(), Object::Name(b"bullet".to_vec()), 160.into(), Object::Name(b"bullet".to_vec())] },
+        });
+        let content = pdf.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf 72 700 Td (Solidtext) Tj ET".to_vec()));
+        let page = pdf.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        pdf.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+        let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        pdf.trailer.set("Root", catalog);
+        let mut solid = Vec::new();
+        pdf.save_to(&mut solid).unwrap();
+
+        let d = Doc::load(lib, solid.clone()).unwrap();
+        let para = extract::extract_page(&d, 0, fonts).unwrap().paragraphs[0].clone();
+        let object = para.source_object.unwrap();
+        let b = TextBlock {
+            font: para.font.clone(),
+            source: Some(SourceFont { object, font: para.font.clone() }),
+            ..block("s", para.bounds.x, para.first_baseline, None, "So lid text")
+        };
+        let edits = PageEdits { removed_objects: para.object_indices.clone(), blocks: vec![b], ..Default::default() };
+        let spaced = save_one(solid, edits, fonts);
+        assert_eq!((type0_fonts(&spaced), fonts_of(&spaced, b"Type1")), (0, 1), "the file's font, and no other");
+        assert_eq!(read(&spaced, fonts), "So lid text");
+        // Each word is a run of its own, set where it goes: 4 pt (a third of 12) apart.
+        let content = String::from_utf8_lossy(&page_content(&spaced)).into_owned();
+        let starts: Vec<f32> = ["So", "lid", "text"].iter().map(|w| written_run(&content, w).1).collect();
+        assert!(starts[0] == 72.0 && starts[1] > starts[0] + 12.0 && starts[2] > starts[1] + 12.0, "{starts:?} in {content}");
     }
 
     // Layout measures in the font that is drawn: the same line breaks as the original.
@@ -1624,6 +2269,15 @@ fn source_font_section(lib: &Lib, fonts: &mut Fonts) {
     let missing = w.measure_lines_from(&page, &src, "QZ", &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
     let installed = w.measure_lines("QZ", &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
     assert_eq!(missing[0].width, installed[0].width);
+    // The reply says which: kept, or not and which characters the font lacks.
+    let (lines, used) = w.measure_from(&page, &src, text, &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
+    assert_eq!((lines.len(), used.kept, used.missing.as_str()), (1, true, ""));
+    let (_, used) = w.measure_from(&page, &src, "QZ Q", &para.font, para.size, None, 0.0, 1.0, &[]).unwrap();
+    assert!(!used.kept && !used.missing.is_empty() && used.missing.chars().all(|c| "QZ".contains(c)), "{used:?}");
+    // Another font asked for than the paragraph's: not kept, and no character to blame.
+    let other = FontSpec { bold: !para.font.bold, ..para.font.clone() };
+    let (_, used) = w.measure_from(&page, &src, text, &other, para.size, None, 0.0, 1.0, &[]).unwrap();
+    assert_eq!((used.kept, used.missing.as_str()), (false, ""));
 }
 
 fn cjk_section(lib: &Lib, fonts: &mut Fonts) {

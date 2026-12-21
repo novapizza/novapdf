@@ -317,7 +317,7 @@ fn obj(index: u32, text: &str, font: &str, x: f32, baseline: f32, width: f32, si
 
 /// The objects of each group, by object index.
 fn found(items: &[TextObj], bars: &[Bar]) -> Vec<Vec<u32>> {
-    let lines = build_lines(items);
+    let lines = build_lines(items, &[]);
     find(&lines, items, bars)
         .into_iter()
         .map(|g| {

@@ -34,6 +34,44 @@ export interface TextBlock {
   /** The mathematics in the text (`$…$`), typeset. Only on what is sent to the
    *  worker (`editsWithMath` in inlineMath.ts): the text is all the workspace keeps. */
   math?: InlineMath[];
+  /** The paragraph of the file this block was made from, as it was. While the block
+   *  keeps that paragraph's width and style, the worker leaves the lines the edit
+   *  did not touch as the file drew them and draws only the rest again. */
+  origin?: Origin;
+  /** Lines break only at newlines though the block has a width: the width is the
+   *  box lines are aligned in, and a longer line grows out of it away from the edge
+   *  it is aligned to (a table cell in a right-aligned column grows to the left). */
+  noWrap?: boolean;
+}
+
+/** A paragraph of the file as a text block was made from it (mirrors `Origin` in
+ *  protocol.rs): its text and lines, and the place and style the block started with. */
+export interface Origin {
+  text: string;
+  lines: ParaLine[];
+  x: number;
+  baseline: number;
+  width: number | null;
+  font: FontSpec;
+  size: number;
+  color: [number, number, number];
+  lineHeight: number;
+  align: Align;
+  indent: number;
+  hScale: number;
+}
+
+/** One line of a paragraph of the file. */
+export interface ParaLine {
+  /** Where the line starts in the paragraph's text, in characters (code points). */
+  start: number;
+  baseline: number;
+  /** The text objects that draw it. */
+  objects: number[];
+  /** Which object drew which part of the line: each run starts at a character of
+   *  the paragraph's text and reaches to the next run's start, or the line's end.
+   *  With these, an edit draws each part as the run it came from. */
+  runs?: { start: number; object: number }[];
 }
 
 /** One `$…$` of a text box, typeset: its box and baseline (down from the top) in
@@ -105,6 +143,16 @@ export interface PageEdits {
   replacedImages?: ImageReplace[];
   /** Equations added in the app (LaTeX, typeset into outlines). */
   equations?: Equation[];
+  /** Objects of the page moved as they are (see `lib/moves.ts`). */
+  movedObjects?: ObjectMove[];
+}
+
+/** Objects of the original page (the indices `removedObjects` uses) moved together
+ *  by a distance in display space. Nothing is drawn again. */
+export interface ObjectMove {
+  indices: number[];
+  dx: number;
+  dy: number;
 }
 
 /** An equation added in the app (mirrors `Equation` in protocol.rs; see
@@ -252,6 +300,8 @@ export interface Paragraph {
   mixedStyles: boolean;
   /** Set when the paragraph is in one font: an edit keeps that font (`TextBlock.source`). */
   sourceObject?: number | null;
+  /** Its lines, in order. Absent from older workers' replies. */
+  lines?: ParaLine[];
 }
 
 export interface LooseText {
@@ -440,6 +490,12 @@ export type MenuAction =
 export interface LayoutResult {
   /** Where each line starts, as code-point offsets into the text. */
   lineStarts: number[];
+  /** How wide each line is as drawn, in points. */
+  lineWidths?: number[];
+  /** For a layout that named a font of the page: whether the text is drawn in it,
+   *  and if not, the characters that font has no glyph for (none when it cannot be
+   *  used for another reason). */
+  sourceFont?: { kept: boolean; missing: string };
 }
 
 export interface UpdateStatus {
@@ -464,7 +520,8 @@ export function editsAreEmpty(e: PageEdits): boolean {
     !e.annotations?.length &&
     !e.fields?.length &&
     !e.replacedImages?.length &&
-    !e.equations?.length
+    !e.equations?.length &&
+    !e.movedObjects?.length
   );
 }
 
@@ -486,6 +543,7 @@ export function viewEdits(e: PageEdits): PageEdits {
     blocks: e.blocks,
     ...(e.replacedImages?.length ? { replacedImages: e.replacedImages } : {}),
     ...(e.equations?.length ? { equations: e.equations } : {}),
+    ...(e.movedObjects?.length ? { movedObjects: e.movedObjects } : {}),
   };
 }
 

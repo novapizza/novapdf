@@ -17,7 +17,7 @@ use super::pdf::{
 use crate::geometry::Matrix;
 use crate::protocol::{
     Align, EquationInfo, FontSpec, ImageInfo, LooseText, MAX_EQUATIONS_PER_PAGE, MAX_LATEX_CHARS, MAX_LISTED_IMAGES, MAX_WM_CANDIDATES, MAX_WM_KEY_CHARS, PageText,
-    PageWatermarks, Paragraph, Rect, WatermarkCandidate, WatermarkScan,
+    PageWatermarks, ParaLine, ParaRun, Paragraph, Rect, WatermarkCandidate, WatermarkScan,
 };
 
 const MAX_TEXT_OBJECTS: i32 = 50_000;
@@ -28,7 +28,10 @@ const MAX_PAGE_EQUATION_GLYPHS: usize = 20_000;
 /// Most characters of a page read one by one for its equations.
 const MAX_GLYPHS: i32 = 200_000;
 
+#[derive(Clone)]
 pub struct TextObj {
+    /// The text object's index on the page. An object cut at column borders
+    /// (`cut_at_posts`) is several runs with one index.
     pub index: u32,
     pub text: String,
     /// Origin of the text run (display space).
@@ -301,6 +304,8 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
     let mut images = Vec::new();
     let mut equations: Vec<(String, EquationInfo)> = Vec::new();
     let mut bars: Vec<Bar> = Vec::new();
+    // Thin vertical rules: a table's column borders.
+    let mut posts: Vec<Bar> = Vec::new();
     for i in 0..count {
         let obj = page.object(i);
         if obj.is_null() {
@@ -311,12 +316,14 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
             continue;
         }
         if unsafe { page.b().FPDFPageObj_GetType(obj) } == FPDF_PAGEOBJ_PATH {
-            if bars.len() < MAX_BARS
+            if bars.len() + posts.len() < MAX_BARS
                 && let Some([l, bt, r, t]) = obj_bounds(page.b(), obj)
             {
                 let (x0, y0, x1, y1) = display.apply_rect(l, bt, r, t);
                 if math::is_bar(x0, y0, x1, y1) {
                     bars.push(Bar { index: i as u32, x0, y0, x1, y1 });
+                } else if is_post(x0, y0, x1, y1) {
+                    posts.push(Bar { index: i as u32, x0, y0, x1, y1 });
                 }
             }
             continue;
@@ -353,6 +360,7 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
     // Equations. A math font's characters are read one by one, with what the glyphs
     // Word leaves unmapped draw; display equations come out of the paragraphs and
     // are listed with LaTeX rebuilt from where their characters sit.
+    let mut items = cut_at_posts(items, &posts, &page, &tp, &display);
     let math_page = items.iter().any(|t| math::is_math_font(&t.font_name));
     let glyphs = if math_page { read_glyphs(&page, &tp, &display, &items, fonts) } else { HashMap::new() };
     for (&k, gs) in &glyphs {
@@ -363,7 +371,7 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
             }
         }
     }
-    let lines = build_lines(&items);
+    let lines = build_lines(&items, &posts);
     let mut in_equation = vec![false; lines.len()];
     let mut rebuilt = Vec::new();
     // Glyphs left to rebuild equations from on this page, in lines or on their own.
@@ -416,7 +424,8 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
             }
         }
     }
-    let paragraphs = built.into_iter().map(|(p, _)| p).collect();
+    let mut paragraphs: Vec<Paragraph> = built.into_iter().map(|(p, _)| p).collect();
+    column_align(&mut paragraphs);
 
     let mut equations: Vec<EquationInfo> = equations.into_iter().map(|(_, e)| e).filter(|e| !e.latex.is_empty()).collect();
     equations.extend(rebuilt);
@@ -429,7 +438,11 @@ pub fn extract_page(doc: &Doc, page_index: i32, fonts: &mut Fonts) -> Result<Pag
 /// glyph id.
 fn read_glyphs(page: &Page, tp: &TextPage, display: &Matrix, items: &[TextObj], fonts: &mut Fonts) -> HashMap<usize, Vec<Glyph>> {
     let b = page.b();
-    let by_object: HashMap<usize, usize> = items.iter().enumerate().map(|(k, t)| (page.object(t.index as i32) as usize, k)).collect();
+    // An object cut at column borders (`cut_at_posts`) is several items.
+    let mut by_object: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (k, t) in items.iter().enumerate() {
+        by_object.entry(page.object(t.index as i32) as usize).or_default().push(k);
+    }
     let mut maps: HashMap<String, Option<Arc<HashMap<u16, char>>>> = HashMap::new();
     let mut out: HashMap<usize, Vec<Glyph>> = HashMap::new();
     let count = unsafe { b.FPDFText_CountChars(tp.h) }.clamp(0, MAX_GLYPHS);
@@ -438,11 +451,11 @@ fn read_glyphs(page: &Page, tp: &TextPage, display: &Matrix, items: &[TextObj], 
         let at = next;
         next += 1;
         let obj = unsafe { b.FPDFText_GetTextObject(tp.h, at) };
-        let Some(&k) = by_object.get(&(obj as usize)) else { continue };
+        let Some(ks) = by_object.get(&(obj as usize)) else { continue };
         if unsafe { b.FPDFText_IsGenerated(tp.h, at) } == 1 {
             continue;
         }
-        let t = &items[k];
+        let t = &items[ks[0]];
         let code = unsafe { b.FPDFText_GetUnicode(tp.h, at) };
         // PDFium flags most codes it found no character for, but not one that lands
         // in a right-to-left script (glyph 1877 reads as Arabic U+0755): in a math
@@ -476,6 +489,8 @@ fn read_glyphs(page: &Page, tp: &TextPage, display: &Matrix, items: &[TextObj], 
         unsafe { b.FPDFText_GetCharOrigin(tp.h, at, &mut ox, &mut oy) };
         let (_, baseline) = display.apply(ox as f32, oy as f32);
         let style = math::style_of(&t.font_name, t.font_spec.italic);
+        let mid = (x0 + x1) / 2.0;
+        let k = ks.iter().copied().min_by(|&a, &b| outside(&items[a], mid).total_cmp(&outside(&items[b], mid))).unwrap_or(ks[0]);
         out.entry(k).or_default().push(Glyph { ch, style, x0, y0, x1, y1, baseline, size: t.size });
     }
     out
@@ -525,6 +540,158 @@ fn rebuilt_equation(group: &[usize], lines: &[Line], items: &[TextObj], bars: &[
     })
 }
 
+// ---------- table columns ----------
+
+/// Whether a path's box is a thin vertical rule: a table's column border, as `is_bar`
+/// is a horizontal one.
+fn is_post(x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    math::is_bar(y0, x0, y1, x1)
+}
+
+/// How far `x` is outside a run's box across the line: 0 inside it.
+fn outside(t: &TextObj, x: f32) -> f32 {
+    (t.x0 - x).max(x - t.x1).max(0.0)
+}
+
+/// Where a vertical rule is across the page.
+fn post_x(p: &Bar) -> f32 {
+    (p.x0 + p.x1) / 2.0
+}
+
+/// Whether a vertical rule runs past text on `baseline`: from at least half its size
+/// above the baseline down to it.
+fn post_spans(p: &Bar, baseline: f32, size: f32) -> bool {
+    p.y0 <= baseline - 0.5 * size && p.y1 >= baseline
+}
+
+/// Where column borders run through a run's text, left to right: each is between two
+/// of its characters, not at its ends.
+fn cuts_through(t: &TextObj, posts: &[Bar]) -> Vec<f32> {
+    let edge = 0.25 * t.size;
+    let mut cuts: Vec<f32> = posts
+        .iter()
+        .filter(|p| post_spans(p, t.baseline, t.size))
+        .map(post_x)
+        .filter(|&x| x > t.x0 + edge && x < t.x1 - edge)
+        .collect();
+    cuts.sort_by(f32::total_cmp);
+    // A border drawn as two rules side by side (Word draws one per cell) is one cut.
+    cuts.dedup_by(|b, a| *b - *a <= 1.0);
+    cuts
+}
+
+/// A character of a text object as the text page has it, in display space.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CutChar {
+    pub ch: char,
+    /// Its box across the line; empty for a space PDFium put in (`generated`).
+    pub x0: f32,
+    pub x1: f32,
+    /// Where its origin is: the pen's place before it.
+    pub ox: f32,
+    pub generated: bool,
+}
+
+/// Most characters of one text object read to cut it at column borders.
+const MAX_CUT_CHARS: usize = 4_000;
+/// Most text objects of a page cut at column borders.
+const MAX_CUT_OBJECTS: usize = 2_000;
+
+/// `t` cut at `cuts` (from `cuts_through`) into one run per cell with text, from its
+/// characters in reading order. A run whose text is all in one cell, with only
+/// spaces past a border, is one run that starts where its text does. `None` when the
+/// characters do not read as `t`'s text (the text page saw it differently).
+pub(super) fn cut_run(t: &TextObj, cuts: &[f32], chars: &[CutChar]) -> Option<Vec<TextObj>> {
+    let visible = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let mut parts: Vec<(String, f32, f32, Option<f32>)> = vec![(String::new(), f32::MAX, f32::MIN, None); cuts.len() + 1];
+    for c in chars {
+        let at = if c.generated || c.x1 <= c.x0 { c.ox } else { (c.x0 + c.x1) / 2.0 };
+        let part = &mut parts[cuts.partition_point(|&x| x < at)];
+        part.0.push(c.ch);
+        if !c.ch.is_whitespace() && !c.generated {
+            part.1 = part.1.min(c.x0);
+            part.2 = part.2.max(c.x1);
+            part.3.get_or_insert(c.ox);
+        }
+    }
+    let joined: String = parts.iter().map(|p| visible(&p.0)).collect();
+    if joined != visible(&t.text) {
+        return None;
+    }
+    let out: Vec<TextObj> = parts
+        .into_iter()
+        .filter_map(|(text, x0, x1, ox)| {
+            let text = normalize_text(&text);
+            Some(TextObj { text, ox: ox?, x0, x1, ..t.clone() })
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Cuts each text object a column border runs through into one run per cell. Word
+/// writes a table row as one text object, its cells spaced apart with `TJ`; read
+/// whole, the row would be one line, and editing one cell would edit them all. The
+/// runs keep the object's index: a paragraph made of one draws with the whole
+/// object, so the UI keeps the other cells as blocks when it removes it.
+fn cut_at_posts(items: Vec<TextObj>, posts: &[Bar], page: &Page, tp: &TextPage, display: &Matrix) -> Vec<TextObj> {
+    if posts.is_empty() {
+        return items;
+    }
+    let cuts: Vec<Vec<f32>> = items.iter().map(|t| cuts_through(t, posts)).collect();
+    let b = page.b();
+    let mut wanted: HashMap<usize, usize> = HashMap::new();
+    for (k, c) in cuts.iter().enumerate() {
+        if !c.is_empty() && wanted.len() < MAX_CUT_OBJECTS {
+            wanted.insert(page.object(items[k].index as i32) as usize, k);
+        }
+    }
+    if wanted.is_empty() {
+        return items;
+    }
+    let mut chars: HashMap<usize, Vec<CutChar>> = HashMap::new();
+    let count = unsafe { b.FPDFText_CountChars(tp.h) }.clamp(0, MAX_GLYPHS);
+    let mut next = 0;
+    while next < count {
+        let at = next;
+        next += 1;
+        let obj = unsafe { b.FPDFText_GetTextObject(tp.h, at) };
+        let Some(&k) = wanted.get(&(obj as usize)) else { continue };
+        let list = chars.entry(k).or_default();
+        if list.len() >= MAX_CUT_CHARS {
+            continue;
+        }
+        let code = unsafe { b.FPDFText_GetUnicode(tp.h, at) };
+        let ch = if (0xD800..0xDC00).contains(&code) && next < count {
+            // Past U+FFFF, as a surrogate pair.
+            let low = unsafe { b.FPDFText_GetUnicode(tp.h, next) };
+            if (0xDC00..0xE000).contains(&low) {
+                next += 1;
+                char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)).unwrap_or('\u{FFFD}')
+            } else {
+                '\u{FFFD}'
+            }
+        } else {
+            char::from_u32(code).unwrap_or('\u{FFFD}')
+        };
+        let (mut l, mut r, mut bt, mut top) = (0f64, 0f64, 0f64, 0f64);
+        unsafe { b.FPDFText_GetCharBox(tp.h, at, &mut l, &mut r, &mut bt, &mut top) };
+        let (x0, _, x1, _) = display.apply_rect(l as f32, bt as f32, r as f32, top as f32);
+        let (mut ox, mut oy) = (0f64, 0f64);
+        unsafe { b.FPDFText_GetCharOrigin(tp.h, at, &mut ox, &mut oy) };
+        let (ox, _) = display.apply(ox as f32, oy as f32);
+        let generated = unsafe { b.FPDFText_IsGenerated(tp.h, at) } == 1;
+        list.push(CutChar { ch, x0, x1, ox, generated });
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (k, t) in items.into_iter().enumerate() {
+        match chars.get(&k).and_then(|cs| cut_run(&t, &cuts[k], cs)) {
+            Some(parts) => out.extend(parts),
+            None => out.push(t),
+        }
+    }
+    out
+}
+
 // ---------- lines ----------
 
 pub struct Line {
@@ -556,7 +723,9 @@ fn color_dist(a: [u8; 3], b: [u8; 3]) -> u32 {
     (0..3).map(|i| (a[i] as i32 - b[i] as i32).unsigned_abs()).max().unwrap_or(0)
 }
 
-pub fn build_lines(items: &[TextObj]) -> Vec<Line> {
+/// Builds lines from runs. `posts`: the page's thin vertical rules; runs with one
+/// between them (cells of a table) are never one line.
+pub fn build_lines(items: &[TextObj], posts: &[Bar]) -> Vec<Line> {
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| items[a].baseline.total_cmp(&items[b].baseline));
 
@@ -579,13 +748,16 @@ pub fn build_lines(items: &[TextObj]) -> Vec<Line> {
 
     let mut lines = Vec::new();
     for row in rows {
-        // Split a row into segments at wide gaps (columns, table cells).
+        // Split a row into segments at wide gaps (columns, table cells) and at
+        // column borders.
         let mut seg: Vec<usize> = Vec::new();
         let mut seg_x1 = f32::MIN;
         for i in row {
             let it = &items[i];
             let gap = it.ox - seg_x1;
-            if !seg.is_empty() && gap > 1.2 * it.size.max(4.0) {
+            if let Some(&last) = seg.last()
+                && (gap > 1.2 * it.size.max(4.0) || ruled_between(&items[last], it, posts))
+            {
                 lines.push(make_line(std::mem::take(&mut seg), items, &script));
                 seg_x1 = f32::MIN;
             }
@@ -597,6 +769,15 @@ pub fn build_lines(items: &[TextObj]) -> Vec<Line> {
         }
     }
     lines
+}
+
+/// Whether a column border runs between two runs of a row, `a` before `b`: after
+/// where `a` starts, up to where `b` starts.
+fn ruled_between(a: &TextObj, b: &TextObj, posts: &[Bar]) -> bool {
+    posts.iter().any(|p| {
+        let x = post_x(p);
+        x > a.ox.max(a.x0) && x <= b.ox.max(b.x0) && post_spans(p, b.baseline, b.size)
+    })
 }
 
 /// A script is set smaller than what it belongs to (0.7 of it in TeX and Word).
@@ -895,9 +1076,39 @@ fn ruled_apart(upper: &Line, lower: &Line, rules: &[Bar]) -> bool {
     })
 }
 
+/// Thin horizontal rules with the ones that carry on from each other joined: Word
+/// draws a table's row border as one piece per cell, each starting where the one
+/// before it ended (or within a point of it).
+pub(super) fn join_rules(rules: &[Bar]) -> Vec<Bar> {
+    const TOUCH: f32 = 1.0;
+    /// Pieces whose middles are this close are on one row.
+    const ROW: f32 = 0.5;
+    let mid = |r: &Bar| (r.y0 + r.y1) / 2.0;
+    let mut sorted: Vec<&Bar> = rules.iter().collect();
+    sorted.sort_by(|a, b| mid(a).total_cmp(&mid(b)));
+    let mut out: Vec<Bar> = Vec::with_capacity(sorted.len());
+    let mut from = 0;
+    while from < sorted.len() {
+        let top = mid(sorted[from]);
+        let to = from + sorted[from..].iter().take_while(|r| mid(r) - top <= ROW).count();
+        let row = &mut sorted[from..to];
+        row.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let start = out.len();
+        for r in row.iter() {
+            match out[start..].last_mut() {
+                Some(last) if r.x0 <= last.x1 + TOUCH => last.x1 = last.x1.max(r.x1),
+                _ => out.push(Bar { index: r.index, x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }),
+            }
+        }
+        from = to;
+    }
+    out
+}
+
 /// Groups lines into paragraphs. `rules`: the page's thin horizontal rules; lines
 /// with one between them (rows of a table) never join.
 pub fn group_paragraphs(lines: &[Line], items: &[TextObj], rules: &[Bar]) -> Vec<Vec<usize>> {
+    let rules = &join_rules(rules);
     let mut order: Vec<usize> = (0..lines.len()).collect();
     order.sort_by(|&a, &b| {
         lines[a]
@@ -988,6 +1199,68 @@ fn calibrate(para: &mut Paragraph, lines: &[(String, f32)], natural: &[f32]) {
     }
 }
 
+/// Which object drew which part of a line, for a paragraph whose text has the line
+/// (trimmed) from character `start`. The line's text is its objects' characters in
+/// reading order, with spaces added or dropped between them, so each object's run
+/// starts at the line's next visible character once the objects before it have
+/// been counted off. Empty when that does not come out even: a line whose
+/// mathematics was rebuilt as LaTeX reads differently from its objects.
+fn line_runs(line: &Line, items: &[TextObj], start: u32) -> Vec<ParaRun> {
+    let visible = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    let text = line.text.trim();
+    if line.source.is_some() || line.items.iter().map(|&i| visible(&items[i].text)).sum::<usize>() != visible(text) {
+        return Vec::new();
+    }
+    // Where each visible character of the line is, in characters from its start.
+    let at: Vec<u32> = text.chars().enumerate().filter(|(_, c)| !c.is_whitespace()).map(|(k, _)| k as u32).collect();
+    let mut seen = 0;
+    let mut runs = Vec::with_capacity(line.items.len());
+    for &i in &line.items {
+        let n = visible(&items[i].text);
+        // An object of spaces only draws nothing of its own.
+        if n > 0 {
+            runs.push(ParaRun { start: start + at[seen], object: items[i].index });
+        }
+        seen += n;
+    }
+    runs
+}
+
+/// Gives one-line paragraphs the alignment of the column they are in. A line alone
+/// says nothing of how it is aligned; the lines above and below it do: the cells of
+/// a table's column of numbers share a right edge, those of a centred column a
+/// centre. A line takes the edge it shares with more one-line paragraphs of its
+/// size that it is over or under than it shares a left edge with; with none, or as
+/// many on the left, it stays left-aligned.
+pub(super) fn column_align(paragraphs: &mut [Paragraph]) {
+    const TOL: f32 = 1.0;
+    let cells: Vec<(usize, f32, f32, f32)> = paragraphs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.line_count == 1)
+        .map(|(i, p)| (i, p.bounds.x, p.bounds.x + p.bounds.width, p.size))
+        .collect();
+    for &(i, x0, x1, size) in &cells {
+        let (mut left, mut right, mut centre) = (0, 0, 0);
+        for &(j, o0, o1, other) in &cells {
+            // In the same column: one over the other, in text of the same size.
+            if j == i || o0 >= x1 || o1 <= x0 || (other - size).abs() > 0.1 * size {
+                continue;
+            }
+            left += ((o0 - x0).abs() <= TOL) as u32;
+            right += ((o1 - x1).abs() <= TOL) as u32;
+            centre += (((o0 + o1) - (x0 + x1)).abs() <= 2.0 * TOL) as u32;
+        }
+        paragraphs[i].align = if right > left {
+            Align::Right
+        } else if centre > left && centre > right {
+            Align::Center
+        } else {
+            Align::Left
+        };
+    }
+}
+
 fn make_paragraph(
     id: u32,
     group: &[usize],
@@ -1004,20 +1277,40 @@ fn make_paragraph(
     let top = ls.iter().map(|l| l.top).fold(f32::MAX, f32::min);
     let bottom = ls.iter().map(|l| l.bottom).fold(f32::MIN, f32::max);
 
-    // The lines joined: as their characters, and with mathematics as `$…$`.
+    // The lines joined: as their characters, and with mathematics as `$…$`. With
+    // them, where each line starts in the joined text, in characters.
     let joined = |of: &dyn Fn(&Line) -> &str| {
         let mut text = String::new();
+        let mut starts = Vec::with_capacity(ls.len());
+        let mut chars = 0u32;
         for (i, l) in ls.iter().enumerate() {
             let t = of(l).trim();
             if i > 0 && !text.ends_with('-') && !cjk_join(&text, t) {
                 text.push(' ');
+                chars += 1;
             }
+            starts.push(chars);
             text.push_str(t);
+            chars += t.chars().count() as u32;
         }
-        text
+        (text, starts)
     };
-    let flat = joined(&|l| &l.text);
-    let text = if ls.iter().any(|l| l.source.is_some()) { joined(&|l| l.source.as_deref().unwrap_or(&l.text)) } else { flat.clone() };
+    let (flat, flat_starts) = joined(&|l| &l.text);
+    let (text, starts) = if ls.iter().any(|l| l.source.is_some()) {
+        joined(&|l| l.source.as_deref().unwrap_or(&l.text))
+    } else {
+        (flat.clone(), flat_starts)
+    };
+    let para_lines = ls
+        .iter()
+        .zip(starts)
+        .map(|(l, start)| ParaLine {
+            start,
+            baseline: l.baseline,
+            objects: unique(l.items.iter().map(|&i| items[i].index)),
+            runs: line_runs(l, items, start),
+        })
+        .collect();
 
     let spread = |f: &dyn Fn(&Line) -> f32, range: std::ops::Range<usize>| {
         let vals: Vec<f32> = ls[range].iter().map(|l| f(l)).collect();
@@ -1068,10 +1361,7 @@ fn make_paragraph(
     let line_widths = ls.iter().map(|l| (if l.source.is_some() { String::new() } else { l.text.trim().to_string() }, l.x1 - l.x0)).collect();
     let para = Paragraph {
         id,
-        object_indices: ls
-            .iter()
-            .flat_map(|l| l.items.iter().map(|&i| items[i].index))
-            .collect(),
+        object_indices: unique(ls.iter().flat_map(|l| l.items.iter().map(|&i| items[i].index))),
         bounds: Rect { x: x0, y: top, width: x1 - x0, height: bottom - top },
         text,
         font,
@@ -1087,8 +1377,16 @@ fn make_paragraph(
         h_scale: 1.0,
         mixed_styles: mixed,
         source_object: (!mixed).then_some(style.index),
+        lines: para_lines,
     };
     (para, line_widths)
+}
+
+/// Object indices in order, each once: the runs of an object cut at column borders
+/// share its index.
+fn unique(indices: impl Iterator<Item = u32>) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    indices.filter(|i| seen.insert(*i)).collect()
 }
 
 /// Width of `text` in a font of the page, as PDFium measures it.

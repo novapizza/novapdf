@@ -239,14 +239,17 @@ impl Fonts {
                 return FontSpec { family: name, ..spec.clone() };
             }
         }
-        let fallback = if flags & 1 != 0 {
+        // The font is not here: one of the same kind stands in. Its name says more
+        // than its flags, which subsets often leave at "symbolic" and nothing else.
+        let fallback = kind_from_name(&spec.family).unwrap_or(if flags & 1 != 0 {
             StdFamily::Courier
         } else if flags & 2 != 0 {
             StdFamily::Times
         } else {
             StdFamily::Helvetica
-        };
-        FontSpec { family: fallback.display_name().into(), ..spec.clone() }
+        });
+        let (bold, italic) = tex_style(&spec.family);
+        FontSpec { family: fallback.display_name().into(), bold: spec.bold || bold, italic: spec.italic || italic }
     }
 
     /// Picks the font to write `text` with.
@@ -553,6 +556,43 @@ pub fn cjk_script(text: &str, source_family: &str) -> Option<Cjk> {
     } else {
         Cjk::SimplifiedChinese
     })
+}
+
+/// The kind of face a font's name says it is: fixed-width, sans-serif or serif.
+/// For choosing what stands in for a font that is not installed. TeX's Computer
+/// Modern names are here because most papers are set in them: "cmr" roman,
+/// "cmss" sans, "cmtt" typewriter.
+fn kind_from_name(family: &str) -> Option<StdFamily> {
+    const MONO: &[&str] = &["mono", "courier", "consol", "typewriter", "cmtt", "cmsltt", "menlo", "fixed", "lucidacons", "sourcecode", "inconsolata", "terminal"];
+    const SANS: &[&str] = &[
+        "sans", "arial", "helvet", "calibri", "verdana", "tahoma", "gothic", "cmss", "nimbussan", "segoe", "roboto", "inter", "lato", "futura", "frutiger",
+        "univers", "avenir", "gill", "trebuchet", "myriad", "optima", "franklin", "grotesk", "candara", "corbel",
+    ];
+    const SERIF: &[&str] = &[
+        "times", "roman", "serif", "garamond", "georgia", "cambria", "minion", "palatin", "bookman", "century", "nimbusrom", "charter", "baskerville", "caslon",
+        "didot", "bodoni", "utopia", "libertin", "stix", "constantia", "bookantiqua", "cmr", "cmbx", "cmti", "cmsl", "cmcsc", "lmroman", "sfrm", "ptserif",
+    ];
+    let name = squash(family);
+    let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if has(MONO) {
+        Some(StdFamily::Courier)
+    } else if has(SANS) {
+        // "sans" is looked for before "serif": "SansSerif" is a sans.
+        Some(StdFamily::Helvetica)
+    } else if has(SERIF) {
+        Some(StdFamily::Times)
+    } else {
+        None
+    }
+}
+
+/// The weight and slant in a Computer Modern name, which says them in its own way:
+/// "cmbx" is bold extended, "cmti" text italic, "cmsl" slanted, "cmbxti" both.
+fn tex_style(family: &str) -> (bool, bool) {
+    let name = squash(family);
+    let Some(rest) = name.strip_prefix("cm").or_else(|| name.strip_prefix("sf")).or_else(|| name.strip_prefix("lm")) else { return (false, false) };
+    let letters: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    (letters.contains("bx") || letters.starts_with('b'), letters.contains("ti") || letters.contains("sl") || letters.ends_with("it"))
 }
 
 /// Whether a font name suggests serif (Mincho, Song, Ming, Batang) CJK glyphs.

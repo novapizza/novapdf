@@ -88,6 +88,17 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Where in the original text each `$…$` drawn as mathematics is: its start
+    /// and length, in bytes.
+    pub fn spans(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut shift = 0;
+        self.places.iter().map(move |&(pos, len)| {
+            let start = pos + shift;
+            shift += len - FIRST_LEN;
+            (start, len)
+        })
+    }
+
     /// A byte offset in the original text, from one in the prepared text (at a
     /// character boundary, as line starts are).
     pub fn original(&self, at: usize) -> usize {

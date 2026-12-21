@@ -1,12 +1,13 @@
 // Editing round trips: edit in the app, save a real PDF, open it in a fresh app
 // instance and check what PDFium reads back.
 import type { Page } from "@playwright/test";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { inflateSync } from "node:zlib";
 import { basename, dirname, join } from "node:path";
 import { FIXTURES, WORK_DIR } from "./paths";
 import { type App, docBar, docTab, expect, launchApp, pageCards, pageField, pickTool, showView, test, toast, unsavedDot } from "./app";
 // @ts-expect-error plain .mjs helper without types
-import { SAMPLE } from "./fixtures/make-pdfs.mjs";
+import { SAMPLE, STYLED, TABLE } from "./fixtures/make-pdfs.mjs";
 
 const PARA1: string = (SAMPLE.para1 as string[]).join(" ");
 
@@ -120,6 +121,303 @@ test.describe("text editing", () => {
       expect(after).toContain("Edited by the end-to-end test.");
       expect(after).toContain(SAMPLE.heading);
       expect(after.join("\n")).not.toContain("survey team");
+    });
+  });
+});
+
+/** Everything a saved PDF's streams hold, unpacked where they are compressed: the
+ *  page content among it, to look for operators in. */
+function streamsOf(file: string): string {
+  const pdf = readFileSync(file);
+  let out = "";
+  let at = 0;
+  for (;;) {
+    const start = pdf.indexOf("stream", at);
+    if (start < 0) break;
+    const end = pdf.indexOf("endstream", start);
+    if (end < 0) break;
+    let from = start + 6;
+    if (pdf[from] === 13) from++;
+    if (pdf[from] === 10) from++;
+    const body = pdf.subarray(from, end);
+    try {
+      out += inflateSync(body).toString("latin1");
+    } catch {
+      out += body.toString("latin1");
+    }
+    out += "\n";
+    at = end + 9;
+  }
+  return out;
+}
+
+test.describe("an edit keeps the lines it did not touch", () => {
+  const saved = outPath("kept-lines");
+  test.use({ appOptions: { grants: [FIXTURES.sample], saveTo: saved } });
+
+  test("a word changed in the last line: the lines above it are saved as the file wrote them", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.sample, 3);
+    await editParagraph(page, 1, "The survey team");
+    const edited = PARA1.replace("laboratory analysis", "lab work");
+    expect(edited).not.toBe(PARA1);
+    await inlineEditor(page).fill(edited);
+    const img = surface(page, 1).locator("img.page-image");
+    const oldSrc = await img.getAttribute("src");
+    await inlineEditor(page).press("Control+Enter");
+    await expect(img).not.toHaveAttribute("src", oldSrc!);
+    await saveAs(app, saved);
+
+    // The first two lines are still the file's own operators; the third was drawn again.
+    const content = streamsOf(saved);
+    const [one, two, three] = SAMPLE.para1 as string[];
+    expect(content).toContain(`(${one}) Tj`);
+    expect(content).toContain(`(${two}) Tj`);
+    expect(content).not.toContain(`(${three}) Tj`);
+
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 3);
+      const after = await paragraphTexts(fresh.page, 1);
+      // Kept lines and the new one still read as one paragraph.
+      expect(after).toContain(edited);
+      expect(after).toContain(SAMPLE.heading);
+    });
+  });
+});
+
+test.describe("an edit keeps each part's style", () => {
+  const saved = outPath("styled-runs");
+  test.use({ appOptions: { grants: [FIXTURES.styled], saveTo: saved } });
+
+  /** The font a saved file draws `text` in: the name before `Tf` on the line of
+   *  page content that shows it (PDFium writes new text as hex, a run a line). */
+  function fontOf(content: string, text: string): string {
+    const hex = Buffer.from(text, "latin1").toString("hex").toUpperCase();
+    const line = content.split("\n").find((l) => l.includes(`[<${hex}>] TJ`));
+    if (!line) throw new Error(`No run "${text}" in the saved page`);
+    const tokens = line.trim().split(/\s+/);
+    return tokens[tokens.lastIndexOf("Tf") - 2];
+  }
+
+  test("a word changed beside a bold name: the name is still bold in the saved PDF", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.styled, 1);
+    const whole = `${STYLED.before}${STYLED.bold}${STYLED.after}`;
+    await editParagraph(page, 1, STYLED.before.trim());
+    await expect(inlineEditor(page)).toHaveValue(whole);
+    // The callout says the parts keep their styles.
+    await expect(textCallout(page).getByText(/Mixed styles: each part keeps its own/)).toBeVisible();
+    const edited = whole.replace("March", "April");
+    await inlineEditor(page).fill(edited);
+    // Once typing rests, the line as it will be saved shows under the typing box.
+    const preview = page.getByRole("img", { name: "As it will be saved" });
+    await expect(preview).toBeVisible();
+    await expect(preview).not.toHaveClass(/opacity-50/);
+    await inlineEditor(page).press("Control+Enter");
+    await expect(preview).toHaveCount(0);
+    await expect(unsavedDot(page)).toHaveCount(1);
+    await saveAs(app, saved);
+
+    // Three runs again: the name in another font than the text around it.
+    const content = streamsOf(saved);
+    const plain = fontOf(content, STYLED.before);
+    expect(fontOf(content, `${STYLED.bold} `)).not.toBe(plain);
+    expect(fontOf(content, "in April")).toBe(plain);
+
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 1);
+      expect(await paragraphTexts(fresh.page, 1)).toEqual([edited]);
+    });
+  });
+});
+
+test.describe("an edit that outgrows its room", () => {
+  const saved = outPath("pushed-down");
+  test.use({ appOptions: { grants: [FIXTURES.sample], saveTo: saved } });
+
+  test("moves the paragraph below down, and the saved PDF has both, apart", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.sample, 3);
+    const tops = async (p: Page) => {
+      const overlays = surface(p, 1).locator(".ov-para");
+      await expect(overlays.first()).toBeVisible();
+      const ys = [];
+      for (let i = 0; i < (await overlays.count()); i++) ys.push((await overlays.nth(i).boundingBox())!.y);
+      return ys.sort((a, b) => a - b);
+    };
+    const before = await tops(page);
+
+    // Enough text for many more lines than the paragraph's three and the room under them.
+    await editParagraph(page, 1, "The survey team");
+    const longer = `${PARA1} ${PARA1} ${PARA1}`;
+    await inlineEditor(page).fill(longer);
+    const pill = page.locator(".line-budget");
+    await expect(pill).toContainText("overlap the text below");
+    await pill.getByRole("button", { name: "Move it down" }).click();
+    await expect(pill).toHaveCount(0);
+    await expect(inlineEditor(page)).toHaveValue(longer);
+    await inlineEditor(page).press("Control+Enter");
+    await saveAs(app, saved);
+
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 3);
+      const texts = await paragraphTexts(fresh.page, 1);
+      // Both paragraphs are whole and their own: nothing was drawn over.
+      expect(texts).toEqual(expect.arrayContaining([longer, (SAMPLE.para2 as string[]).join(" ")]));
+      const after = await tops(fresh.page);
+      // The heading and the edited paragraph start where they did; the last one is lower.
+      expect(Math.abs(after[0] - before[0])).toBeLessThan(2);
+      expect(Math.abs(after[1] - before[1])).toBeLessThan(2);
+      expect(after[2]).toBeGreaterThan(before[2] + 20);
+    });
+  });
+});
+
+test.describe("moving text", () => {
+  const saved = outPath("moved-paragraph");
+  test.use({ appOptions: { grants: [FIXTURES.sample], saveTo: saved } });
+
+  /** Where the first two paragraphs of page 1 are on screen (the heading is the upper one). */
+  async function firstTwo(page: Page) {
+    const overlays = surface(page, 1).locator(".ov-para");
+    await expect(overlays.first()).toBeVisible();
+    const boxes = [];
+    for (let i = 0; i < (await overlays.count()); i++) boxes.push((await overlays.nth(i).boundingBox())!);
+    boxes.sort((a, b) => a.y - b.y);
+    return { heading: boxes[0], para: boxes[1] };
+  }
+
+  test("drags a paragraph by its handle; the saved PDF has the same text in the new place", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.sample, 3);
+    const before = await firstTwo(page);
+
+    // The handle shows beside the paragraph under the pointer.
+    const handle = surface(page, 1).locator(".move-handle");
+    await expect(handle).toHaveCount(0);
+    await page.mouse.move(before.heading.x + before.heading.width / 2, before.heading.y + before.heading.height / 2);
+    await expect(handle).toBeVisible();
+    const h = (await handle.boundingBox())!;
+    const img = surface(page, 1).locator("img.page-image");
+    const oldSrc = await img.getAttribute("src");
+    await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h.x + h.width / 2 + 30, h.y + h.height / 2 + 20, { steps: 4 });
+    await expect(surface(page, 1).locator(".move-ghost")).toBeVisible();
+    await page.mouse.move(h.x + h.width / 2 + 60, h.y + h.height / 2 + 40, { steps: 4 });
+    await page.mouse.up();
+    await expect(surface(page, 1).locator(".move-ghost")).toHaveCount(0);
+
+    // The page is rendered again with the paragraph moved, and nothing was typed.
+    await expect(img).not.toHaveAttribute("src", oldSrc!);
+    await expect(unsavedDot(page)).toHaveCount(1);
+    await expect(inlineEditor(page)).toHaveCount(0);
+    const moved = await firstTwo(page);
+    // Snapping may take up to 6 px.
+    const shift = (a: Awaited<ReturnType<typeof firstTwo>>) => ({ x: a.heading.x - a.para.x, y: a.heading.y - a.para.y });
+    const [was, now] = [shift(before), shift(moved)];
+    expect(Math.abs(now.x - was.x - 60)).toBeLessThan(8);
+    expect(Math.abs(now.y - was.y - 40)).toBeLessThan(8);
+
+    // Undo puts it back, redo moves it again.
+    await page.keyboard.press("Control+z");
+    const undone = shift(await firstTwo(page));
+    expect(Math.abs(undone.x - was.x)).toBeLessThan(1);
+    await page.keyboard.press("Control+y");
+
+    await saveAs(app, saved);
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 3);
+      // The file itself has the paragraph where it was dropped…
+      const after = shift(await firstTwo(fresh.page));
+      expect(Math.abs(after.x - now.x)).toBeLessThan(2);
+      expect(Math.abs(after.y - now.y)).toBeLessThan(2);
+      // …and its text is the text it had: it was moved, not written again.
+      const texts = await paragraphTexts(fresh.page, 1);
+      expect(texts).toEqual(expect.arrayContaining([SAMPLE.heading, PARA1]));
+    });
+  });
+});
+
+test.describe("a table cell that outgrows its column", () => {
+  const saved = outPath("table-cell");
+  test.use({ appOptions: { grants: [FIXTURES.table], saveTo: saved } });
+
+  test("says the text runs into the next cell and shrinks it to fit; the saved cells do not overlap", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.table, 1);
+    await editParagraph(page, 1, TABLE.code);
+    const pill = page.locator(".width-budget");
+    await expect(pill).toHaveCount(0);
+
+    // About 160 pt at 12 pt, in a cell with 113 pt of room: too wide to narrow.
+    const longer = `${TABLE.code} indirect injection, tool`;
+    await inlineEditor(page).fill(longer);
+    await expect(pill).toContainText("too wide: it runs into what is beside it");
+    const fix = pill.getByRole("button", { name: /^Shrink to [\d.]+ pt$/ });
+    await fix.click();
+    // The typing box stays open, the text is smaller, and the warning is gone.
+    await expect(pill).toHaveCount(0);
+    await expect(inlineEditor(page)).toHaveValue(longer);
+    await inlineEditor(page).press("Control+Enter");
+    await expect(unsavedDot(page)).toHaveCount(1);
+
+    await saveAs(app, saved);
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 1);
+      const texts = await paragraphTexts(fresh.page, 1);
+      // Both cells are still cells of their own: the first ends before the second starts.
+      expect(texts).toEqual(expect.arrayContaining([longer, TABLE.count]));
+      const overlays = surface(fresh.page, 1).locator(".ov-para");
+      const boxes = [];
+      for (let i = 0; i < (await overlays.count()); i++) boxes.push((await overlays.nth(i).boundingBox())!);
+      // Down the page: the heading, then the row's two cells, then the ruled table.
+      const row = boxes.sort((a, b) => a.y - b.y).slice(1, 3).sort((a, b) => a.x - b.x);
+      expect(row[0].x + row[0].width).toBeLessThan(row[1].x);
+    });
+  });
+});
+
+test.describe("a cell in a column of right-aligned numbers", () => {
+  const saved = outPath("right-aligned-cell");
+  test.use({ appOptions: { grants: [FIXTURES.table], saveTo: saved } });
+
+  /** The right edges of the three cells furthest to the right: the numbers' column. */
+  async function numberEdges(page: Page) {
+    const overlays = surface(page, 1).locator(".ov-para");
+    await expect(overlays.first()).toBeVisible();
+    const edges = [];
+    for (let i = 0; i < (await overlays.count()); i++) {
+      const b = (await overlays.nth(i).boundingBox())!;
+      edges.push(b.x + b.width);
+    }
+    return edges.sort((a, b) => b - a).slice(0, 3);
+  }
+
+  test("a longer number grows to the left: the column's right edge stays straight after a save", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.table, 1);
+    const before = await numberEdges(page);
+    expect(before[0] - before[2]).toBeLessThan(1.5);
+
+    const last = (TABLE.rows as string[][])[2][1];
+    await editParagraph(page, 1, last);
+    await expect(inlineEditor(page)).toHaveValue(last);
+    // The typing box is right-aligned, like the column.
+    await expect(inlineEditor(page)).toHaveCSS("text-align", "right");
+    await inlineEditor(page).fill("12900");
+    await expect(page.locator(".width-budget")).toHaveCount(0);
+    await inlineEditor(page).press("Control+Enter");
+    await expect(unsavedDot(page)).toHaveCount(1);
+    await saveAs(app, saved);
+
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 1);
+      const after = await numberEdges(fresh.page);
+      // Still one straight right edge, where it was.
+      expect(after[0] - after[2]).toBeLessThan(1.5);
+      expect(Math.abs(after[0] - before[0])).toBeLessThan(1.5);
+      expect(await paragraphTexts(fresh.page, 1)).toEqual(expect.arrayContaining(["12900", "600", "140"]));
     });
   });
 });

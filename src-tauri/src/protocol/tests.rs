@@ -24,6 +24,8 @@ fn block() -> TextBlock {
         continues: false,
         source: None,
         math: Vec::new(),
+        origin: None,
+        no_wrap: false,
     }
 }
 
@@ -628,6 +630,7 @@ fn results_serialize_with_ts_field_names() {
         h_scale: 1.0,
         mixed_styles: false,
         source_object: Some(0),
+        lines: vec![],
     };
     let loose = LooseText {
         object_index: 5,
@@ -646,7 +649,7 @@ fn results_serialize_with_ts_field_names() {
         keys,
         [
             "align", "bounds", "color", "firstBaseline", "font", "hScale", "id", "indent", "lineCount",
-            "lineHeight", "mixedStyles", "objectIndices", "size", "sourceFont", "sourceObject", "text", "wrap"
+            "lineHeight", "lines", "mixedStyles", "objectIndices", "size", "sourceFont", "sourceObject", "text", "wrap"
         ]
     );
     assert_eq!(v["paragraphs"][0]["align"], "center");
@@ -681,7 +684,16 @@ fn results_serialize_with_ts_field_names() {
     let back: PageWatermarks =
         serde_json::from_value(json!({"pageIndex": 0, "objects": [], "text": [], "annots": []})).unwrap();
     assert!(back.candidates.is_empty());
-    assert_eq!(serde_json::to_value(LayoutResult { line_starts: vec![0, 7] }).unwrap(), json!({"lineStarts": [0, 7]}));
+    let plain = LayoutResult { line_starts: vec![0, 7], line_widths: vec![40.0, 12.5], source_font: None };
+    assert_eq!(serde_json::to_value(plain).unwrap(), json!({"lineStarts": [0, 7], "lineWidths": [40.0, 12.5]}));
+    let lost = LayoutResult { line_starts: vec![0], line_widths: vec![9.0], source_font: Some(SourceUse { kept: false, missing: "é".into() }) };
+    assert_eq!(
+        serde_json::to_value(lost).unwrap(),
+        json!({"lineStarts": [0], "lineWidths": [9.0], "sourceFont": {"kept": false, "missing": "é"}})
+    );
+    // A reply from a worker that sends neither still reads.
+    let old: LayoutResult = serde_json::from_value(json!({"lineStarts": [0]})).unwrap();
+    assert!(old.line_widths.is_empty() && old.source_font.is_none());
     assert_eq!(serde_json::to_value(PageInfo { width: 1.0, height: 2.0, rotation: 0 }).unwrap(), json!({"width": 1.0, "height": 2.0}));
     assert_eq!(
         serde_json::to_value(PageInfo { width: 1.0, height: 2.0, rotation: 90 }).unwrap(),
@@ -1080,6 +1092,80 @@ fn equations_validate() {
     // The UI's names.
     let v = serde_json::to_value(equation()).unwrap();
     assert!(v.get("cmds").is_some() && v.get("latex").is_some() && v.get("width").is_some());
+}
+
+#[test]
+fn a_block_origin_validates_and_serializes() {
+    let origin = || Origin {
+        text: "aaa bbb".into(),
+        lines: vec![ParaLine { start: 0, baseline: 100.0, objects: vec![3], runs: vec![] }, ParaLine { start: 4, baseline: 114.0, objects: vec![4, 5], runs: vec![] }],
+        x: 72.0,
+        baseline: 100.0,
+        width: Some(200.0),
+        font: font(),
+        size: 12.0,
+        color: [0, 0, 0],
+        line_height: 1.2,
+        align: Align::Left,
+        indent: 0.0,
+        h_scale: 1.0,
+    };
+    let with = |o: Origin| edits_with(TextBlock { origin: Some(o), ..block() });
+    assert!(with(origin()).validate().is_ok());
+    let bad = [
+        Origin { text: "x".repeat(MAX_TEXT_CHARS + 1), ..origin() },
+        Origin { lines: vec![ParaLine { start: 0, baseline: 0.0, objects: vec![], runs: vec![] }; MAX_PARA_LINES + 1], ..origin() },
+        Origin { lines: vec![ParaLine { start: 0, baseline: 0.0, objects: vec![0; MAX_INDEX_LIST + 1], runs: vec![] }], ..origin() },
+        Origin { lines: vec![ParaLine { start: 0, baseline: f32::NAN, objects: vec![], runs: vec![] }], ..origin() },
+        Origin { x: f32::INFINITY, ..origin() },
+        Origin { baseline: 30_000.0, ..origin() },
+        Origin { font: FontSpec { family: "f".repeat(300), ..font() }, ..origin() },
+    ];
+    for o in bad {
+        assert!(with(o).validate().is_err());
+    }
+    // On the wire: camelCase, left out of a block that has none, and the style's
+    // optional parts default when a sender leaves them out.
+    let json = serde_json::to_value(TextBlock { origin: Some(origin()), ..block() }).unwrap();
+    assert_eq!(json["origin"]["lineHeight"], json!(1.2f32));
+    assert_eq!(json["origin"]["lines"][1], json!({"start": 4, "baseline": 114.0, "objects": [4, 5]}));
+    assert!(serde_json::to_value(block()).unwrap().get("origin").is_none());
+    let short: Origin = serde_json::from_value(json!({
+        "text": "a", "lines": [], "x": 1.0, "baseline": 2.0, "width": null,
+        "font": {"family": "Helvetica", "bold": false, "italic": false}, "size": 12.0, "color": [0, 0, 0], "lineHeight": 1.2
+    }))
+    .unwrap();
+    assert_eq!((short.align, short.indent, short.h_scale), (Align::Left, 0.0, 1.0));
+}
+
+#[test]
+fn a_block_that_does_not_wrap_keeps_its_width_as_a_box() {
+    let cell = TextBlock { no_wrap: true, ..block() };
+    assert_eq!((cell.width, cell.wrap_width()), (Some(300.0), None));
+    assert_eq!(block().wrap_width(), Some(300.0));
+    assert_eq!(TextBlock { width: None, ..block() }.wrap_width(), None);
+    // On the wire: camelCase, and only when it is set.
+    assert_eq!(serde_json::to_value(&cell).unwrap()["noWrap"], json!(true));
+    assert!(serde_json::to_value(block()).unwrap().get("noWrap").is_none());
+}
+
+#[test]
+fn moved_objects_validate() {
+    let mv = |indices: Vec<u32>, dx: f32, dy: f32| ObjectMove { indices, dx, dy };
+    let ok = PageEdits { moved_objects: vec![mv(vec![1, 2], 5.0, -3.0), mv(vec![], 0.0, 0.0)], ..Default::default() };
+    assert!(ok.validate().is_ok());
+    assert!(!ok.page_is_unchanged() && !ok.is_empty());
+    for (dx, dy) in [(f32::NAN, 0.0), (0.0, f32::INFINITY), (30_000.0, 0.0), (0.0, -30_000.0)] {
+        assert!(PageEdits { moved_objects: vec![mv(vec![1], dx, dy)], ..Default::default() }.validate().is_err());
+    }
+    let many = PageEdits { moved_objects: vec![mv(vec![1], 1.0, 1.0); MAX_MOVES_PER_PAGE + 1], ..Default::default() };
+    assert!(many.validate().is_err());
+    let long = PageEdits { moved_objects: vec![mv(vec![0; MAX_INDEX_LIST + 1], 1.0, 1.0)], ..Default::default() };
+    assert!(long.validate().is_err());
+    // On the wire: camelCase, and left out when there are none.
+    let json = serde_json::to_string(&ok).unwrap();
+    assert!(json.contains(r#""movedObjects":[{"indices":[1,2],"dx":5.0,"dy":-3.0}"#), "{json}");
+    assert!(!serde_json::to_string(&PageEdits::default()).unwrap().contains(r#""movedObjects""#));
 }
 
 #[test]

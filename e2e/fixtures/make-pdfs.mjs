@@ -15,6 +15,11 @@
 //             of the app's own encryption code.
 // photo.pdf   1 Letter page: a heading and a busy 1200 x 900 picture drawn 4 x 3 inches,
 //             about 300 ppi (for Compress), see PHOTO.
+// table.pdf   1 Letter page: a heading, one table row of two cells on a line, 128
+//             points apart, and under it a ruled table of three rows whose numbers
+//             are right-aligned (they end at x 400), see TABLE.
+// styled.pdf  1 Letter page: one line with a name in bold in the middle of it, see
+//             STYLED.
 // form.pdf    1 Letter page with a form (AcroForm), see FORM: a text field under a
 //             parent field, a check box, a radio group and a dropdown.
 // math.pdf    2 Letter pages. Page 1: a line of prose and an equation set as Word sets
@@ -325,6 +330,21 @@ export const SAMPLE = {
 
 /** form.pdf: field names, the values in the file, and where the fields are (PDF
  *  points from the page's top-left). */
+/** table.pdf: the two cells of its row, the first at x 72 and the second at x 200. */
+export const TABLE = {
+  heading: "Attack classes",
+  code: "PI-04",
+  count: "56",
+  rows: [
+    ["Benign", "600"],
+    ["Injection", "140"],
+    ["Violation", "90"],
+  ],
+};
+
+/** styled.pdf: the three runs of its line; the middle one is bold. */
+export const STYLED = { before: "Reviewed by ", bold: "Dr Lee", after: " in March" };
+
 /** math.pdf: y = 1/N, and the LaTeX the app rebuilds from it. */
 export const MATH = { prose: "The share of requests is", latex: "y = \\frac{1}{N}" };
 
@@ -555,6 +575,28 @@ export function writeFixtures(dir) {
       images: [{ name: "Im1", width: PHOTO.width, height: PHOTO.height, pixels: photoPixels(PHOTO.width, PHOTO.height) }],
     }),
   );
+  writeFileSync(
+    join(dir, "table.pdf"),
+    buildPdf([
+      [
+        paragraph(72, 720, [TABLE.heading], "F2", 20, 24),
+        paragraph(72, 600, [TABLE.code]),
+        paragraph(200, 600, [TABLE.count]),
+        // A digit of 12 pt Helvetica is 6.672 pt wide: each number ends at x 400.
+        ...TABLE.rows.flatMap(([label, number], i) => [
+          paragraph(72, 500 - 20 * i, [label]),
+          paragraph(400 - 6.672 * number.length, 500 - 20 * i, [number]),
+          `0.5 w 66 ${492 - 20 * i} m 410 ${492 - 20 * i} l S`,
+        ]),
+      ].join("\n"),
+    ]),
+  );
+  writeFileSync(
+    join(dir, "styled.pdf"),
+    buildPdf([
+      `BT /F1 12 Tf 72 700 Td (${esc(STYLED.before)}) Tj /F2 12 Tf (${esc(STYLED.bold)}) Tj /F1 12 Tf (${esc(STYLED.after)}) Tj ET`,
+    ]),
+  );
   writeFileSync(join(dir, "form.pdf"), buildFormPdf());
   const math = buildMathPdf();
   if (math) writeFileSync(join(dir, "math.pdf"), math);
@@ -576,6 +618,8 @@ export function writeFixtures(dir) {
     outlined: join(dir, "outlined.pdf"),
     protected: join(dir, "protected.pdf"),
     photo: join(dir, "photo.pdf"),
+    table: join(dir, "table.pdf"),
+    styled: join(dir, "styled.pdf"),
     letter: join(dir, "letter.docx"),
     math: math ? join(dir, "math.pdf") : null,
   };

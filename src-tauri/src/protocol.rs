@@ -88,6 +88,91 @@ pub struct TextBlock {
     /// in the text. A `$…$` whose LaTeX is not here is drawn as text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub math: Vec<InlineMath>,
+    /// The paragraph of the file this block replaces, as it was. While the block
+    /// still has that paragraph's place and style, the lines the edit left alone
+    /// are kept as the file drew them, and only the rest is drawn again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// Lines break only at explicit newlines though the block has a width: the
+    /// width is then the box lines are aligned in, and a line wider than it grows
+    /// out of the box away from the edge it is aligned to (a table cell in a
+    /// right-aligned column grows to the left).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_wrap: bool,
+}
+
+impl TextBlock {
+    /// The width lines wrap at, if they wrap.
+    pub fn wrap_width(&self) -> Option<f32> {
+        if self.no_wrap { None } else { self.width }
+    }
+}
+
+/// A paragraph of the file as a text block was made from it: its text and lines, and
+/// the place and style the block started with (what `Paragraph` gave, as the app
+/// rounded it).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Origin {
+    pub text: String,
+    pub lines: Vec<ParaLine>,
+    pub x: f32,
+    pub baseline: f32,
+    pub width: Option<f32>,
+    pub font: FontSpec,
+    pub size: f32,
+    pub color: [u8; 3],
+    pub line_height: f32,
+    #[serde(default)]
+    pub align: Align,
+    #[serde(default)]
+    pub indent: f32,
+    #[serde(default = "one")]
+    pub h_scale: f32,
+}
+
+/// One line of a paragraph of the file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParaLine {
+    /// Where the line starts in the paragraph's text, in characters (code points).
+    pub start: u32,
+    pub baseline: f32,
+    /// The text objects that draw it (indices on the original page).
+    pub objects: Vec<u32>,
+    /// Which object drew which part of the line: each run starts at a character of
+    /// the paragraph's text and reaches to the next run's start, or the line's end.
+    /// Empty when the line's text is not its objects' characters in order (a line
+    /// with mathematics rebuilt as LaTeX).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<ParaRun>,
+}
+
+/// A run of a paragraph's line drawn by one text object.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct ParaRun {
+    /// Where the run starts in the paragraph's text, in characters.
+    pub start: u32,
+    pub object: u32,
+}
+
+/// Most lines of one paragraph listed.
+pub const MAX_PARA_LINES: usize = 5000;
+
+impl Origin {
+    pub fn validate(&self) -> Result<(), String> {
+        let bad = || Err("Text block has an invalid original paragraph".to_string());
+        if self.text.chars().count() > MAX_TEXT_CHARS || self.lines.len() > MAX_PARA_LINES {
+            return bad();
+        }
+        if self.lines.iter().map(|l| l.objects.len() + l.runs.len()).sum::<usize>() > MAX_INDEX_LIST {
+            return bad();
+        }
+        if self.lines.iter().any(|l| !coord_ok(l.baseline)) || !coord_ok(self.x) || !coord_ok(self.baseline) {
+            return bad();
+        }
+        validate_font(&self.font)
+    }
 }
 
 /// One `$…$` of a block's text, typeset: its LaTeX, its box and baseline (down from
@@ -211,7 +296,24 @@ pub struct PageEdits {
     /// Equations written in LaTeX, drawn as vector shapes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub equations: Vec<Equation>,
+    /// Objects of the page moved as they are: nothing is drawn again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_objects: Vec<ObjectMove>,
 }
+
+/// Top-level objects of the original page (the indices `removedObjects` uses) moved
+/// together, by a distance in display space. An object that is also removed is gone;
+/// one named by two moves is moved by the first.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectMove {
+    pub indices: Vec<u32>,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+/// Most groups of objects moved on one page.
+pub const MAX_MOVES_PER_PAGE: usize = 2000;
 
 /// An equation added in the app. The UI typesets the LaTeX (MathJax) into outlines;
 /// the worker draws them as path objects and keeps the LaTeX with them (a marked
@@ -327,6 +429,7 @@ impl PageEdits {
     /// Nothing but form fields is changed: the page can be drawn or copied as it is.
     pub fn page_is_unchanged(&self) -> bool {
         self.equations.is_empty()
+            && self.moved_objects.is_empty()
             && self.replaced_images.is_empty()
             && self.removed_objects.is_empty()
             && self.removed_annots.is_empty()
@@ -472,6 +575,9 @@ pub struct Paragraph {
     /// set when the whole paragraph is in one font.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_object: Option<u32>,
+    /// Its lines, in order: an edit keeps the ones it leaves alone (`TextBlock.origin`).
+    #[serde(default)]
+    pub lines: Vec<ParaLine>,
 }
 
 /// A text object that is not part of an editable paragraph (rotated, invisible,
@@ -998,7 +1104,27 @@ impl LayoutArgs {
 pub struct LayoutResult {
     /// Where each line starts, as character offsets into the text.
     pub line_starts: Vec<u32>,
+    /// How wide each line is as drawn, in points.
+    #[serde(default)]
+    pub line_widths: Vec<f32>,
+    /// For a layout that named a font of the page (`LayoutArgs.source`): whether
+    /// that font is the one the text is drawn in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_font: Option<SourceUse>,
 }
+
+/// Whether text is drawn in the font of the page it asked for. When it is not,
+/// `missing` has the characters that font has no glyph for (the first
+/// `MAX_MISSING_CHARS`); it is empty when the font cannot be used for another reason.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceUse {
+    pub kept: bool,
+    pub missing: String,
+}
+
+/// Most characters listed as missing from a font.
+pub const MAX_MISSING_CHARS: usize = 12;
 
 /// The error a worker gives for a file that needs a password, or got the wrong one.
 /// The host matches on it to ask the user for one.
@@ -1223,6 +1349,9 @@ impl PageEdits {
             if let Some(s) = &b.source {
                 validate_font(&s.font)?;
             }
+            if let Some(o) = &b.origin {
+                o.validate()?;
+            }
         }
         if self.annotations.len() > MAX_ANNOTS_PER_PAGE || self.changed_annots.len() > MAX_ANNOTS_PER_PAGE {
             return Err("Too many comments on one page".into());
@@ -1253,6 +1382,14 @@ impl PageEdits {
             if !seen.insert(r.index) || self.removed_objects.contains(&r.index) {
                 return Err("A picture is replaced twice, or replaced and removed".into());
             }
+        }
+        if self.moved_objects.len() > MAX_MOVES_PER_PAGE
+            || self.moved_objects.iter().map(|m| m.indices.len()).sum::<usize>() > MAX_INDEX_LIST
+        {
+            return Err("Too many moved objects".into());
+        }
+        if self.moved_objects.iter().any(|m| !coord_ok(m.dx) || !coord_ok(m.dy)) {
+            return Err("A moved object has an invalid distance".into());
         }
         if self.fields.len() > MAX_FIELDS_PER_PAGE {
             return Err("Too many form fields on one page".into());

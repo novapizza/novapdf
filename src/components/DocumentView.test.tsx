@@ -6,7 +6,7 @@ import { FIND_DELAY_MS, DocumentView } from "./DocumentView";
 import { renderRatio } from "./PageSurface";
 import { CALLOUT_W } from "./Inspector";
 import { type Workspace, initialHistory, reducer } from "../state/workspace";
-import type { AnnotInfo, FieldInfo, LooseText, NewAnnot, Outline, PageEdits, PageText, TextChars } from "../lib/types";
+import type { AnnotInfo, FieldInfo, LayoutResult, LooseText, NewAnnot, Outline, PageEdits, PageText, TextChars } from "../lib/types";
 import { EMPTY_EDITS } from "../lib/types";
 import { DEFAULT_ANNOT_STYLE } from "./AnnotationLayer";
 import { estimateBlockBox } from "../lib/fontCss";
@@ -76,6 +76,8 @@ interface Opts {
   mode?: DocMode;
   text?: PageText[];
   layoutLines?: (args: { text: string; hScale?: number }) => number;
+  /** More of the layout reply: line widths, whether the file's font was kept. */
+  layout?: (args: { text: string; size: number; hScale?: number }) => Partial<LayoutResult>;
   extract?: (args: Record<string, unknown>) => unknown;
   /** A plain document of this many pages instead of the two-page default. */
   pages?: number;
@@ -120,9 +122,12 @@ function setup(opts: Opts = {}) {
   const mode: { current: DocMode } = { current: startMode };
   tauriMock.handle("extract_page", opts.extract ?? ((a) => (opts.text ?? TEXT)[a.pageIndex as number]));
   tauriMock.handle("layout_text", (a) => {
-    const args = a.args as { text: string; hScale?: number };
+    const args = a.args as { text: string; size: number; hScale?: number };
     const n = opts.layoutLines?.(args) ?? 1;
-    return { lineStarts: Array.from({ length: n }, (_, i) => Math.min(i * 5, Math.max(0, args.text.length - 1))) };
+    return {
+      lineStarts: Array.from({ length: n }, (_, i) => Math.min(i * 5, Math.max(0, args.text.length - 1))),
+      ...opts.layout?.(args),
+    };
   });
 
   function Harness() {
@@ -1109,6 +1114,49 @@ describe("DocumentView: editing text", () => {
     expect(edits(0).blocks[0].source).toEqual({ object: 11, font });
   });
 
+  it("a paragraph's block carries the paragraph as it was, so untouched lines can stay", async () => {
+    const lines = [
+      { start: 0, baseline: 700, objects: [10] },
+      { start: 10, baseline: 715, objects: [11] },
+    ];
+    const text = TEXT.map((t, i) => (i === 0 ? { ...t, paragraphs: t.paragraphs.map((p) => ({ ...p, lines })) } : t));
+    const { edits } = setup({ text });
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.change(editor(), { target: { value: "Bottom of page 1" } });
+    fireEvent.blur(editor());
+    const b = edits(0).blocks[0];
+    // The place and style the block started with, and the lines of the file.
+    expect(b.origin).toEqual({
+      text: "Bottom of page one",
+      lines,
+      x: 72,
+      baseline: 700,
+      width: 306,
+      font: b.font,
+      size: 12,
+      color: [0, 0, 0],
+      lineHeight: 1.25,
+      align: "left",
+      indent: 0,
+      hScale: 1,
+    });
+    // Every object of the paragraph is still named as removed: the worker keeps
+    // the lines it can.
+    expect(edits(0).removedObjects).toEqual([10, 11]);
+    // It stays with the block when the block is restyled or moved.
+    await userEvent.click(screen.getByRole("button", { name: "Bold" }));
+    expect(edits(0).blocks[0].origin).toEqual(b.origin);
+    expect(edits(0).blocks[0].font.bold).toBe(true);
+  });
+
+  it("a paragraph without listed lines (an older worker) has no origin", async () => {
+    const { edits } = setup();
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.change(editor(), { target: { value: "Bottom of page 1" } });
+    fireEvent.blur(editor());
+    expect("origin" in edits(0).blocks[0]).toBe(false);
+  });
+
   it("a paragraph in mixed fonts has no source: its lines are measured in the installed font", async () => {
     setup();
     fireEvent.click(await paraOverlay(1));
@@ -1129,6 +1177,244 @@ describe("DocumentView: editing text", () => {
     lines = 5;
     fireEvent.change(editor(), { target: { value: "Bottom of page one, longer still" } });
     expect(await screen.findByText("1 line overlaps the text below")).toBeInTheDocument();
+  });
+
+  describe("a line that grows into what is beside it", () => {
+    // A table row: two cells on one line, 72–112 and 200–240. The first has 113 pt:
+    // up to the second, less the gap that keeps them two cells.
+    const cell = (id: number, x: number, text: string) =>
+      paragraph(id, { objectIndices: [id], text, wrap: false, lineCount: 1, firstBaseline: 110, bounds: { x, y: 100, width: 40, height: 12 } });
+    const row = [pageText({ paragraphs: [cell(1, 72, "PI-04"), cell(2, 200, "56")] })];
+    const firstCell = async () => {
+      await paraOverlay(1);
+      return [...surface(1).querySelectorAll<HTMLElement>(".ov-para")].find((o) => parseFloat(o.style.left) < 200)!;
+    };
+
+    it("offers smaller text when it is much too wide, and the pill goes once it fits", async () => {
+      // 150 pt wide at 12 pt; narrower in step with the size.
+      const { edits } = setup({ text: row, pages: 1, layout: (a) => ({ lineWidths: [(150 * a.size) / 12] }) });
+      fireEvent.click(await firstCell());
+      const pill = await screen.findByText("37 pt too wide: it runs into what is beside it");
+      expect(pill.closest(".width-budget")).toHaveClass("pointer-events-auto");
+      await userEvent.click(screen.getByRole("button", { name: "Shrink to 9 pt" }));
+      await waitFor(() => expect(document.querySelector(".width-budget")).toBeNull());
+      fireEvent.change(editor(), { target: { value: "PI-04 and more" } });
+      fireEvent.blur(editor());
+      expect(edits(0).blocks[0]).toMatchObject({ text: "PI-04 and more", size: 9, width: null });
+    });
+
+    it("narrows the letters when it is only a little too wide", async () => {
+      const { edits } = setup({ text: row, pages: 1, layout: (a) => ({ lineWidths: [116 * (a.hScale ?? 1)] }) });
+      fireEvent.click(await firstCell());
+      await screen.findByText("3 pt too wide: it runs into what is beside it");
+      await userEvent.click(screen.getByRole("button", { name: "Tighten to fit" }));
+      await waitFor(() => expect(document.querySelector(".width-budget")).toBeNull());
+      fireEvent.change(editor(), { target: { value: "PI-04x" } });
+      fireEvent.blur(editor());
+      expect(edits(0).blocks[0]).toMatchObject({ hScale: 0.974, size: 12 });
+    });
+
+    it("a cell of a right-aligned column keeps its right edge and grows to the left", async () => {
+      // Labels from 72, numbers that end at 400; the number's cell is 386–400.
+      const number = paragraph(2, {
+        objectIndices: [2], text: "90", wrap: false, lineCount: 1, align: "right", firstBaseline: 110,
+        bounds: { x: 386, y: 100, width: 14, height: 12 },
+      });
+      const table = [pageText({ paragraphs: [cell(1, 72, "Violation"), number] })];
+      // Its room is 273 pt: from 400 back to the label, which ends at 112, less the
+      // 15 pt kept between two cells. The text is 500 pt wide at 12 pt.
+      const { edits } = setup({ text: table, pages: 1, layout: (a) => ({ lineWidths: [(500 * a.size) / 12] }) });
+      await paraOverlay(1);
+      fireEvent.click([...surface(1).querySelectorAll<HTMLElement>(".ov-para")].find((o) => parseFloat(o.style.left) > 300)!);
+      // The layout is asked for one line, however wide the cell is.
+      await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+      expect((tauriMock.calls("layout_text").at(-1)!.args as { width: number | null }).width).toBeNull();
+      expect(editor().style.whiteSpace).toBe("pre");
+      expect(editor().style.textAlign).toBe("right");
+      // The typing box ends where the cell does and has its spare room on the left.
+      const boxEl = document.querySelector<HTMLElement>(".editor-box")!;
+      const scale = parseFloat(surface(1).style.width) / 612;
+      expect(parseFloat(boxEl.style.left)).toBeLessThan(386 * scale - 3);
+      await screen.findByText("227 pt too wide: it runs into what is beside it");
+      await userEvent.click(screen.getByRole("button", { name: "Shrink to 6.5 pt" }));
+      await waitFor(() => expect(document.querySelector(".width-budget")).toBeNull());
+      fireEvent.change(editor(), { target: { value: "1290" } });
+      fireEvent.blur(editor());
+      // The block is the cell: its width is the box it is right-aligned in.
+      expect(edits(0).blocks[0]).toMatchObject({ text: "1290", x: 386, width: 14, align: "right", noWrap: true, size: 6.5 });
+    });
+
+    it("only says so when no size would do, and says nothing when the line fits or wraps", async () => {
+      const { unmount } = setup({ text: row, pages: 1, layout: () => ({ lineWidths: [400] }) });
+      fireEvent.click(await firstCell());
+      await screen.findByText("287 pt too wide: it runs into what is beside it");
+      expect(document.querySelector(".width-budget button")).toBeNull();
+      unmount();
+      // Fits.
+      const fits = setup({ text: row, pages: 1, layout: () => ({ lineWidths: [100] }) });
+      fireEvent.click(await firstCell());
+      await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+      await act(async () => {});
+      expect(document.querySelector(".width-budget")).toBeNull();
+      fits.unmount();
+      // Columns set closer than the gap kept: the cell's own width is always allowed.
+      const close = [pageText({ paragraphs: [cell(1, 72, "PI-04"), cell(2, 116, "56")] })];
+      const tight = setup({ text: close, pages: 1, layout: () => ({ lineWidths: [40] }) });
+      fireEvent.click(await firstCell());
+      await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+      await act(async () => {});
+      expect(document.querySelector(".width-budget")).toBeNull();
+      tight.unmount();
+      // A wrapped paragraph breaks at its width: it has no room to measure.
+      setup({ layout: () => ({ lineWidths: [900] }) });
+      fireEvent.click(await paraOverlay(1));
+      await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+      await act(async () => {});
+      expect(document.querySelector(".width-budget")).toBeNull();
+    });
+  });
+
+  it("says when the file's font lacks a character typed, and stops when it has them all", async () => {
+    const text = TEXT.map((t, i) =>
+      i === 0 ? { ...t, paragraphs: t.paragraphs.map((p) => ({ ...p, sourceObject: 11 })) } : t,
+    );
+    setup({ text, layout: (a) => ({ sourceFont: a.text.includes("é") ? { kept: false, missing: "é" } : { kept: true, missing: "" } }) });
+    fireEvent.click(await paraOverlay(1));
+    await waitFor(() => expect(tauriMock.calls("layout_text").length).toBeGreaterThan(0));
+    expect(document.querySelector(".font-notice")).toBeNull();
+    fireEvent.change(editor(), { target: { value: "Bottom of pagé one" } });
+    expect(await screen.findByText("The file's font has no “é”: drawn in Helvetica")).toHaveClass("font-notice");
+    fireEvent.change(editor(), { target: { value: "Bottom of page one" } });
+    await waitFor(() => expect(document.querySelector(".font-notice")).toBeNull());
+  });
+
+  it("moves the text below down to make room for lines an edit added", async () => {
+    // Two paragraphs, the second right under the first: the first has no room to grow.
+    const text = [
+      pageText({
+        paragraphs: [
+          paragraph(1, { objectIndices: [1], text: "First", lineCount: 2, lineHeight: 1.25, firstBaseline: 110, bounds: { x: 72, y: 100, width: 300, height: 30 } }),
+          paragraph(2, { objectIndices: [2, 3], text: "Second", lineCount: 1, firstBaseline: 150, bounds: { x: 72, y: 140, width: 300, height: 14 } }),
+        ],
+      }),
+    ];
+    const { edits } = setup({ text, pages: 1, layoutLines: () => 4 });
+    await paraOverlay(1);
+    fireEvent.click([...surface(1).querySelectorAll<HTMLElement>(".ov-para")].find((o) => parseFloat(o.style.height) > 20 * (parseFloat(surface(1).style.width) / 612))!);
+    await screen.findByText("2 lines overlap the text below");
+    await userEvent.click(screen.getByRole("button", { name: "Move it down" }));
+    // Two lines of 15 pt: the paragraph under it moves by 30, as it is.
+    await waitFor(() => expect(edits(0).movedObjects).toEqual([{ indices: [2, 3], dx: 0, dy: 30 }]));
+    // The typing box is still open, and the lines have their room now.
+    await waitFor(() => expect(document.querySelector(".line-budget")).toBeNull());
+    fireEvent.change(editor(), { target: { value: "First, and more" } });
+    fireEvent.blur(editor());
+    expect(edits(0)).toMatchObject({ removedObjects: [1], movedObjects: [{ indices: [2, 3], dx: 0, dy: 30 }] });
+    expect(edits(0).blocks[0].text).toBe("First, and more");
+  });
+
+  describe("a table row the file drew as one object", () => {
+    // Three cells, each a paragraph that draws with object 60.
+    const cell = (id: number, text: string, x: number) =>
+      paragraph(id, { objectIndices: [60], text, wrap: false, lineCount: 1, firstBaseline: 110, bounds: { x, y: 100, width: 40, height: 12 } });
+    const text = [pageText({ paragraphs: [cell(1, "Alpha", 80), cell(2, "Beta", 140), cell(3, "Gamma", 200)] })];
+    const overlay = (x: number) =>
+      [...surface(1).querySelectorAll<HTMLElement>(".ov-para")].find((o) => Math.abs(parseFloat(o.style.left) - x * (parseFloat(surface(1).style.width) / 612)) < 1)!;
+
+    it("typing into one cell keeps the others, as blocks of their own", async () => {
+      const { edits } = setup({ text, pages: 1 });
+      await paraOverlay(1);
+      fireEvent.click(overlay(140));
+      fireEvent.change(editor(), { target: { value: "Delta" } });
+      fireEvent.blur(editor());
+      expect(edits(0).removedObjects).toEqual([60]);
+      expect(edits(0).blocks.map((b) => [b.text, b.x])).toEqual([
+        ["Delta", 140],
+        ["Alpha", 80],
+        ["Gamma", 200],
+      ]);
+    });
+
+    it("deleting one cell keeps the others", async () => {
+      const { edits } = setup({ text, pages: 1 });
+      await paraOverlay(1);
+      fireEvent.click(overlay(80));
+      fireEvent.blur(editor()); // unchanged: it stays picked
+      press({ key: "Delete" });
+      expect(edits(0).removedObjects).toEqual([60]);
+      expect(edits(0).blocks.map((b) => b.text)).toEqual(["Beta", "Gamma"]);
+    });
+
+    it("moving one cell by its handle draws it again where it goes, and the others where they are", async () => {
+      const { edits } = setup({ text, pages: 1 });
+      await paraOverlay(1);
+      const scale = parseFloat(surface(1).style.width) / 612;
+      const at = (x: number, y: number) => ({ clientX: x * scale, clientY: y * scale });
+      const handle = () => surface(1).querySelector<HTMLElement>(".move-handle")!;
+      fireEvent.pointerMove(surface(1), at(150, 106));
+      // 40 pt down, Alt held so it does not snap.
+      fireEvent.pointerDown(handle(), { button: 0, ...at(130, 106), pointerId: 1 });
+      fireEvent.pointerMove(handle(), { ...at(130, 146), pointerId: 1, altKey: true });
+      fireEvent.pointerUp(handle(), { pointerId: 1, altKey: true });
+      expect(edits(0).movedObjects).toBeUndefined();
+      expect(edits(0).removedObjects).toEqual([60]);
+      expect(edits(0).blocks.map((b) => [b.text, b.x, b.baseline])).toEqual([
+        ["Beta", 140, expect.closeTo(150, 0)],
+        ["Alpha", 80, 110],
+        ["Gamma", 200, 110],
+      ]);
+    });
+  });
+
+  it("says when there is nothing below to move, or no room on the page for it", async () => {
+    // The default paragraph is the last thing on its page.
+    setup({ layoutLines: () => 20 });
+    fireEvent.click(await paraOverlay(1));
+    await userEvent.click(await screen.findByRole("button", { name: "Move it down" }));
+    await waitFor(() => expect(toastText()).toBe("No room to move the text belowShorten the text or tighten it"));
+    expect(editor()).toBeInTheDocument();
+  });
+
+  it("shows a paragraph in several styles as it will be saved, under the typing box", async () => {
+    const text = TEXT.map((t, i) => (i === 0 ? { ...t, paragraphs: t.paragraphs.map((p) => ({ ...p, mixedStyles: true })) } : t));
+    setup({ text });
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.change(editor(), { target: { value: "Bottom of page one, edited" } });
+    // Once typing rests the page is rendered with the draft on it…
+    await waitFor(() =>
+      expect(
+        tauriMock.calls("render_page").some((c) => {
+          const e = (c.args as { edits: PageEdits | null }).edits;
+          return e?.blocks.some((b) => b.text === "Bottom of page one, edited") && e.removedObjects.includes(10);
+        }),
+      ).toBe(true),
+    );
+    // …and the part where the draft is shows under the typing box.
+    const preview = await screen.findByRole("img", { name: "As it will be saved" });
+    expect(preview).toHaveClass("draft-preview");
+    expect(preview.style.backgroundImage).toMatch(/^url\(/);
+    expect(preview).not.toHaveClass("opacity-50");
+    // While typing goes on the last one stays, dimmed, until the next is ready.
+    fireEvent.change(editor(), { target: { value: "Bottom of page one, edited again" } });
+    expect(screen.getByRole("img", { name: "As it will be saved" })).toHaveClass("opacity-50");
+    await waitFor(() => expect(screen.getByRole("img", { name: "As it will be saved" })).not.toHaveClass("opacity-50"));
+    // A press on it does not close the typing box; emptied text has nothing to show.
+    fireEvent.change(editor(), { target: { value: "" } });
+    await waitFor(() => expect(document.querySelector(".draft-preview")).toBeNull());
+    // Nothing of the draft is in the document until typing ends.
+    fireEvent.keyDown(editor(), { key: "Escape" });
+    expect(document.querySelector(".draft-preview")).toBeNull();
+  });
+
+  it("shows no preview for a paragraph the typing box already shows as it is", async () => {
+    setup();
+    fireEvent.click(await paraOverlay(1));
+    fireEvent.change(editor(), { target: { value: "Bottom of page one, edited" } });
+    // Longer than typing has to rest for a preview.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    expect(document.querySelector(".draft-preview")).toBeNull();
   });
 
   it("says when even narrower letters will not fit", async () => {
@@ -1200,6 +1486,111 @@ describe("DocumentView: editing text", () => {
     await userEvent.clear(editor());
     fireEvent.blur(editor());
     expect(edits(0).blocks).toEqual([]);
+  });
+
+  it("moves a paragraph of the file by its handle, and edits it where it now is", async () => {
+    const { edits } = setup();
+    await paraOverlay(1);
+    const scale = parseFloat(surface(1).style.width) / 612;
+    const at = (x: number, y: number) => ({ clientX: x * scale, clientY: y * scale });
+    const handle = () => surface(1).querySelector<HTMLElement>(".move-handle");
+    // Pointer positions are whole screen pixels, so distances are near, not exact.
+    const near = (n: number) => expect.closeTo(n, 1);
+    // No handle until the pointer is on the paragraph; none over empty page.
+    expect(handle()).toBeNull();
+    fireEvent.pointerMove(surface(1), at(100, 300));
+    expect(handle()).toBeNull();
+    fireEvent.pointerMove(surface(1), at(100, 700));
+    expect(handle()).not.toBeNull();
+
+    // A press without a drag moves nothing.
+    fireEvent.pointerDown(handle()!, { button: 0, ...at(60, 695), pointerId: 1 });
+    fireEvent.pointerUp(handle()!, { pointerId: 1 });
+    expect(edits(0).movedObjects).toBeUndefined();
+    // Other buttons do not start a drag.
+    fireEvent.pointerDown(handle()!, { button: 2, ...at(60, 695), pointerId: 1 });
+    fireEvent.pointerMove(handle()!, { ...at(90, 655), pointerId: 1 });
+    expect(surface(1).querySelector(".move-ghost")).toBeNull();
+    // That pointer went off the paragraph, and the handle with it.
+    expect(handle()).toBeNull();
+    fireEvent.pointerMove(surface(1), at(100, 700));
+
+    // 30 pt right and 40 pt up: the objects move, nothing is removed or redrawn.
+    fireEvent.pointerDown(handle()!, { button: 0, ...at(60, 695), pointerId: 1 });
+    fireEvent.pointerMove(handle()!, { ...at(90, 655), pointerId: 1 });
+    expect(surface(1).querySelector(".move-ghost")).not.toBeNull();
+    fireEvent.pointerUp(handle()!, { pointerId: 1 });
+    expect(surface(1).querySelector(".move-ghost")).toBeNull();
+    expect(edits(0)).toMatchObject({ movedObjects: [{ indices: [10, 11], dx: near(30), dy: near(-40) }], removedObjects: [], blocks: [] });
+    // The page is rendered with the move.
+    await waitFor(() =>
+      expect(tauriMock.calls("render_page").some((c) => (c.args as { edits: PageEdits | null }).edits?.movedObjects?.length === 1)).toBe(true),
+    );
+
+    // Shift keeps the drag straight; a cancelled drag moves nothing.
+    fireEvent.pointerDown(handle()!, { button: 0, ...at(90, 655), pointerId: 1 });
+    fireEvent.pointerMove(handle()!, { ...at(110, 660), pointerId: 1, shiftKey: true });
+    fireEvent.pointerUp(handle()!, { pointerId: 1, shiftKey: true });
+    expect(edits(0).movedObjects).toEqual([{ indices: [10, 11], dx: near(50), dy: near(-40) }]);
+    fireEvent.pointerDown(handle()!, { button: 0, ...at(110, 655), pointerId: 1 });
+    fireEvent.pointerMove(handle()!, { ...at(300, 300), pointerId: 1 });
+    fireEvent.pointerCancel(handle()!, { pointerId: 1 });
+    fireEvent.pointerUp(handle()!, { pointerId: 1 });
+    expect(edits(0).movedObjects).toEqual([{ indices: [10, 11], dx: near(50), dy: near(-40) }]);
+
+    // The overlay is where the paragraph now is, and an edit starts from there.
+    const ov = await paraOverlay(1);
+    expect(parseFloat(ov.style.left)).toBeCloseTo(122 * scale, 0);
+    fireEvent.click(ov);
+    await userEvent.type(editor(), "!");
+    fireEvent.blur(editor());
+    expect(edits(0).blocks[0]).toMatchObject({ x: near(122), baseline: near(660) });
+    expect(edits(0).removedObjects).toEqual([10, 11]);
+    // The pointer leaving the page takes the handle away.
+    fireEvent.pointerLeave(surface(1));
+    expect(handle()).toBeNull();
+  });
+
+  it("a moved paragraph snaps to its neighbours, with guides and the room around it", async () => {
+    const text = [
+      pageText({
+        paragraphs: [
+          paragraph(1, { objectIndices: [1], bounds: { x: 72, y: 100, width: 200, height: 12 }, firstBaseline: 110 }),
+          paragraph(2, { objectIndices: [2], bounds: { x: 150, y: 300, width: 200, height: 12 }, firstBaseline: 310 }),
+          paragraph(3, { objectIndices: [3], bounds: { x: 150, y: 500, width: 200, height: 12 }, firstBaseline: 510 }),
+        ],
+        images: [{ objectIndex: 7, bounds: { x: 400, y: 600, width: 100, height: 50 }, rotated: false }],
+      }),
+    ];
+    const { edits } = setup({ text, pages: 1 });
+    await paraOverlay(1);
+    const scale = parseFloat(surface(1).style.width) / 612;
+    const at = (x: number, y: number) => ({ clientX: x * scale, clientY: y * scale });
+    const handle = () => surface(1).querySelector<HTMLElement>(".move-handle")!;
+    fireEvent.pointerMove(surface(1), at(200, 305));
+    // Dragged 76 pt left and 100 up: 2 pt short of the first paragraph's left edge.
+    fireEvent.pointerDown(handle(), { button: 0, ...at(140, 305), pointerId: 1 });
+    fireEvent.pointerMove(handle(), { ...at(64, 205), pointerId: 1 });
+    expect(surface(1).querySelectorAll(".move-guide")).toHaveLength(1);
+    const gaps = [...surface(1).querySelectorAll(".move-gap")].map((g) => g.textContent);
+    expect(gaps).toEqual(["88.0 pt", "288.0 pt"]);
+    // Alt lets go of the edge.
+    fireEvent.pointerMove(handle(), { ...at(64, 205), pointerId: 1, altKey: true });
+    expect(surface(1).querySelectorAll(".move-guide")).toHaveLength(0);
+    fireEvent.pointerMove(handle(), { ...at(64, 205), pointerId: 1 });
+    fireEvent.pointerUp(handle(), { pointerId: 1 });
+    expect(edits(0).movedObjects).toEqual([{ indices: [2], dx: -78, dy: expect.closeTo(-100, 1) }]);
+
+    // A picture gets its handle when it is picked, and moves the same way.
+    fireEvent.pointerLeave(surface(1));
+    const capture = surface(1).querySelector<HTMLElement>(".annot-capture")!;
+    fireEvent.pointerDown(capture, { button: 0, ...at(450, 620), pointerId: 1 });
+    fireEvent.pointerUp(capture, { ...at(450, 620), pointerId: 1 });
+    await waitFor(() => expect(surface(1).querySelector(".ov-image")).not.toBeNull());
+    fireEvent.pointerDown(handle(), { button: 0, ...at(390, 600), pointerId: 1 });
+    fireEvent.pointerMove(handle(), { ...at(390, 640), pointerId: 1, altKey: true });
+    fireEvent.pointerUp(handle(), { pointerId: 1, altKey: true });
+    expect(edits(0).movedObjects).toContainEqual({ indices: [7], dx: 0, dy: expect.closeTo(40, 1) });
   });
 
   it("Delete key removes the selected block; Escape clears the selection and keeps the tool", async () => {
