@@ -536,6 +536,26 @@ const MAX_SIBLING_FONTS: usize = 8;
 /// Most page objects looked at for those copies.
 const MAX_FONT_SCAN: i32 = 50_000;
 
+/// Letters whose height is compared between a font and the one that stands in for
+/// it: a few of each height (capitals, x-height, ascenders, digits).
+const HEIGHT_SAMPLES: &str = "HEnxoaedhk0258";
+/// Most letters compared.
+const MAX_HEIGHT_SAMPLES: usize = 8;
+
+/// How much larger a stand-in font is set so its letters are as tall as the
+/// original's: the middle one of the ratios of their heights (`pairs`: a letter's
+/// height in the original, and in the stand-in), kept within a tenth either way.
+/// Fonts within 2% of each other are left alone, as are fonts with nothing to compare.
+pub(super) fn height_scale(pairs: &[(f32, f32)]) -> f32 {
+    let mut ratios: Vec<f32> = pairs.iter().filter(|(a, b)| *a > 0.0 && *b > 0.0).map(|(a, b)| a / b).collect();
+    if ratios.is_empty() {
+        return 1.0;
+    }
+    ratios.sort_by(f32::total_cmp);
+    let middle = ratios[ratios.len() / 2].clamp(0.9, 1.1);
+    if (middle - 1.0).abs() < 0.02 { 1.0 } else { middle }
+}
+
 /// A font's name without the tag a subset has before it ("ABCDEF+Times" is Times).
 pub(super) fn base_font_name(name: &str) -> &str {
     match name.split_once('+') {
@@ -1047,6 +1067,12 @@ impl<'a, 'l> Writer<'a, 'l> {
                         _ => None,
                     };
                     let (font, metrics) = self.font_for(spec.as_ref().unwrap_or(&bl.font), has)?;
+                    // Standing in for a font of the page, it is set as tall as that font.
+                    let stands_for = match *look {
+                        Look::Installed(Some(o)) => read(o).map(|(f, _)| *f),
+                        _ => source,
+                    };
+                    let size = size * stands_for.map_or(1.0, |of| self.stand_in_scale(of, font));
                     Style { font, metrics, size, color, drop, hs: bl.h_scale, gap: None }
                 }
             };
@@ -1116,6 +1142,27 @@ impl<'a, 'l> Writer<'a, 'l> {
             }
         }
         out
+    }
+
+    /// How much larger `with` is set when it stands in for `of`, a font of the page
+    /// that lacks a character: so that its letters are as tall as the letters
+    /// around them (`height_scale`). Two fonts at one size can differ by a tenth.
+    fn stand_in_scale(&self, of: FPDF_FONT, with: FPDF_FONT) -> f32 {
+        let b = self.doc.lib.b();
+        let height = |f: FPDF_FONT, c: char| {
+            let g = glyph_outline(b, f, c)?;
+            let (lo, hi) = g.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.2), hi.max(p.2)));
+            (hi > lo).then_some(hi - lo)
+        };
+        // A letter the original has no glyph for draws its .notdef: no measure of it.
+        let notdef = glyph_outline(b, of, '\u{E000}');
+        let pairs: Vec<(f32, f32)> = HEIGHT_SAMPLES
+            .chars()
+            .filter(|&c| glyph_outline(b, of, c).is_some_and(|g| Some(&g) != notdef.as_ref()))
+            .filter_map(|c| Some((height(of, c)?, height(with, c)?)))
+            .take(MAX_HEIGHT_SAMPLES)
+            .collect();
+        height_scale(&pairs)
     }
 
     /// Whether `font` sets a space between words: `text` (which it can write) reads

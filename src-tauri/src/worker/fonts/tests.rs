@@ -306,6 +306,46 @@ mod more_tests {
     }
 
     #[test]
+    fn a_font_that_is_not_installed_is_stood_in_for_by_its_kind() {
+        let kind = |name: &str| kind_from_name(name).map(|k| k.display_name());
+        for mono in ["CMTT10", "Lucida Console", "DejaVuSansMono", "Courier Std", "SourceCodePro"] {
+            assert_eq!(kind(mono), Some("Courier"), "{mono}");
+        }
+        for sans in ["CMSS10", "NimbusSanL", "Open Sans", "MyriadPro", "SansSerif", "Segoe UI", "Franklin Gothic"] {
+            assert_eq!(kind(sans), Some("Helvetica"), "{sans}");
+        }
+        for serif in ["CMR10", "CMBX12", "CMTI10", "NimbusRomNo9L", "Minion Pro", "LMRoman10", "Adobe Garamond", "STIXGeneral"] {
+            assert_eq!(kind(serif), Some("Times"), "{serif}");
+        }
+        assert_eq!(kind("Zapfino"), None);
+        assert_eq!(kind(""), None);
+    }
+
+    #[test]
+    fn computer_modern_names_say_their_weight_and_slant() {
+        assert_eq!(tex_style("CMR10"), (false, false));
+        assert_eq!(tex_style("CMBX12"), (true, false));
+        assert_eq!(tex_style("CMTI10"), (false, true));
+        assert_eq!(tex_style("CMSL10"), (false, true));
+        assert_eq!(tex_style("CMBXTI10"), (true, true));
+        assert_eq!(tex_style("SFBX1000"), (true, false));
+        assert_eq!(tex_style("Arial"), (false, false));
+        assert_eq!(tex_style("Cambria"), (false, false));
+    }
+
+    #[test]
+    fn resolve_display_goes_by_the_name_before_the_flags() {
+        let mut fonts = Fonts::new();
+        let spec = |family: &str| FontSpec { family: family.into(), bold: false, italic: false };
+        // A subset of Computer Modern: flagged symbolic only, never serif.
+        assert_eq!(fonts.resolve_display(&spec("CMR10"), 4, ""), FontSpec { family: "Times".into(), bold: false, italic: false });
+        assert_eq!(fonts.resolve_display(&spec("CMBX10"), 4, ""), FontSpec { family: "Times".into(), bold: true, italic: false });
+        assert_eq!(fonts.resolve_display(&spec("CMTI10"), 4, "").italic, true);
+        assert_eq!(fonts.resolve_display(&spec("CMTT10"), 0, "").family, "Courier");
+        assert_eq!(fonts.resolve_display(&spec("CMSS10"), 2, "").family, "Helvetica");
+    }
+
+    #[test]
     fn serif_hints() {
         assert!(serif_hint("MS Mincho"));
         assert!(serif_hint("SimSun"));

@@ -568,3 +568,18 @@ fn a_subset_tag_is_not_part_of_a_fonts_name() {
     assert_eq!(base_font_name("ABCDEF+A+B"), "A+B");
     assert_eq!(base_font_name(""), "");
 }
+
+#[test]
+fn a_stand_in_font_is_scaled_to_the_originals_letter_height() {
+    // The middle ratio of the letters compared.
+    // (1.057, 1.06 and 1.101: the middle one.)
+    assert_eq!(height_scale(&[(0.74, 0.70), (0.53, 0.50), (0.76, 0.69)]), 0.53 / 0.50);
+    // Within 2%: left alone.
+    assert_eq!(height_scale(&[(0.70, 0.71), (0.50, 0.50)]), 1.0);
+    // Never by more than a tenth either way.
+    assert_eq!(height_scale(&[(1.0, 0.5)]), 1.1);
+    assert_eq!(height_scale(&[(0.5, 1.0)]), 0.9);
+    // Nothing to compare, or letters with no height.
+    assert_eq!(height_scale(&[]), 1.0);
+    assert_eq!(height_scale(&[(0.0, 0.5), (0.5, 0.0)]), 1.0);
+}
