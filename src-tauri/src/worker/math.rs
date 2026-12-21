@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use super::extract::{Line, TextObj};
+use super::extract::{Line, TextObj, broken_on_purpose};
 
 /// Nesting deeper than this (fractions in fractions…) is read as plain characters.
 const MAX_DEPTH: u32 = 12;
@@ -158,11 +158,19 @@ pub fn find(lines: &[Line], items: &[TextObj], bars: &[Bar]) -> Vec<Vec<usize>> 
     let wordy = |j: usize| counts[j].1 > counts[j].0 && counts[j].1 > MAX_LABEL_CHARS;
     let in_paragraph = |i: usize| {
         let l = &lines[i];
+        // Where the lines that start level with this one end: the right edge of
+        // the text it is set in.
+        let right = lines
+            .iter()
+            .filter(|o| (o.x0 - l.x0).abs() <= 2.0 && (o.baseline - l.baseline).abs() <= 8.0 * l.size)
+            .map(|o| o.x1)
+            .fold(l.x1, f32::max);
         (0..n).any(|j| {
             let o = &lines[j];
             let d = (o.baseline - l.baseline).abs();
             let level = (o.x0 - l.x0).abs() <= 2.0 || ((o.x1 - l.x1).abs() <= 3.0 && (o.x0 - l.x0).abs() <= 4.0 * l.size);
-            j != i && wordy(j) && level && d >= 0.8 * l.size && d <= 1.6 * l.size
+            let (upper, lower) = if o.baseline < l.baseline { (o, l) } else { (l, o) };
+            j != i && wordy(j) && level && d >= 0.8 * l.size && d <= 1.6 * l.size && !broken_on_purpose(upper, lower, right)
         })
     };
     if counts.iter().filter(|c| c.0 > 0).count() > MAX_MATH_LINES {
@@ -266,7 +274,13 @@ pub fn find(lines: &[Line], items: &[TextObj], bars: &[Bar]) -> Vec<Vec<usize>> 
             let (m, p) = g.iter().fold((0, 0), |(m, p), &i| (m + counts[i].0, p + counts[i].1));
             // Something only mathematics writes: a line number "4:" is not an equation.
             let sign = g.iter().any(|&i| lines[i].items.iter().any(|&k| has_sign(&items[k])));
-            !g.iter().any(|&i| inline[i]) && m >= 2 && p <= m.max(MAX_LABEL_CHARS) && sign
+            // A long name is not a sentence: "𝐶 ← BuildResourceContract(𝑍, 𝑃, 𝑟)".
+            let words: usize = g.iter().map(|&i| prose_words(&lines[i], items)).sum();
+            // A formula does not start with a relation: "= ValidPolicyRefs(𝑍, 𝑟, 𝑃)" is
+            // the second line of one whose first line is prose.
+            let first = g.iter().copied().min_by(|&a, &b| lines[a].baseline.total_cmp(&lines[b].baseline).then(lines[a].x0.total_cmp(&lines[b].x0)));
+            let carried = first.and_then(|i| lines[i].text.chars().next()).is_some_and(|c| matches!(symbol(c), Some((_, Kind::Rel | Kind::Bin))));
+            !g.iter().any(|&i| inline[i]) && m >= 2 && (p <= m.max(MAX_LABEL_CHARS) || words <= MAX_NAMES) && sign && !carried
         })
         .collect();
     for g in &mut out {
@@ -274,6 +288,19 @@ pub fn find(lines: &[Line], items: &[TextObj], bars: &[Bar]) -> Vec<Vec<usize>> 
     }
     out.sort_unstable();
     out
+}
+
+/// Most words of prose a formula has when its prose outweighs its mathematics: the
+/// names of what it calls or defines.
+const MAX_NAMES: usize = 2;
+
+/// How many words of prose a line has: words drawn in a text font, with a letter.
+fn prose_words(line: &Line, items: &[TextObj]) -> usize {
+    line.items
+        .iter()
+        .filter(|&&i| !is_math_font(&items[i].font_name))
+        .map(|&i| items[i].text.split_whitespace().filter(|w| w.chars().any(|c| c.is_alphabetic() && !is_math_char(c))).count())
+        .sum()
 }
 
 /// Whether text has a relation or an operator: what makes a short line a formula.
@@ -312,11 +339,15 @@ fn joins(a: &Line, b: &Line, bars: &[Bar]) -> bool {
             return true;
         }
     }
-    // A fraction's numerator and denominator, just above and below its bar.
+    // A fraction's numerator and denominator, just above and below its bar. The bar
+    // is about as wide as they are: a table's border between two rows is wider.
     let (upper, lower) = if a.baseline < b.baseline { (a, b) } else { (b, a) };
+    let (left, right) = (a.x0.min(b.x0) - s, a.x1.max(b.x1) + s);
     bars.iter().any(|bar| {
         let mid = bar.mid();
-        bar.x0 < upper.x1.min(lower.x1)
+        bar.x0 >= left
+            && bar.x1 <= right
+            && bar.x0 < upper.x1.min(lower.x1)
             && bar.x1 > upper.x0.max(lower.x0)
             && mid > upper.top
             && mid < lower.bottom

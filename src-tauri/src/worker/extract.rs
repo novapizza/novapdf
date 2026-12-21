@@ -562,9 +562,13 @@ pub fn build_lines(items: &[TextObj]) -> Vec<Line> {
         }
     }
 
-    let mut lines = Vec::new();
-    for mut row in rows {
+    for row in &mut rows {
         row.sort_by(|&a, &b| items[a].ox.total_cmp(&items[b].ox));
+    }
+    let script = attach_scripts(&mut rows, items);
+
+    let mut lines = Vec::new();
+    for row in rows {
         // Split a row into segments at wide gaps (columns, table cells).
         let mut seg: Vec<usize> = Vec::new();
         let mut seg_x1 = f32::MIN;
@@ -572,20 +576,112 @@ pub fn build_lines(items: &[TextObj]) -> Vec<Line> {
             let it = &items[i];
             let gap = it.ox - seg_x1;
             if !seg.is_empty() && gap > 1.2 * it.size.max(4.0) {
-                lines.push(make_line(std::mem::take(&mut seg), items));
+                lines.push(make_line(std::mem::take(&mut seg), items, &script));
                 seg_x1 = f32::MIN;
             }
             seg_x1 = seg_x1.max(it.x1);
             seg.push(i);
         }
         if !seg.is_empty() {
-            lines.push(make_line(seg, items));
+            lines.push(make_line(seg, items, &script));
         }
     }
     lines
 }
 
-fn make_line(seg: Vec<usize>, items: &[TextObj]) -> Line {
+/// A script is set smaller than what it belongs to (0.7 of it in TeX and Word).
+const SCRIPT_SIZE: f32 = 0.9;
+/// How many rows above and below a run its base is looked for in.
+const SCRIPT_ROWS: usize = 8;
+
+/// Whether `s` is a script of `b`: smaller, starting in it or right after it, raised
+/// by up to 0.6 of its size or lowered by up to 0.35 (Word and TeX raise by about
+/// 0.45 and lower by 0.2; a limit under a ∑ sits lower). Small print on the
+/// baseline is not a script.
+fn script_of(s: &TextObj, b: &TextObj) -> bool {
+    let lowered = s.baseline - b.baseline;
+    s.size < SCRIPT_SIZE * b.size
+        && lowered >= -0.6 * b.size
+        && lowered <= 0.35 * b.size
+        && lowered.abs() >= 0.08 * b.size
+        && s.ox >= b.ox
+        && s.ox - b.x1 <= 0.35 * b.size
+        && s.y0 < b.y1
+        && s.y1 > b.y0
+}
+
+/// Whether `s` carries on a script `t` drawn as several runs ("(⌈", "0.95𝑛", "⌉)"):
+/// the same size, on its baseline, right after it.
+fn carries_on(s: &TextObj, t: &TextObj) -> bool {
+    (s.size - t.size).abs() <= 0.06 * t.size
+        && (s.baseline - t.baseline).abs() <= 0.3 * t.size
+        && s.ox >= t.ox
+        && s.ox - t.x1 <= 0.35 * t.size
+}
+
+/// The run in a row (sorted by x) that `s` is a script of, or the script it carries
+/// on: one of the few that start before it.
+fn base_in(row: &[usize], s: &TextObj, items: &[TextObj], script: &[bool]) -> Option<usize> {
+    let end = row.partition_point(|&i| items[i].ox <= s.ox);
+    row[end.saturating_sub(4)..end]
+        .iter()
+        .rev()
+        .copied()
+        .find(|&i| script_of(s, &items[i]) || script[i] && !std::ptr::eq(s, &items[i]) && carries_on(s, &items[i]))
+}
+
+/// How many times the rows are gone over: each pass attaches one more run of a
+/// script drawn as several.
+const SCRIPT_PASSES: usize = 12;
+
+/// Moves subscripts and superscripts to the row of what they belong to. A raised
+/// "final" on 𝑞, or a subscript lowered past the row's tolerance, shares no baseline
+/// with its line and would be read as a line of its own. `rows` are in baseline
+/// order, each sorted by x. Returns which items are scripts.
+fn attach_scripts(rows: &mut Vec<Vec<usize>>, items: &[TextObj]) -> Vec<bool> {
+    let mut script = vec![false; items.len()];
+    for _ in 0..SCRIPT_PASSES {
+        let mut found: Vec<usize> = Vec::new();
+        let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            for &i in row.iter().filter(|&&i| !script[i]) {
+                let s = &items[i];
+                if base_in(row, s, items, &script).is_some() {
+                    found.push(i);
+                    continue;
+                }
+                let near = (r.saturating_sub(SCRIPT_ROWS)..(r + SCRIPT_ROWS + 1).min(rows.len()))
+                    .filter(|&o| o != r)
+                    .filter_map(|o| base_in(&rows[o], s, items, &script).map(|b| (o, (items[b].baseline - s.baseline).abs())))
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((to, _)) = near {
+                    found.push(i);
+                    moves.push((r, i, to));
+                }
+            }
+        }
+        if found.is_empty() {
+            break;
+        }
+        for i in found {
+            script[i] = true;
+        }
+        for &(from, i, to) in &moves {
+            rows[from].retain(|&k| k != i);
+            rows[to].push(i);
+        }
+        // Emptied rows stay until the end, so the rows near one keep their places.
+        for row in rows.iter_mut() {
+            row.sort_by(|&a, &b| items[a].ox.total_cmp(&items[b].ox));
+        }
+    }
+    rows.retain(|row| !row.is_empty());
+    script
+}
+
+/// One line from the runs of a row segment. `script`: which items are scripts of
+/// another; the line's style, baseline and height are those of the rest.
+fn make_line(seg: Vec<usize>, items: &[TextObj], script: &[bool]) -> Line {
     let mut text = String::new();
     let mut prev_x1: Option<f32> = None;
     let (mut x0, mut x1, mut top, mut bottom) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
@@ -606,11 +702,13 @@ fn make_line(seg: Vec<usize>, items: &[TextObj]) -> Line {
         bottom = bottom.max(it.y1);
     }
 
-    // Dominant style: the one covering the most characters.
-    let mut best = seg[0];
+    // Dominant style: the one covering the most characters, scripts aside.
+    let body: Vec<usize> = seg.iter().copied().filter(|&i| !script[i]).collect();
+    let body = if body.is_empty() { seg.clone() } else { body };
+    let mut best = body[0];
     let mut best_chars = 0usize;
-    for &i in &seg {
-        let chars: usize = seg
+    for &i in &body {
+        let chars: usize = body
             .iter()
             .filter(|&&j| same_style(&items[i], &items[j]))
             .map(|&j| items[j].text.chars().count())
@@ -623,6 +721,11 @@ fn make_line(seg: Vec<usize>, items: &[TextObj]) -> Line {
     let mixed = seg.iter().any(|&j| !same_style(&items[best], &items[j]));
     let baseline = items[best].baseline;
     let size = items[best].size;
+    // Scripts kept on the line (`attach_scripts`) do not make it taller.
+    if body.len() < seg.len() {
+        top = body.iter().map(|&i| items[i].y0).fold(f32::MAX, f32::min);
+        bottom = body.iter().map(|&i| items[i].y1).fold(f32::MIN, f32::max);
+    }
     Line {
         items: seg,
         x0,
@@ -656,6 +759,24 @@ fn collapse_spaces(s: &str) -> String {
 
 // ---------- paragraphs ----------
 
+/// Whether a line starts with the number of a step or list item: "12:", "3.", "4)".
+fn numbered(text: &str) -> bool {
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.len() < text.len() && text.len() - rest.len() <= 3 && rest.starts_with([':', '.', ')']) && !rest[1..].starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether the break between two lines was made on purpose: the lower line starts
+/// with a step's number, or its first word would have fitted after the upper line,
+/// before `right` (where the text they are set in ends). Steps of an algorithm and
+/// items of a list break this way; a sentence wraps where the next word does not
+/// fit.
+pub fn broken_on_purpose(upper: &Line, lower: &Line, right: f32) -> bool {
+    let chars = lower.text.chars().count().max(1) as f32;
+    let first = lower.text.split_whitespace().next().map_or(0, |w| w.chars().count()) as f32;
+    let word = (lower.x1 - lower.x0) * first / chars;
+    numbered(&lower.text) || upper.x1 + word + 0.5 * upper.size <= right
+}
+
 /// Whether a rule is drawn between two lines, the upper one first: a table's row
 /// border, so the lines are in two cells. The rule reaches past both lines' text
 /// on each side, as a border does past a cell's padding; an underline ends with its
@@ -683,6 +804,8 @@ pub fn group_paragraphs(lines: &[Line], items: &[TextObj], rules: &[Bar]) -> Vec
     struct Para {
         lines: Vec<usize>,
         spacing: Option<f32>,
+        /// Where its longest line ends.
+        right: f32,
     }
     let mut paras: Vec<Para> = Vec::new();
 
@@ -718,6 +841,11 @@ pub fn group_paragraphs(lines: &[Line], items: &[TextObj], rules: &[Bar]) -> Vec
             if !(left_ok || center_ok || right_ok || indent_ok) {
                 continue;
             }
+            // Lines set from a left edge: a break made on purpose starts a new
+            // paragraph, so an edit does not run steps or list items together.
+            if (left_ok || indent_ok) && !center_ok && !right_ok && broken_on_purpose(last, l, p.right.max(l.x1)) {
+                continue;
+            }
             // Last, as it looks at every rule: few lines get this far.
             if ruled_apart(last, l, rules) {
                 continue;
@@ -730,9 +858,10 @@ pub fn group_paragraphs(lines: &[Line], items: &[TextObj], rules: &[Bar]) -> Vec
             Some((pi, delta)) => {
                 let p = &mut paras[pi];
                 p.spacing.get_or_insert(delta);
+                p.right = p.right.max(l.x1);
                 p.lines.push(li);
             }
-            None => paras.push(Para { lines: vec![li], spacing: None }),
+            None => paras.push(Para { lines: vec![li], spacing: None, right: l.x1 }),
         }
     }
     paras.into_iter().map(|p| p.lines).collect()
