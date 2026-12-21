@@ -17,6 +17,7 @@ pub mod encrypt;
 pub mod extract;
 pub mod fonts;
 pub mod image;
+pub mod inline;
 pub mod math;
 pub mod forms;
 pub mod outline;
@@ -254,6 +255,7 @@ fn handle<'l>(
                         args.width,
                         args.indent,
                         args.h_scale,
+                        &args.math,
                     )?
                 }
                 None => edit::Writer::new(&scratch, fonts).measure_lines(
@@ -263,6 +265,7 @@ fn handle<'l>(
                     args.width,
                     args.indent,
                     args.h_scale,
+                    &args.math,
                 )?,
             };
             json(LayoutResult { line_starts: edit::line_starts_in_chars(&args.text, &lines) })

@@ -195,6 +195,93 @@ fn what_is_not_a_script_keeps_its_row() {
     assert_eq!(build_lines(&items).len(), 2);
 }
 
+// ---------- mathematics in a line ----------
+
+const MATH_FONT: &str = "ABCDEF+CambriaMath";
+
+/// A run in a math font, and one glyph per character of it, each `w` wide.
+fn math_run(index: u32, text: &str, x: f32, baseline: f32, size: f32, w: f32) -> (TextObj, Vec<Glyph>) {
+    let n = text.chars().count() as f32;
+    let mut t = run(index, text, x, baseline, w * n, size);
+    t.font_name = MATH_FONT.into();
+    let glyphs = text
+        .chars()
+        .enumerate()
+        .map(|(k, ch)| {
+            let x0 = x + w * k as f32;
+            Glyph { ch, style: math::Style::Upright, x0, y0: baseline - 0.7 * size, x1: x0 + 0.9 * w, y1: baseline, baseline, size }
+        })
+        .collect();
+    (t, glyphs)
+}
+
+/// The lines of `parts` (prose runs have no glyphs) with their mathematics found.
+fn with_math(parts: Vec<(TextObj, Vec<Glyph>)>, budget: &mut usize) -> Vec<Line> {
+    let glyphs: HashMap<usize, Vec<Glyph>> = parts.iter().enumerate().filter(|(_, p)| !p.1.is_empty()).map(|(i, p)| (i, p.1.clone())).collect();
+    let items: Vec<TextObj> = parts.into_iter().map(|p| p.0).collect();
+    let mut lines = build_lines(&items);
+    inline_math(&mut lines, &items, &glyphs, &[], budget);
+    lines
+}
+
+#[test]
+fn mathematics_in_a_line_is_latex_between_dollars() {
+    // "and 𝑥_t, then 𝑃." : a letter with its subscript, and one before a full stop.
+    let parts = vec![
+        (run(0, "and ", 72.0, 100.0, 20.0, 10.0), vec![]),
+        math_run(1, "𝑥", 92.0, 100.0, 10.0, 5.0),
+        math_run(2, "𝑡", 97.0, 102.0, 7.0, 3.0),
+        math_run(3, ", ", 100.0, 100.0, 10.0, 2.5),
+        (run(4, "then ", 105.0, 100.0, 22.0, 10.0), vec![]),
+        math_run(5, "𝑃.", 127.0, 100.0, 10.0, 5.0),
+    ];
+    let lines = with_math(parts, &mut 1000);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].source.as_deref(), Some("and $x_t$, then $P$."));
+    // The line's own text is still its characters: lines are grouped by it.
+    assert_eq!(lines[0].text, "and 𝑥𝑡, then 𝑃.");
+}
+
+#[test]
+fn what_does_not_read_as_mathematics_stays_as_its_characters() {
+    // Words set in a math font, and digits and punctuation in one.
+    let words = with_math(vec![math_run(0, "For each request", 72.0, 100.0, 10.0, 5.0)], &mut 1000);
+    assert_eq!(words[0].source, None);
+    let number = with_math(vec![math_run(0, "12 :", 72.0, 100.0, 10.0, 5.0), (run(1, " step", 92.0, 100.0, 30.0, 10.0), vec![])], &mut 1000);
+    assert_eq!(number[0].source, None);
+    // A line of prose is not looked at.
+    assert_eq!(with_math(vec![(run(0, "prose", 72.0, 100.0, 30.0, 10.0), vec![])], &mut 1000)[0].source, None);
+    // Past the page's budget of glyphs, and with no glyphs read, nothing is rebuilt.
+    let letter = || vec![(run(0, "so ", 72.0, 100.0, 15.0, 10.0), vec![]), math_run(1, "𝑥", 87.0, 100.0, 10.0, 5.0)];
+    assert_eq!(with_math(letter(), &mut 0)[0].source, None);
+    let mut unread = letter();
+    unread[1].1.clear();
+    assert_eq!(with_math(unread, &mut 1000)[0].source, None);
+    let mut budget = 1000;
+    assert_eq!(with_math(letter(), &mut budget)[0].source.as_deref(), Some("so $x$"));
+    assert_eq!(budget, 999);
+}
+
+#[test]
+fn a_paragraph_carries_its_mathematics_and_is_not_measured_by_it() {
+    let parts = vec![
+        (run(0, "a first line that is long, with ", 72.0, 100.0, 200.0, 10.0), vec![]),
+        math_run(1, "𝑥", 272.0, 100.0, 10.0, 5.0),
+        (run(2, "and a second line of prose", 72.0, 112.0, 180.0, 10.0), vec![]),
+    ];
+    let glyphs: HashMap<usize, Vec<Glyph>> = HashMap::from([(1, parts[1].1.clone())]);
+    let items: Vec<TextObj> = parts.into_iter().map(|p| p.0).collect();
+    let mut lines = build_lines(&items);
+    inline_math(&mut lines, &items, &glyphs, &[], &mut 1000);
+    let groups = group_paragraphs(&lines, &items, &[]);
+    assert_eq!(groups.len(), 1);
+    let (para, widths) = make_paragraph(0, &groups[0], &lines, &items, &mut Fonts::new());
+    assert_eq!(para.text, "a first line that is long, with $x$ and a second line of prose");
+    assert!(para.mixed_styles);
+    // The line with mathematics has no text to measure; the other has its own.
+    assert_eq!(widths.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["", "and a second line of prose"]);
+}
+
 #[test]
 fn dominant_style_covers_most_characters() {
     let items = [run(0, "Hi", 72.0, 100.0, 12.0, 12.0), run(1, "much longer text", 86.0, 100.0, 60.0, 8.0)];

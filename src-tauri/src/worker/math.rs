@@ -309,7 +309,7 @@ fn relational(text: &str) -> bool {
 }
 
 /// Whether a text object has mathematics beyond digits and punctuation.
-fn has_sign(t: &TextObj) -> bool {
+pub fn has_sign(t: &TextObj) -> bool {
     let math = is_math_font(&t.font_name);
     t.text.chars().any(|c| if math { c.is_alphabetic() || !c.is_ascii() && !c.is_whitespace() } else { is_math_char(c) })
 }

@@ -21,6 +21,7 @@ import type {
   WatermarkScan,
 } from "./types";
 import { editsAreEmpty } from "./types";
+import { editsWithMath, mathOf } from "./inlineMath";
 
 export interface CoverRequest {
   id: number;
@@ -86,7 +87,8 @@ export const api = {
   discardLocked: (lockedId: number) => invoke<void>("discard_locked", { lockedId }),
 
   async renderPage(req: RenderRequest): Promise<Blob> {
-    const args = { ...req, edits: req.edits && !editsAreEmpty(req.edits) ? req.edits : null };
+    // Mathematics in a text box (`$…$`) is typeset here, on its way to the worker.
+    const args = { ...req, edits: req.edits && !editsAreEmpty(req.edits) ? await editsWithMath(req.edits) : null };
     const bytes = await invoke<ArrayBuffer>("render_page", { args });
     return new Blob([bytes], { type: req.format === "png" ? "image/png" : "image/jpeg" });
   },
@@ -127,16 +129,19 @@ export const api = {
   /** The document's bookmarks, flat in document order (read on a thumbnail worker). */
   outline: (docId: DocId) => invoke<Outline>("get_outline", { docId }),
 
-  saveWithDialog: (args: {
+  async saveWithDialog(args: {
     pages: { docId: DocId; pageIndex: number; rotation: Rotation; edits: PageEdits | null }[];
     watermark: Watermark | null;
     sanitize: boolean;
     suggestedName: string;
     /** Compresses the saved file. */
     compress?: CompressLevel;
-  }) => invoke<SaveOutcome | null>("save_with_dialog", { args }),
+  }): Promise<SaveOutcome | null> {
+    const pages = await Promise.all(args.pages.map(async (p) => ({ ...p, edits: await editsWithMath(p.edits) })));
+    return invoke<SaveOutcome | null>("save_with_dialog", { args: { ...args, pages } });
+  },
 
-  layoutText: (args: {
+  async layoutText(args: {
     text: string;
     font: FontSpec;
     size: number;
@@ -145,8 +150,11 @@ export const api = {
     hScale?: number;
     /** Measure in this page's font, as a block with `source` is drawn. */
     source?: SourceFont & { docId: DocId; pageIndex: number };
-  }) =>
-    invoke<LayoutResult>("layout_text", { args }),
+  }): Promise<LayoutResult> {
+    // Each `$…$` takes the room it is drawn in, and no line breaks inside one.
+    const math = (await mathOf(args.text)).map((m) => ({ latex: m.latex, width: m.width }));
+    return invoke<LayoutResult>("layout_text", { args: math.length ? { ...args, math } : args });
+  },
 
   listFonts: () => invoke<string[]>("list_fonts"),
 
