@@ -1083,6 +1083,25 @@ fn equations_validate() {
 }
 
 #[test]
+fn moved_objects_validate() {
+    let mv = |indices: Vec<u32>, dx: f32, dy: f32| ObjectMove { indices, dx, dy };
+    let ok = PageEdits { moved_objects: vec![mv(vec![1, 2], 5.0, -3.0), mv(vec![], 0.0, 0.0)], ..Default::default() };
+    assert!(ok.validate().is_ok());
+    assert!(!ok.page_is_unchanged() && !ok.is_empty());
+    for (dx, dy) in [(f32::NAN, 0.0), (0.0, f32::INFINITY), (30_000.0, 0.0), (0.0, -30_000.0)] {
+        assert!(PageEdits { moved_objects: vec![mv(vec![1], dx, dy)], ..Default::default() }.validate().is_err());
+    }
+    let many = PageEdits { moved_objects: vec![mv(vec![1], 1.0, 1.0); MAX_MOVES_PER_PAGE + 1], ..Default::default() };
+    assert!(many.validate().is_err());
+    let long = PageEdits { moved_objects: vec![mv(vec![0; MAX_INDEX_LIST + 1], 1.0, 1.0)], ..Default::default() };
+    assert!(long.validate().is_err());
+    // On the wire: camelCase, and left out when there are none.
+    let json = serde_json::to_string(&ok).unwrap();
+    assert!(json.contains(r#""movedObjects":[{"indices":[1,2],"dx":5.0,"dy":-3.0}"#), "{json}");
+    assert!(!serde_json::to_string(&PageEdits::default()).unwrap().contains(r#""movedObjects""#));
+}
+
+#[test]
 fn replaced_images_validate() {
     let r = |index, image| ImageReplace { index, image };
     let ok = PageEdits { replaced_images: vec![r(1, 9), r(2, 9)], ..Default::default() };

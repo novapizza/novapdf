@@ -124,6 +124,72 @@ test.describe("text editing", () => {
   });
 });
 
+test.describe("moving text", () => {
+  const saved = outPath("moved-paragraph");
+  test.use({ appOptions: { grants: [FIXTURES.sample], saveTo: saved } });
+
+  /** Where the first two paragraphs of page 1 are on screen (the heading is the upper one). */
+  async function firstTwo(page: Page) {
+    const overlays = surface(page, 1).locator(".ov-para");
+    await expect(overlays.first()).toBeVisible();
+    const boxes = [];
+    for (let i = 0; i < (await overlays.count()); i++) boxes.push((await overlays.nth(i).boundingBox())!);
+    boxes.sort((a, b) => a.y - b.y);
+    return { heading: boxes[0], para: boxes[1] };
+  }
+
+  test("drags a paragraph by its handle; the saved PDF has the same text in the new place", async ({ app }) => {
+    const { page } = app;
+    await openInEditor(app, FIXTURES.sample, 3);
+    const before = await firstTwo(page);
+
+    // The handle shows beside the paragraph under the pointer.
+    const handle = surface(page, 1).locator(".move-handle");
+    await expect(handle).toHaveCount(0);
+    await page.mouse.move(before.heading.x + before.heading.width / 2, before.heading.y + before.heading.height / 2);
+    await expect(handle).toBeVisible();
+    const h = (await handle.boundingBox())!;
+    const img = surface(page, 1).locator("img.page-image");
+    const oldSrc = await img.getAttribute("src");
+    await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h.x + h.width / 2 + 30, h.y + h.height / 2 + 20, { steps: 4 });
+    await expect(surface(page, 1).locator(".move-ghost")).toBeVisible();
+    await page.mouse.move(h.x + h.width / 2 + 60, h.y + h.height / 2 + 40, { steps: 4 });
+    await page.mouse.up();
+    await expect(surface(page, 1).locator(".move-ghost")).toHaveCount(0);
+
+    // The page is rendered again with the paragraph moved, and nothing was typed.
+    await expect(img).not.toHaveAttribute("src", oldSrc!);
+    await expect(unsavedDot(page)).toHaveCount(1);
+    await expect(inlineEditor(page)).toHaveCount(0);
+    const moved = await firstTwo(page);
+    // Snapping may take up to 6 px.
+    const shift = (a: Awaited<ReturnType<typeof firstTwo>>) => ({ x: a.heading.x - a.para.x, y: a.heading.y - a.para.y });
+    const [was, now] = [shift(before), shift(moved)];
+    expect(Math.abs(now.x - was.x - 60)).toBeLessThan(8);
+    expect(Math.abs(now.y - was.y - 40)).toBeLessThan(8);
+
+    // Undo puts it back, redo moves it again.
+    await page.keyboard.press("Control+z");
+    const undone = shift(await firstTwo(page));
+    expect(Math.abs(undone.x - was.x)).toBeLessThan(1);
+    await page.keyboard.press("Control+y");
+
+    await saveAs(app, saved);
+    await reopen(saved, async (fresh) => {
+      await openInEditor(fresh, saved, 3);
+      // The file itself has the paragraph where it was dropped…
+      const after = shift(await firstTwo(fresh.page));
+      expect(Math.abs(after.x - now.x)).toBeLessThan(2);
+      expect(Math.abs(after.y - now.y)).toBeLessThan(2);
+      // …and its text is the text it had: it was moved, not written again.
+      const texts = await paragraphTexts(fresh.page, 1);
+      expect(texts).toEqual(expect.arrayContaining([SAMPLE.heading, PARA1]));
+    });
+  });
+});
+
 test.describe("read and edit", () => {
   test.use({ appOptions: { grants: [FIXTURES.sample] } });
 

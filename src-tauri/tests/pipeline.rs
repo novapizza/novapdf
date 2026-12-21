@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use novapdf_lib::protocol::{
     Align, AnnotChange, AnnotShape, CompressLevel, FieldEdit, FieldInfo, FontSpec, ImageFormat, NewAnnot,
-    Equation, ImageReplace, InlineMath, InlineSize, OutputPage, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
+    Equation, ImageReplace, InlineMath, InlineSize, ObjectMove, OutputPage, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
 };
 use novapdf_lib::shared::Backing;
 use novapdf_lib::worker::annots;
@@ -1073,6 +1073,118 @@ not really".to_vec();
     // ---- 31. Mathematics in a text block: each `$…$` sent with its outlines takes
     // the room they need in the line, never breaks, and is drawn on the baseline.
     inline_math_section(&lib, &mut fonts);
+
+    // ---- 32. Moved objects: text, a picture and a shape moved as they are, in
+    // renders and in saves, with everything else where it was.
+    move_section(&lib, &mut fonts);
+}
+
+/// One Letter page: two runs on one line under a page-sized clip (the second starts
+/// where the first ends), a picture, and a blue rectangle.
+fn move_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let image = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 2, "Height" => 1, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8 },
+        vec![0, 0],
+    ));
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let content = b"q 0 0 612 792 re W n BT /F1 12 Tf 72 700 Td (First) Tj ( second) Tj ET Q q 40 0 0 20 100 500 cm /Im1 Do Q 0 0 1 rg 300 300 50 20 re f".to_vec();
+    let content = doc.add_object(Stream::new(dictionary! {}, content));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => image }, "Font" => dictionary! { "F1" => font } },
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn move_section(lib: &Lib, fonts: &mut Fonts) {
+    let src = move_pdf();
+    let doc = Doc::load(lib, src.clone()).unwrap();
+    let before = extract::extract_page(&doc, 0, fonts).unwrap();
+    let line = before.paragraphs.iter().find(|p| p.text.starts_with("First")).unwrap();
+    assert_eq!((line.text.as_str(), line.object_indices.as_slice()), ("First second", [0u32, 1].as_slice()));
+    let picture = before.images[0].clone();
+    let mv = |indices: &[u32], dx: f32, dy: f32| ObjectMove { indices: indices.to_vec(), dx, dy };
+    let mut docs = HashMap::new();
+    docs.insert(1, Doc::load(lib, src.clone()).unwrap());
+    let save = |e: &PageEdits, fonts: &mut Fonts| {
+        let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(e.clone()) };
+        edit::save(lib, &docs, &[page], None, false, fonts, &Default::default()).unwrap()
+    };
+    let blue = |p: [u8; 3]| p[2] > 200 && p[0] < 60;
+    let white = |p: [u8; 3]| p.iter().all(|&c| c > 240);
+    let dark = |p: [u8; 3]| p.iter().all(|&c| c < 80);
+
+    // The first run goes up 20 pt (display space: y grows downwards), the picture
+    // right and down, the rectangle (object 3) right and down. A removed object
+    // named by a move is still removed; a second move of an object does nothing.
+    let edits = PageEdits {
+        moved_objects: vec![mv(&[0], 0.0, -20.0), mv(&[picture.object_index, 3], 100.0, 50.0), mv(&[0], 300.0, 300.0), mv(&[99], 1.0, 1.0)],
+        ..Default::default()
+    };
+    let check = |png: &[u8], what: &str| {
+        // The rectangle was at (300..350, 472..492) as shown, the picture at (100..140, 272..292).
+        assert!(blue(pixel(png, 425, 532)) && white(pixel(png, 325, 482)), "{what}: the rectangle moved");
+        assert!(dark(pixel(png, 220, 332)) && white(pixel(png, 120, 282)), "{what}: the picture moved");
+    };
+    let view = edit::render(lib, &doc, 0, 612, ImageFormat::Png, 0, Some(&edits), None, fonts, &Default::default()).unwrap();
+    check(&view, "render");
+
+    let saved = save(&edits, fonts);
+    assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+    // Nothing is drawn again: the operators are the ones the file had.
+    let content = String::from_utf8_lossy(&page_content(&saved.bytes)).into_owned();
+    assert!(content.contains("(First) Tj") && content.contains("( second) Tj") && content.contains("/Im1 Do"), "{content}");
+    let out = Doc::load(lib, saved.bytes).unwrap();
+    let after = extract::extract_page(&out, 0, fonts).unwrap();
+    let first = after.paragraphs.iter().find(|p| p.text == "First").expect("the moved run is a line of its own");
+    let second = after.paragraphs.iter().find(|p| p.text == "second").unwrap();
+    assert!((first.bounds.x - line.bounds.x).abs() < 0.05 && (first.first_baseline - (line.first_baseline - 20.0)).abs() < 0.05, "{first:?}");
+    // The run after it starts where the first one ended before it moved.
+    let end = line.bounds.x + line.bounds.width;
+    assert!((second.bounds.x + second.bounds.width - end).abs() < 0.05 && (second.first_baseline - line.first_baseline).abs() < 0.05, "{second:?}");
+    let moved = &after.images[0].bounds;
+    assert!((moved.x - (picture.bounds.x + 100.0)).abs() < 0.05 && (moved.y - (picture.bounds.y + 50.0)).abs() < 0.05, "{moved:?}");
+    let png = edit::render(lib, &out, 0, 612, ImageFormat::Png, 0, None, None, fonts, &Default::default()).unwrap();
+    check(&png, "save");
+    // The render of the edits and the saved file agree on where the ink is.
+    assert_eq!(ink_box(&view), ink_box(&png));
+
+    // A saved move can be moved again: the file's own Ts and TJ pair with PDFium's objects.
+    let mut again = HashMap::new();
+    again.insert(1, out);
+    let back = PageEdits { moved_objects: vec![mv(&first.object_indices, 0.0, 20.0)], ..Default::default() };
+    let page = OutputPage { doc_id: 1, page_index: 0, rotation: 0, edits: Some(back) };
+    let restored = edit::save(lib, &again, &[page], None, false, fonts, &Default::default()).unwrap();
+    assert!(restored.warnings.is_empty(), "{:?}", restored.warnings);
+    let restored = extract::extract_page(&Doc::load(lib, restored.bytes).unwrap(), 0, fonts).unwrap();
+    let whole = restored.paragraphs.iter().find(|p| p.text == "First second").expect("back on its line");
+    assert!((whole.bounds.x - line.bounds.x).abs() < 0.05 && (whole.bounds.width - line.bounds.width).abs() < 0.05, "{whole:?}");
+
+    // Moved and removed: gone. Text moved out of its clip: the page is rebuilt by
+    // PDFium, which moves the clip with it, so the text still shows.
+    let gone = save(&PageEdits { removed_objects: vec![0], moved_objects: vec![mv(&[0], 5.0, 5.0)], ..Default::default() }, fonts);
+    let texts = extract::extract_page(&Doc::load(lib, gone.bytes).unwrap(), 0, fonts).unwrap();
+    assert!(texts.paragraphs.iter().all(|p| !p.text.contains("First")));
+    let out_of_clip = save(&PageEdits { moved_objects: vec![mv(&[0, 1], -100.0, 0.0)], ..Default::default() }, fonts);
+    assert_eq!(out_of_clip.warnings.len(), 1, "{:?}", out_of_clip.warnings);
+    let texts = extract::extract_page(&Doc::load(lib, out_of_clip.bytes).unwrap(), 0, fonts).unwrap();
+    let shifted = texts.paragraphs.iter().find(|p| p.text.contains("second")).unwrap();
+    assert!((shifted.bounds.x + shifted.bounds.width - (end - 100.0)).abs() < 0.5, "{shifted:?}");
+
+    // On a turned page the distance is as the reader sees it.
+    let turned = PageEdits { moved_objects: vec![mv(&[3], 40.0, 0.0)], ..Default::default() };
+    let png = edit::render(lib, &doc, 0, 792, ImageFormat::Png, 90, Some(&turned), None, fonts, &Default::default()).unwrap();
+    let plain = edit::render(lib, &doc, 0, 792, ImageFormat::Png, 90, None, None, fonts, &Default::default()).unwrap();
+    assert_ne!(ink_box(&png), ink_box(&plain));
 }
 
 fn inline_math_section(lib: &Lib, fonts: &mut Fonts) {

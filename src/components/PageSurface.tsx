@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 
 import { errorMessage } from "../lib/api";
 import { cssFamily, estimateBlockBox } from "../lib/fontCss";
+import { type SnapTarget, movedText, snapMove } from "../lib/moves";
 import { loadPageText } from "../lib/pageText";
 import type { RenderRequest } from "../lib/api";
 import { cached, requestRender } from "../lib/renderCache";
@@ -75,6 +76,8 @@ export interface SurfaceActions {
   /** Opens the equation editor on an equation. */
   editEquation(pageId: string, target: { kind: "new"; eq: Equation } | { kind: "file"; eq: EquationInfo }): void;
   moveEquation(pageId: string, eq: Equation, dx: number, dy: number): void;
+  /** Moves objects of the file (a paragraph's, a picture, an equation's) as they are. */
+  moveObjects(pageId: string, indices: number[], dx: number, dy: number): void;
   /** A form field was filled in: the page's new edits. Changes with the same
    *  `merge` key are one undo step. */
   fillField(pageId: string, edits: PageEdits, merge: string): void;
@@ -219,21 +222,23 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   }, [editMode, page.docId, page.pageIndex, attempt]);
 
   const removed = useMemo(() => new Set(edits.removedObjects), [edits.removedObjects]);
+  // What was moved is shown, picked and edited where it now is.
+  const text = useMemo(() => pageText && movedText(pageText, edits), [pageText, edits]);
   const paragraphs = useMemo(
-    () => (pageText?.paragraphs ?? []).filter((x) => !x.objectIndices.some((i) => removed.has(i))),
-    [pageText, removed],
+    () => (text?.paragraphs ?? []).filter((x) => !x.objectIndices.some((i) => removed.has(i))),
+    [text, removed],
   );
   const images = useMemo(
-    () => (pageText?.images ?? []).filter((im) => !removed.has(im.objectIndex)),
-    [pageText, removed],
+    () => (text?.images ?? []).filter((im) => !removed.has(im.objectIndex)),
+    [text, removed],
   );
   const fileEquations = useMemo(
-    () => (pageText?.equations ?? []).filter((eq) => !eq.objectIndices.some((i) => removed.has(i))),
-    [pageText, removed],
+    () => (text?.equations ?? []).filter((eq) => !eq.objectIndices.some((i) => removed.has(i))),
+    [text, removed],
   );
   const loose = useMemo(
-    () => (pageText?.loose ?? []).filter((l) => !removed.has(l.objectIndex)),
-    [pageText, removed],
+    () => (text?.loose ?? []).filter((l) => !removed.has(l.objectIndex)),
+    [text, removed],
   );
 
   // ---- block dragging ----
@@ -247,6 +252,42 @@ export const PageSurface = memo(function PageSurface(p: Props) {
   const px = (n: number) => `${n * scale}px`;
   const sel = p.selection;
   const interactive = editMode && !p.locked;
+
+  // ---- moving what is in the file ----
+  // A handle shows beside the paragraph, equation or loose text under the pointer,
+  // and beside the picked picture (a picture can fill the page, so it is not offered
+  // on hover). Dragging it moves the objects themselves: nothing is drawn again.
+  const canMove = interactive && p.tool === "select" && !p.pickTarget && !p.editing;
+  const pickedImage = sel?.kind === "image" ? sel.image.objectIndex : null;
+  const movables = useMemo<Movable[]>(
+    () => [
+      ...paragraphs.map((x) => ({ key: `p${x.id}`, indices: x.objectIndices, bounds: x.bounds, baseline: x.firstBaseline, hover: true })),
+      ...fileEquations.map((eq) => ({ key: `e${eq.objectIndices[0]}`, indices: eq.objectIndices, bounds: eq.bounds, hover: true })),
+      ...loose.map((l) => ({
+        key: `l${l.objectIndex}`,
+        indices: [l.objectIndex],
+        bounds: l.bounds,
+        // A watermark's box covers the page: it is no target for a passing pointer.
+        hover: !l.rotated && !l.watermarkMark && !l.transparent,
+      })),
+      ...images.map((im) => ({ key: `i${im.objectIndex}`, indices: [im.objectIndex], bounds: im.bounds, hover: false })),
+    ],
+    [paragraphs, fileEquations, loose, images],
+  );
+  const [hover, setHover] = useState<string | null>(null);
+  const [objDrag, setObjDrag] = useState<ObjDrag | null>(null);
+  const moveTarget = !canMove
+    ? null
+    : (objDrag?.target ?? movables.find((m) => (pickedImage != null ? m.key === `i${pickedImage}` : m.hover && m.key === hover)) ?? null);
+  const snapOf = (d: ObjDrag) => {
+    const by = deltaToUnrotated(d.dx, d.dy, rotation);
+    const others: SnapTarget[] = [
+      ...movables.filter((m) => m.key !== d.target.key && (m.hover || m.key.startsWith("i"))),
+      ...edits.blocks.map((b) => ({ bounds: estimateBlockBox(b), baseline: b.baseline })),
+    ];
+    return snapMove(d.target, others, by.dx / scale, by.dy / scale, SNAP_PX / scale, { straight: d.straight, free: d.free });
+  };
+  const snap = objDrag ? snapOf(objDrag) : null;
   // Form fields are filled in with the Pointer, in either mode.
   const fillable = !p.locked && !p.editing && (editMode ? p.tool === "select" : p.readTool === "pointer");
   const showParas = editMode && (p.tool === "select" || p.pickTarget);
@@ -264,6 +305,25 @@ export const PageSurface = memo(function PageSurface(p: Props) {
         if (!interactive || p.editing) return;
         actions.clickEmpty(page.id, toPage(e));
       }}
+      onPointerMove={
+        canMove && !objDrag
+          ? (e) => {
+              const pt = toPage(e);
+              // The handle sits left of the box: the way to it is part of the target.
+              const reach = (HANDLE_PX + 4) / scale;
+              const hit = movables.find(
+                (m) =>
+                  m.hover &&
+                  pt.x >= m.bounds.x - reach &&
+                  pt.x <= m.bounds.x + m.bounds.width &&
+                  pt.y >= m.bounds.y &&
+                  pt.y <= m.bounds.y + Math.max(m.bounds.height, reach),
+              );
+              if ((hit?.key ?? null) !== hover) setHover(hit?.key ?? null);
+            }
+          : undefined
+      }
+      onPointerLeave={() => setHover(null)}
     >
       {imageUrl ? (
         <img className={PAGE_IMAGE} src={imageUrl} alt={`Page ${p.number}`} draggable={false} />
@@ -510,6 +570,94 @@ export const PageSurface = memo(function PageSurface(p: Props) {
           );
         })}
 
+      {moveTarget && (
+        <>
+          <button
+            type="button"
+            className={`move-handle absolute z-[6] grid place-items-center rounded bg-accent text-white pointer-events-auto touch-none ${
+              objDrag ? "cursor-grabbing" : "cursor-grab"
+            }`}
+            style={{
+              width: HANDLE_PX,
+              height: HANDLE_PX,
+              left: Math.max(0, (moveTarget.bounds.x + (snap?.dx ?? 0)) * scale - HANDLE_PX - 2),
+              top: (moveTarget.bounds.y + (snap?.dy ?? 0)) * scale,
+            }}
+            aria-label="Move"
+            data-tip="Drag to move (Shift: straight, Alt: no snapping)"
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              e.stopPropagation();
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              setObjDrag({ target: moveTarget, x0: e.clientX, y0: e.clientY, dx: 0, dy: 0, straight: e.shiftKey, free: e.altKey });
+            }}
+            onPointerMove={(e) =>
+              objDrag && setObjDrag({ ...objDrag, dx: e.clientX - objDrag.x0, dy: e.clientY - objDrag.y0, straight: e.shiftKey, free: e.altKey })
+            }
+            onPointerUp={(e) => {
+              if (!objDrag) return;
+              const to = snapOf({ ...objDrag, straight: e.shiftKey, free: e.altKey });
+              setObjDrag(null);
+              // Less than half a point is a click on the handle, not a move.
+              if (Math.hypot(to.dx, to.dy) >= 0.5) actions.moveObjects(page.id, objDrag.target.indices, to.dx, to.dy);
+            }}
+            onPointerCancel={() => setObjDrag(null)}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Icon name="move" className="text-[12px]" />
+          </button>
+          {objDrag && snap && (
+            <>
+              <div
+                // What is being moved, as the page shows it now, at where it would land.
+                className="move-ghost absolute z-[5] ring-1 ring-accent opacity-80 pointer-events-none"
+                style={{
+                  left: px(moveTarget.bounds.x + snap.dx),
+                  top: px(moveTarget.bounds.y + snap.dy),
+                  width: px(moveTarget.bounds.width),
+                  height: px(moveTarget.bounds.height),
+                  ...(imageUrl && rotation === 0
+                    ? {
+                        backgroundImage: `url(${imageUrl})`,
+                        backgroundSize: `${cssW}px ${cssH}px`,
+                        backgroundPosition: `${-moveTarget.bounds.x * scale}px ${-moveTarget.bounds.y * scale}px`,
+                      }
+                    : {}),
+                }}
+              />
+              {snap.guides.map((g) => (
+                <div
+                  key={g.axis}
+                  className="move-guide absolute z-[5] bg-accent pointer-events-none"
+                  style={
+                    g.axis === "x"
+                      ? { left: px(g.at), top: px(g.from), width: 1, height: px(g.to - g.from) }
+                      : { top: px(g.at), left: px(g.from), height: 1, width: px(g.to - g.from) }
+                  }
+                />
+              ))}
+              {(["above", "below"] as const).map((side) => {
+                const gap = snap[side];
+                if (gap == null) return null;
+                const y = moveTarget.bounds.y + snap.dy;
+                return (
+                  <div
+                    key={side}
+                    className="move-gap absolute z-[6] px-1 rounded bg-accent text-white text-[10px] leading-4 whitespace-nowrap pointer-events-none"
+                    style={{
+                      left: px(moveTarget.bounds.x + snap.dx + moveTarget.bounds.width / 2),
+                      top: side === "above" ? (y - gap / 2) * scale - 8 : (y + moveTarget.bounds.height + gap / 2) * scale - 8,
+                    }}
+                  >
+                    {gap.toFixed(1)} pt
+                  </div>
+                );
+              })}
+            </>
+          )}
+        </>
+      )}
+
       {p.editing && (
         <InlineEditor
           editing={p.editing}
@@ -644,6 +792,29 @@ function InlineEditor(props: {
     </div>
   );
 }
+
+/** Something of the file that can be moved: the objects that draw it, and its box. */
+interface Movable extends SnapTarget {
+  key: string;
+  indices: number[];
+  /** Offered when the pointer is over it (a picture is offered when it is picked). */
+  hover: boolean;
+}
+
+/** A drag of the move handle: screen px from where it started, and the keys held. */
+interface ObjDrag {
+  target: Movable;
+  x0: number;
+  y0: number;
+  dx: number;
+  dy: number;
+  straight: boolean;
+  free: boolean;
+}
+
+/** Side of the move handle, and how near a drag snaps, in screen px. */
+const HANDLE_PX = 18;
+const SNAP_PX = 6;
 
 /** Extra room at the typing box's right for the caret, in screen px. */
 const CARET_ROOM = 2;

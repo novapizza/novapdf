@@ -211,7 +211,24 @@ pub struct PageEdits {
     /// Equations written in LaTeX, drawn as vector shapes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub equations: Vec<Equation>,
+    /// Objects of the page moved as they are: nothing is drawn again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_objects: Vec<ObjectMove>,
 }
+
+/// Top-level objects of the original page (the indices `removedObjects` uses) moved
+/// together, by a distance in display space. An object that is also removed is gone;
+/// one named by two moves is moved by the first.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectMove {
+    pub indices: Vec<u32>,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+/// Most groups of objects moved on one page.
+pub const MAX_MOVES_PER_PAGE: usize = 2000;
 
 /// An equation added in the app. The UI typesets the LaTeX (MathJax) into outlines;
 /// the worker draws them as path objects and keeps the LaTeX with them (a marked
@@ -327,6 +344,7 @@ impl PageEdits {
     /// Nothing but form fields is changed: the page can be drawn or copied as it is.
     pub fn page_is_unchanged(&self) -> bool {
         self.equations.is_empty()
+            && self.moved_objects.is_empty()
             && self.replaced_images.is_empty()
             && self.removed_objects.is_empty()
             && self.removed_annots.is_empty()
@@ -1253,6 +1271,14 @@ impl PageEdits {
             if !seen.insert(r.index) || self.removed_objects.contains(&r.index) {
                 return Err("A picture is replaced twice, or replaced and removed".into());
             }
+        }
+        if self.moved_objects.len() > MAX_MOVES_PER_PAGE
+            || self.moved_objects.iter().map(|m| m.indices.len()).sum::<usize>() > MAX_INDEX_LIST
+        {
+            return Err("Too many moved objects".into());
+        }
+        if self.moved_objects.iter().any(|m| !coord_ok(m.dx) || !coord_ok(m.dy)) {
+            return Err("A moved object has an invalid distance".into());
         }
         if self.fields.len() > MAX_FIELDS_PER_PAGE {
             return Err("Too many form fields on one page".into());

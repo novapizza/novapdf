@@ -543,6 +543,24 @@ impl<'a, 'l> Writer<'a, 'l> {
             self.replace_image(page, *obj, pic)?;
         }
 
+        // Objects moved as they are, in renders and in saves that fall back to PDFium
+        // (other saves move them in the content bytes, see `content.rs`). The clip an
+        // object is drawn under moves with it, so it is never cut off.
+        let mut moved = 0;
+        if remove_objects {
+            for m in page_moves(page, edits) {
+                let obj = page.object(m.index as i32);
+                if obj.is_null() {
+                    continue;
+                }
+                unsafe {
+                    b.FPDFPageObj_Transform(obj, 1.0, 0.0, 0.0, 1.0, m.dx as f64, m.dy as f64);
+                    b.FPDFPageObj_TransformClipPath(obj, 1.0, 0.0, 0.0, 1.0, m.dx as f64, m.dy as f64);
+                }
+                moved += 1;
+            }
+        }
+
         // Blocks are drawn before the objects they replace are removed: a block may
         // write with the font of one of them (`source_font`), which lives only as long
         // as some object uses it. Object indices refer to the original page, so every
@@ -580,7 +598,7 @@ impl<'a, 'l> Writer<'a, 'l> {
         // the page content need regenerating.
         annots::add(page, &inv, shown, &edits.annotations)?;
 
-        Ok(!objs.is_empty() || !edits.blocks.is_empty() || !replaced.is_empty() || !edits.equations.is_empty())
+        Ok(!objs.is_empty() || !edits.blocks.is_empty() || !replaced.is_empty() || !edits.equations.is_empty() || moved > 0)
     }
 
     /// Draws an equation: one filled path object per part (glyph or rule), each
@@ -1068,6 +1086,26 @@ fn fallback_warnings(pages: &HashSet<usize>) -> Vec<String> {
     vec![format!("NovaQuire rebuilt {what} {}. Check the layout.", list.join(", "))]
 }
 
+/// The objects `e` moves on `page` (a copy of the original page), each once and by a
+/// distance in page space: one that is also removed is left out, and the first move
+/// that names an object counts.
+fn page_moves(page: &Page, e: &PageEdits) -> Vec<content::Move> {
+    let Some(inv) = page.display_matrix().invert() else { return Vec::new() };
+    let count = page.object_count().max(0) as u32;
+    let mut seen: HashSet<u32> = e.removed_objects.iter().copied().collect();
+    let (x0, y0) = inv.apply(0.0, 0.0);
+    let mut out = Vec::new();
+    for m in &e.moved_objects {
+        let (x, y) = inv.apply(m.dx, m.dy);
+        let (dx, dy) = (x - x0, y - y0);
+        if dx == 0.0 && dy == 0.0 {
+            continue;
+        }
+        out.extend(m.indices.iter().filter(|&&i| i < count && seen.insert(i)).map(|&index| content::Move { index, dx, dy }));
+    }
+    out
+}
+
 /// The pictures replaced on `page` (a copy of the original page), for the save's
 /// pass over the content bytes: each new picture as image streams, and where it goes
 /// inside the old one's box.
@@ -1167,9 +1205,10 @@ fn build<'d>(
                 remove.sort_unstable();
                 remove.dedup();
                 let replace = if in_pdfium { Vec::new() } else { replacements(&page, e, pictures)? };
-                if !in_pdfium && (!remove.is_empty() || !replace.is_empty()) {
+                let moves = if in_pdfium { Vec::new() } else { page_moves(&page, e) };
+                if !in_pdfium && (!remove.is_empty() || !replace.is_empty() || !moves.is_empty()) {
                     // Describe the original objects before new ones are added.
-                    removals.push(content::PageRemoval { page: k, objects: content::describe_objects(&page), remove, replace });
+                    removals.push(content::PageRemoval { page: k, objects: content::describe_objects(&page), remove, replace, moves });
                 }
                 changed |= writer.apply_edits_with(&page, e, in_pdfium)?;
             }

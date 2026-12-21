@@ -30,6 +30,9 @@ pub struct ObjDesc {
     pub kind: ObjKind,
     /// Text objects: origin of the first glyph in page space (the matrix's e, f).
     pub origin: Option<(f32, f32)>,
+    /// Bounds in page space (left, bottom, right, top), to tell whether a moved
+    /// object stays inside the clip it is drawn under.
+    pub bounds: Option<[f32; 4]>,
 }
 
 // ---------- tokenizer ----------
@@ -300,6 +303,75 @@ struct Event {
     origin: Option<(f32, f32)>,
     /// Text render mode in effect (to restore after hiding a run).
     render_mode: i32,
+    /// The first operator of the object: where a path's construction starts.
+    first: usize,
+    /// The transformation in effect, and for text the text matrix (its translation
+    /// is only right while the origin is known), font size, horizontal scale and rise.
+    ctm: M,
+    tm: M,
+    font_size: f32,
+    h_scale: f32,
+    rise: f32,
+    /// The clip the object is drawn under.
+    clip: Clip,
+    /// A path that also sets the clip (`W`): it cannot be wrapped in `q … Q`.
+    clips: bool,
+}
+
+/// The clip in effect, as far as moving an object needs to know it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Clip {
+    None,
+    /// An upright rectangle in page space: (left, bottom, right, top).
+    Rect([f32; 4]),
+    /// Any other shape.
+    Complex,
+}
+
+impl Clip {
+    fn and(self, other: Clip) -> Clip {
+        match (self, other) {
+            (Clip::None, c) | (c, Clip::None) => c,
+            (Clip::Rect(a), Clip::Rect(b)) => Clip::Rect([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]),
+            _ => Clip::Complex,
+        }
+    }
+
+    /// Whether `bounds`, moved by (dx, dy), is still drawn whole under this clip.
+    fn holds(self, bounds: Option<[f32; 4]>, dx: f32, dy: f32) -> bool {
+        const SLACK: f32 = 0.5;
+        match (self, bounds) {
+            (Clip::None, _) => true,
+            (Clip::Rect(c), Some(b)) => {
+                b[0] + dx >= c[0] - SLACK && b[1] + dy >= c[1] - SLACK && b[2] + dx <= c[2] + SLACK && b[3] + dy <= c[3] + SLACK
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The graphics state `q` saves, as far as it is followed here.
+#[derive(Clone, Copy)]
+struct Gs {
+    ctm: M,
+    render_mode: i32,
+    font_size: f32,
+    h_scale: f32,
+    rise: f32,
+    clip: Clip,
+}
+
+/// `x y w h re` under `ctm` as an upright rectangle in page space; `None` when the
+/// transformation turns or skews it.
+fn upright_rect(n: &[f32], ctm: &M) -> Option<[f32; 4]> {
+    let upright = (ctm[1].abs() < 1e-6 && ctm[2].abs() < 1e-6) || (ctm[0].abs() < 1e-6 && ctm[3].abs() < 1e-6);
+    if n.len() != 4 || !upright {
+        return None;
+    }
+    let at = |x: f32, y: f32| (ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]);
+    let (x0, y0) = at(n[0], n[1]);
+    let (x1, y1) = at(n[0] + n[2], n[1] + n[3]);
+    Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
 }
 
 fn shows_text(op: &Op) -> bool {
@@ -313,13 +385,16 @@ fn shows_text(op: &Op) -> bool {
 
 fn interpret(ops: &[Op]) -> Vec<Event> {
     let mut events = Vec::new();
-    let mut ctm = IDENTITY;
-    let mut stack: Vec<(M, i32)> = Vec::new();
+    let mut gs = Gs { ctm: IDENTITY, render_mode: 0, font_size: 0.0, h_scale: 1.0, rise: 0.0, clip: Clip::None };
+    let mut stack: Vec<Gs> = Vec::new();
     let (mut tm, mut tlm) = (IDENTITY, IDENTITY);
     let mut leading = 0.0f32;
-    let mut render_mode = 0;
     let mut known = true;
-    let mut path_open = false;
+    // The path under construction: its first operator, the rectangle it is while it
+    // is one `re` and nothing else, and whether it becomes the clip (`W`).
+    let mut path: Option<usize> = None;
+    let mut path_rect: Option<[f32; 4]> = None;
+    let mut path_clips = false;
 
     for (k, op) in ops.iter().enumerate() {
         let n = nums(op);
@@ -327,15 +402,28 @@ fn interpret(ops: &[Op]) -> Vec<Event> {
             *tlm = mul(&[1.0, 0.0, 0.0, 1.0, tx, ty], tlm);
             *tm = *tlm;
         };
+        let event = |kind: EventKind, origin: Option<(f32, f32)>, first: usize, clips: bool, gs: &Gs, tm: &M| Event {
+            kind,
+            op: k,
+            origin,
+            render_mode: gs.render_mode,
+            first,
+            ctm: gs.ctm,
+            tm: *tm,
+            font_size: gs.font_size,
+            h_scale: gs.h_scale,
+            rise: gs.rise,
+            clip: gs.clip,
+            clips,
+        };
         match op.name.as_slice() {
-            b"q" => stack.push((ctm, render_mode)),
+            b"q" => stack.push(gs),
             b"Q" => {
-                if let Some((c, r)) = stack.pop() {
-                    ctm = c;
-                    render_mode = r;
+                if let Some(saved) = stack.pop() {
+                    gs = saved;
                 }
             }
-            b"cm" if n.len() == 6 => ctm = mul(&[n[0], n[1], n[2], n[3], n[4], n[5]], &ctm),
+            b"cm" if n.len() == 6 => gs.ctm = mul(&[n[0], n[1], n[2], n[3], n[4], n[5]], &gs.ctm),
             b"BT" => {
                 tm = IDENTITY;
                 tlm = IDENTITY;
@@ -360,33 +448,49 @@ fn interpret(ops: &[Op]) -> Vec<Event> {
                 known = true;
             }
             b"TL" if n.len() == 1 => leading = n[0],
-            b"Tr" if n.len() == 1 => render_mode = n[0] as i32,
+            b"Tr" if n.len() == 1 => gs.render_mode = n[0] as i32,
+            b"Tf" if n.len() == 1 => gs.font_size = n[0],
+            b"Tz" if n.len() == 1 => gs.h_scale = n[0] / 100.0,
+            b"Ts" if n.len() == 1 => gs.rise = n[0],
             b"Tj" | b"TJ" | b"'" | b"\"" => {
                 if op.name != b"Tj" && op.name != b"TJ" {
                     next_line(&mut tm, &mut tlm, 0.0, -leading);
                     known = true;
                 }
                 if shows_text(op) {
+                    // PDFium reports the first glyph's origin with the rise in it.
                     let origin = known.then(|| {
-                        let m = mul(&tm, &ctm);
+                        let m = mul(&[1.0, 0.0, 0.0, 1.0, 0.0, gs.rise], &mul(&tm, &gs.ctm));
                         (m[4], m[5])
                     });
-                    events.push(Event { kind: EventKind::Text, op: k, origin, render_mode });
+                    events.push(event(EventKind::Text, origin, k, false, &gs, &tm));
                 }
                 // The glyph advance is unknown here, so later runs on this line are too.
                 known = false;
             }
-            b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" => path_open = true,
-            b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
-                if path_open {
-                    events.push(Event { kind: EventKind::Path, op: k, origin: None, render_mode });
-                }
-                path_open = false;
+            b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" => {
+                let rect = if op.name == b"re" && path.is_none() { upright_rect(&n, &gs.ctm) } else { None };
+                // Closing a rectangle leaves it the rectangle it was.
+                path_rect = if op.name == b"h" && path_rect.is_some() { path_rect } else { rect };
+                path.get_or_insert(k);
             }
-            b"n" => path_open = false,
-            b"Do" => events.push(Event { kind: EventKind::XObject, op: k, origin: None, render_mode }),
-            b"BI" => events.push(Event { kind: EventKind::InlineImage, op: k, origin: None, render_mode }),
-            b"sh" => events.push(Event { kind: EventKind::Shading, op: k, origin: None, render_mode }),
+            b"W" | b"W*" => path_clips = path.is_some(),
+            b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" => {
+                if let Some(first) = path {
+                    if op.name != b"n" {
+                        events.push(event(EventKind::Path, None, first, path_clips, &gs, &tm));
+                    }
+                    if path_clips {
+                        gs.clip = gs.clip.and(path_rect.map_or(Clip::Complex, Clip::Rect));
+                    }
+                }
+                path = None;
+                path_rect = None;
+                path_clips = false;
+            }
+            b"Do" => events.push(event(EventKind::XObject, None, k, false, &gs, &tm)),
+            b"BI" => events.push(event(EventKind::InlineImage, None, k, false, &gs, &tm)),
+            b"sh" => events.push(event(EventKind::Shading, None, k, false, &gs, &tm)),
             _ => {}
         }
     }
@@ -436,13 +540,92 @@ fn pair(objects: &[ObjDesc], events: &[Event]) -> Result<Vec<usize>, String> {
 /// Removes the objects with the given indices (into `objects`, PDFium's top-level
 /// object list for this page) from the decoded page content.
 pub fn remove_objects(content: &[u8], objects: &[ObjDesc], remove: &[u32]) -> Result<Vec<u8>, String> {
-    rewrite_objects(content, objects, remove, &[])
+    rewrite_objects(content, objects, remove, &[], &[])
+}
+
+/// An object of the page moved by a distance in page space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Move {
+    /// Index of the object (into the page's `ObjDesc` list).
+    pub index: u32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+/// A number as content operators take it: plain decimals, never an exponent.
+fn num(v: f32) -> String {
+    let s = format!("{v:.5}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" { "0".into() } else { s.into() }
+}
+
+/// (dx, dy) in page space as a distance in the space `m` maps to the page; `None`
+/// when `m` flattens that space.
+fn into_space(m: &M, dx: f32, dy: f32) -> Option<(f32, f32)> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    (det.is_finite() && det.abs() > 1e-9).then(|| ((dx * m[3] - dy * m[2]) / det, (dy * m[0] - dx * m[1]) / det))
+}
+
+/// The operators that draw `event`'s object (`body`, as it will be written) moved by
+/// (dx, dy) in page space, with everything after them where it was.
+///
+/// Anything but text is wrapped in `q cm … Q`. Text cannot be: `q` is not allowed
+/// inside a text object, and the text matrix is often not known (a run that starts
+/// where the one before it ended). So a run is moved along its line by a `TJ`
+/// adjustment and across it by the text rise, and both are undone after it, which
+/// leaves the runs that follow exactly where they were.
+fn moved(ops: &[Op], event: &Event, content: &[u8], body: Option<&[u8]>, dx: f32, dy: f32) -> Result<(usize, usize, Vec<u8>), String> {
+    let unmovable = || "A moved object could not be moved in the page content.".to_string();
+    let op = &ops[event.op];
+    if event.kind != EventKind::Text {
+        if event.clips {
+            return Err(unmovable());
+        }
+        let (tx, ty) = into_space(&event.ctm, dx, dy).ok_or_else(unmovable)?;
+        let start = ops[event.first].start;
+        let mut v = format!("q 1 0 0 1 {} {} cm ", num(tx), num(ty)).into_bytes();
+        v.extend_from_slice(body.unwrap_or(&content[start..op.end]));
+        v.extend_from_slice(b" Q");
+        return Ok((start, op.end, v));
+    }
+    let scale = event.font_size * event.h_scale;
+    let (along, across) = into_space(&mul(&event.tm, &event.ctm), dx, dy).ok_or_else(unmovable)?;
+    if !scale.is_finite() || scale.abs() < 1e-6 {
+        return Err(unmovable());
+    }
+    let adjust = -along * 1000.0 / scale;
+    let span = |k: usize| op.operand_spans.get(k).map(|&(a, b)| &content[a..b]).ok_or_else(unmovable);
+    let mut v = Vec::new();
+    // ' and " move to the next line first; that must happen before the run is moved.
+    let show: Vec<u8> = match op.name.as_slice() {
+        b"'" => {
+            v.extend_from_slice(b"T* ");
+            [span(0)?, b" Tj"].concat()
+        }
+        b"\"" => {
+            v.extend_from_slice(&[span(0)?, b" Tw ", span(1)?, b" Tc T* "].concat());
+            [span(2)?, b" Tj"].concat()
+        }
+        _ => content[op.start..op.end].to_vec(),
+    };
+    v.extend(format!("[{}] TJ {} Ts ", num(adjust), num(event.rise + across)).into_bytes());
+    v.extend(show);
+    v.extend(format!(" [{}] TJ {} Ts", num(-adjust), num(event.rise)).into_bytes());
+    Ok((op.start, op.end, v))
 }
 
 /// Like `remove_objects`, and also swaps the operator that draws each picture in
-/// `replace` (its index, and the operators to draw instead). Every other byte stays.
-pub fn rewrite_objects(content: &[u8], objects: &[ObjDesc], remove: &[u32], replace: &[(u32, Vec<u8>)]) -> Result<Vec<u8>, String> {
-    if remove.is_empty() && replace.is_empty() {
+/// `replace` (its index, and the operators to draw instead), and moves the objects in
+/// `moves` (a removed one is gone; the first move of an object counts). Every other
+/// byte stays.
+pub fn rewrite_objects(
+    content: &[u8],
+    objects: &[ObjDesc],
+    remove: &[u32],
+    replace: &[(u32, Vec<u8>)],
+    moves: &[Move],
+) -> Result<Vec<u8>, String> {
+    if remove.is_empty() && replace.is_empty() && moves.is_empty() {
         return Ok(content.to_vec());
     }
     let ops = tokenize(content)?;
@@ -477,6 +660,22 @@ pub fn rewrite_objects(content: &[u8], objects: &[ObjDesc], remove: &[u32], repl
         }
         let op = &ops[event.op];
         edits.push((op.start, op.end, with.clone()));
+    }
+    let mut moved_events = std::collections::HashSet::new();
+    for m in moves {
+        let Some(&e) = map.get(m.index as usize) else { continue };
+        let event = &events[e];
+        let removed = remove.iter().any(|&r| map.get(r as usize) == Some(&e));
+        if removed || !moved_events.insert(e) || (m.dx == 0.0 && m.dy == 0.0) {
+            continue;
+        }
+        if !event.clip.holds(objects[m.index as usize].bounds, m.dx, m.dy) {
+            return Err("A moved object would leave the area it is drawn in.".into());
+        }
+        // A replaced picture is moved as the picture it now is.
+        let at = edits.iter().position(|ed| ed.0 == ops[event.op].start && ed.1 == ops[event.op].end);
+        let body = at.map(|i| edits.swap_remove(i).2);
+        edits.push(moved(&ops, event, content, body.as_deref(), m.dx, m.dy)?);
     }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0));
     let mut out = content.to_vec();
@@ -543,7 +742,7 @@ pub fn describe_objects(page: &super::pdf::Page) -> Vec<ObjDesc> {
             let origin = (kind == ObjKind::Text)
                 .then(|| super::pdf::obj_matrix(b, obj).map(|m| (m.e, m.f)))
                 .flatten();
-            ObjDesc { kind, origin }
+            ObjDesc { kind, origin, bounds: super::pdf::obj_bounds(b, obj) }
         })
         .collect()
 }
@@ -755,6 +954,7 @@ pub struct PageRemoval {
     pub objects: Vec<ObjDesc>,
     pub remove: Vec<u32>,
     pub replace: Vec<Replacement>,
+    pub moves: Vec<Move>,
 }
 
 /// A picture of the page drawn instead of another. The operator that drew the old one
@@ -857,7 +1057,7 @@ pub fn apply_removals(pdf: &[u8], removals: &[PageRemoval]) -> Result<Vec<u8>, R
             swaps.push((rep.index, format!("q {a} {b} {c} {d} {e} {f} cm /{name} Do Q").into_bytes()));
             names.push(name);
         }
-        match page_content(&doc, page_id).map(|c| rewrite_objects(&c, &r.objects, &r.remove, &swaps)) {
+        match page_content(&doc, page_id).map(|c| rewrite_objects(&c, &r.objects, &r.remove, &swaps, &r.moves)) {
             Some(Ok(new)) => rewritten.push((page_id, new, resources, xobjects, names, r)),
             _ => failed.push(r.page),
         }

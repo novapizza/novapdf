@@ -13,6 +13,7 @@ import {
   roomBelowBox,
   splitLink,
 } from "../lib/links";
+import { movedText, withMove } from "../lib/moves";
 import { loadPageText } from "../lib/pageText";
 import { type ZoomPref, zoomFor } from "../lib/prefs";
 import {
@@ -401,7 +402,7 @@ export function DocumentView(props: DocumentViewProps) {
     if (!page || (e.isNew && !e.paragraph)) return; // a new text box has no budget
     let alive = true;
     (async () => {
-      const text = await loadPageText(page.docId, page.pageIndex);
+      const text = movedText(await loadPageText(page.docId, page.pageIndex), page.edits);
       const d = e.draft;
       const step = d.size * d.lineHeight;
       if (e.paragraph) return e.paragraph.lineCount + roomBelow(e.paragraph, text, page.edits, step, d.size);
@@ -753,7 +754,7 @@ export function DocumentView(props: DocumentViewProps) {
       pick.dir === 1 ? [from, pick.para, to, target] : [to, target, from, pick.para];
     setPick(null);
     try {
-      const textB = await loadPageText(pageB.docId, pageB.pageIndex);
+      const textB = movedText(await loadPageText(pageB.docId, pageB.pageIndex), pageB.edits);
       openDraft(createLink(pageA, paraA, pageB, paraB, textB), true);
     } catch (e) {
       toastError("Couldn't link paragraphs", errorMessage(e));
@@ -1175,6 +1176,10 @@ export function DocumentView(props: DocumentViewProps) {
       const moved = { ...eq, x: round2(eq.x + dx), y: round2(eq.y + dy) };
       setPageEdits(pageId, { ...page.edits, equations: (page.edits.equations ?? []).map((q) => (q.id === eq.id ? moved : q)) });
     },
+    moveObjects(pageId: string, indices: number[], dx: number, dy: number) {
+      const page = pageById(pageId);
+      if (page) setPageEdits(pageId, withMove(page.edits, indices, dx, dy));
+    },
     moveBlock(pageId: string, b: TextBlock, dx: number, dy: number) {
       updateBlock(pageId, { ...b, x: round2(b.x + dx), baseline: round2(b.baseline + dy) });
     },
@@ -1293,6 +1298,7 @@ export function DocumentView(props: DocumentViewProps) {
       editBlock: (a, b) => handlers.current.editBlock(a, b),
       clickEmpty: (a, b) => handlers.current.clickEmpty(a, b),
       moveBlock: (a, b, c, d) => handlers.current.moveBlock(a, b, c, d),
+      moveObjects: (a, b, c, d) => handlers.current.moveObjects(a, b, c, d),
       changeDraft: (d) => handlers.current.changeDraft(d),
       finishEditing: (c) => handlers.current.finishEditing(c),
       fitDraft: () => handlers.current.fitDraft(),

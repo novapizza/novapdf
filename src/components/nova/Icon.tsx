@@ -4,7 +4,8 @@ import {
   ChevronRight, ChevronUp, CircleAlert, CircleCheck, Clock, Command, Copy, CornerDownLeft, Download, Ellipsis, Eraser,
   ExternalLink, Eye, EyeOff, File, FileInput, FilePlus, FileText, FileX, Folder, FolderOpen, Hand, Highlighter, ImageUp, Info, Italic,
   Keyboard, ListChevronsUpDown, Minimize2, Printer, ListIndentIncrease, TextWrap, UnfoldHorizontal, LayoutGrid, Link, ListClock, ListTree, ListX, LoaderCircle, Lock, Merge, MessageSquare, MessageSquareText, Minus,
-  MousePointer2, MoveHorizontal, Palette, PanelLeft, PenLine, Pipette, Plus, Redo2, RotateCcw, RotateCcwSquare,
+  MousePointer2,
+  Move, MoveHorizontal, Palette, PanelLeft, PenLine, Pipette, Plus, Redo2, RotateCcw, RotateCcwSquare,
   RotateCwSquare, Save, Search, Settings, ShieldCheck, Sigma, SlidersHorizontal, SquareDashed, SquarePen, Stamp, Sun,
   TextCursor, TextSelect, Trash2, TriangleAlert, Type, Undo2, Unlink, Upload, X, ZoomIn, ZoomOut,
 } from "lucide-react";
@@ -83,6 +84,7 @@ const ICONS = {
   comment: MessageSquareText,
   draw: PenLine,
   select: MousePointer2,
+  move: Move,
   text_box: Type,
   text_cursor: TextCursor,
   read: BookOpen,

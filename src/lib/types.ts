@@ -105,6 +105,16 @@ export interface PageEdits {
   replacedImages?: ImageReplace[];
   /** Equations added in the app (LaTeX, typeset into outlines). */
   equations?: Equation[];
+  /** Objects of the page moved as they are (see `lib/moves.ts`). */
+  movedObjects?: ObjectMove[];
+}
+
+/** Objects of the original page (the indices `removedObjects` uses) moved together
+ *  by a distance in display space. Nothing is drawn again. */
+export interface ObjectMove {
+  indices: number[];
+  dx: number;
+  dy: number;
 }
 
 /** An equation added in the app (mirrors `Equation` in protocol.rs; see
@@ -464,7 +474,8 @@ export function editsAreEmpty(e: PageEdits): boolean {
     !e.annotations?.length &&
     !e.fields?.length &&
     !e.replacedImages?.length &&
-    !e.equations?.length
+    !e.equations?.length &&
+    !e.movedObjects?.length
   );
 }
 
@@ -486,6 +497,7 @@ export function viewEdits(e: PageEdits): PageEdits {
     blocks: e.blocks,
     ...(e.replacedImages?.length ? { replacedImages: e.replacedImages } : {}),
     ...(e.equations?.length ? { equations: e.equations } : {}),
+    ...(e.movedObjects?.length ? { movedObjects: e.movedObjects } : {}),
   };
 }
 

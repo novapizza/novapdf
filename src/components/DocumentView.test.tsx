@@ -1202,6 +1202,111 @@ describe("DocumentView: editing text", () => {
     expect(edits(0).blocks).toEqual([]);
   });
 
+  it("moves a paragraph of the file by its handle, and edits it where it now is", async () => {
+    const { edits } = setup();
+    await paraOverlay(1);
+    const scale = parseFloat(surface(1).style.width) / 612;
+    const at = (x: number, y: number) => ({ clientX: x * scale, clientY: y * scale });
+    const handle = () => surface(1).querySelector<HTMLElement>(".move-handle");
+    // Pointer positions are whole screen pixels, so distances are near, not exact.
+    const near = (n: number) => expect.closeTo(n, 1);
+    // No handle until the pointer is on the paragraph; none over empty page.
+    expect(handle()).toBeNull();
+    fireEvent.pointerMove(surface(1), at(100, 300));
+    expect(handle()).toBeNull();
+    fireEvent.pointerMove(surface(1), at(100, 700));
+    expect(handle()).not.toBeNull();
+
+    // A press without a drag moves nothing.
+    fireEvent.pointerDown(handle()!, { button: 0, ...at(60, 695), pointerId: 1 });
+    fireEvent.pointerUp(handle()!, { pointerId: 1 });
+    expect(edits(0).movedObjects).toBeUndefined();
+    // Other buttons do not start a drag.
+    fireEvent.pointerDown(handle()!, { button: 2, ...at(60, 695), pointerId: 1 });
+    fireEvent.pointerMove(handle()!, { ...at(90, 655), pointerId: 1 });
+    expect(surface(1).querySelector(".move-ghost")).toBeNull();
+    // That pointer went off the paragraph, and the handle with it.
+    expect(handle()).toBeNull();
+    fireEvent.pointerMove(surface(1), at(100, 700));
+
+    // 30 pt right and 40 pt up: the objects move, nothing is removed or redrawn.
+    fireEvent.pointerDown(handle()!, { button: 0, ...at(60, 695), pointerId: 1 });
+    fireEvent.pointerMove(handle()!, { ...at(90, 655), pointerId: 1 });
+    expect(surface(1).querySelector(".move-ghost")).not.toBeNull();
+    fireEvent.pointerUp(handle()!, { pointerId: 1 });
+    expect(surface(1).querySelector(".move-ghost")).toBeNull();
+    expect(edits(0)).toMatchObject({ movedObjects: [{ indices: [10, 11], dx: near(30), dy: near(-40) }], removedObjects: [], blocks: [] });
+    // The page is rendered with the move.
+    await waitFor(() =>
+      expect(tauriMock.calls("render_page").some((c) => (c.args as { edits: PageEdits | null }).edits?.movedObjects?.length === 1)).toBe(true),
+    );
+
+    // Shift keeps the drag straight; a cancelled drag moves nothing.
+    fireEvent.pointerDown(handle()!, { button: 0, ...at(90, 655), pointerId: 1 });
+    fireEvent.pointerMove(handle()!, { ...at(110, 660), pointerId: 1, shiftKey: true });
+    fireEvent.pointerUp(handle()!, { pointerId: 1, shiftKey: true });
+    expect(edits(0).movedObjects).toEqual([{ indices: [10, 11], dx: near(50), dy: near(-40) }]);
+    fireEvent.pointerDown(handle()!, { button: 0, ...at(110, 655), pointerId: 1 });
+    fireEvent.pointerMove(handle()!, { ...at(300, 300), pointerId: 1 });
+    fireEvent.pointerCancel(handle()!, { pointerId: 1 });
+    fireEvent.pointerUp(handle()!, { pointerId: 1 });
+    expect(edits(0).movedObjects).toEqual([{ indices: [10, 11], dx: near(50), dy: near(-40) }]);
+
+    // The overlay is where the paragraph now is, and an edit starts from there.
+    const ov = await paraOverlay(1);
+    expect(parseFloat(ov.style.left)).toBeCloseTo(122 * scale, 0);
+    fireEvent.click(ov);
+    await userEvent.type(editor(), "!");
+    fireEvent.blur(editor());
+    expect(edits(0).blocks[0]).toMatchObject({ x: near(122), baseline: near(660) });
+    expect(edits(0).removedObjects).toEqual([10, 11]);
+    // The pointer leaving the page takes the handle away.
+    fireEvent.pointerLeave(surface(1));
+    expect(handle()).toBeNull();
+  });
+
+  it("a moved paragraph snaps to its neighbours, with guides and the room around it", async () => {
+    const text = [
+      pageText({
+        paragraphs: [
+          paragraph(1, { objectIndices: [1], bounds: { x: 72, y: 100, width: 200, height: 12 }, firstBaseline: 110 }),
+          paragraph(2, { objectIndices: [2], bounds: { x: 150, y: 300, width: 200, height: 12 }, firstBaseline: 310 }),
+          paragraph(3, { objectIndices: [3], bounds: { x: 150, y: 500, width: 200, height: 12 }, firstBaseline: 510 }),
+        ],
+        images: [{ objectIndex: 7, bounds: { x: 400, y: 600, width: 100, height: 50 }, rotated: false }],
+      }),
+    ];
+    const { edits } = setup({ text, pages: 1 });
+    await paraOverlay(1);
+    const scale = parseFloat(surface(1).style.width) / 612;
+    const at = (x: number, y: number) => ({ clientX: x * scale, clientY: y * scale });
+    const handle = () => surface(1).querySelector<HTMLElement>(".move-handle")!;
+    fireEvent.pointerMove(surface(1), at(200, 305));
+    // Dragged 76 pt left and 100 up: 2 pt short of the first paragraph's left edge.
+    fireEvent.pointerDown(handle(), { button: 0, ...at(140, 305), pointerId: 1 });
+    fireEvent.pointerMove(handle(), { ...at(64, 205), pointerId: 1 });
+    expect(surface(1).querySelectorAll(".move-guide")).toHaveLength(1);
+    const gaps = [...surface(1).querySelectorAll(".move-gap")].map((g) => g.textContent);
+    expect(gaps).toEqual(["88.0 pt", "288.0 pt"]);
+    // Alt lets go of the edge.
+    fireEvent.pointerMove(handle(), { ...at(64, 205), pointerId: 1, altKey: true });
+    expect(surface(1).querySelectorAll(".move-guide")).toHaveLength(0);
+    fireEvent.pointerMove(handle(), { ...at(64, 205), pointerId: 1 });
+    fireEvent.pointerUp(handle(), { pointerId: 1 });
+    expect(edits(0).movedObjects).toEqual([{ indices: [2], dx: -78, dy: expect.closeTo(-100, 1) }]);
+
+    // A picture gets its handle when it is picked, and moves the same way.
+    fireEvent.pointerLeave(surface(1));
+    const capture = surface(1).querySelector<HTMLElement>(".annot-capture")!;
+    fireEvent.pointerDown(capture, { button: 0, ...at(450, 620), pointerId: 1 });
+    fireEvent.pointerUp(capture, { ...at(450, 620), pointerId: 1 });
+    await waitFor(() => expect(surface(1).querySelector(".ov-image")).not.toBeNull());
+    fireEvent.pointerDown(handle(), { button: 0, ...at(390, 600), pointerId: 1 });
+    fireEvent.pointerMove(handle(), { ...at(390, 640), pointerId: 1, altKey: true });
+    fireEvent.pointerUp(handle(), { pointerId: 1, altKey: true });
+    expect(edits(0).movedObjects).toContainEqual({ indices: [7], dx: 0, dy: expect.closeTo(40, 1) });
+  });
+
   it("Delete key removes the selected block; Escape clears the selection and keeps the tool", async () => {
     const { edits, tool } = setup();
     fireEvent.click(await paraOverlay(1));
