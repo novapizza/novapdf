@@ -1,15 +1,16 @@
 mod commands;
-pub mod geometry;
 mod home;
 mod host;
 mod interface_size;
 mod menu;
 mod recent;
-pub mod protocol;
 pub mod sandbox;
 pub mod shared;
 mod update;
 pub mod worker;
+
+// The engine's request types and geometry, as the host and its tests use them.
+pub use novapdf_engine::{geometry, protocol};
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

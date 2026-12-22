@@ -5,13 +5,13 @@ from real files, to the code that parses them in the worker:
 
 | Target | What it runs | Looks for |
 |---|---|---|
-| `docx_check` | `worker::docx::check`: the pre-check of the zip directory, content types and picture sizes (our code) | any panic |
-| `docx_convert` | `worker::docx::convert`: the pre-check, then docxide-pdf | crashes, hangs and memory blow-ups (a panic is caught in the worker, but these are not) |
+| `docx_check` | `novapdf_engine::docx::check`: the pre-check of the zip directory, content types and picture sizes (our code) | any panic |
+| `docx_convert` | `novapdf_engine::docx::convert`: the pre-check, then docxide-pdf | crashes, hangs and memory blow-ups (a panic is caught in the worker, but these are not) |
 
-The fuzz crate compiles the app's own `src/protocol.rs` and `src/worker/docx.rs` by
-path (`src/lib.rs`), not the app crate: the app and pdfium-render also build as DLLs,
-which do not link under the fuzzer's instrumentation. Keep its `[dependencies]` in step
-with the app's when those files gain one.
+The fuzz crate compiles the engine's own `crates/engine/src/protocol.rs` and
+`crates/engine/src/docx.rs` by path (`src/lib.rs`), not the crates: the app and
+pdfium-render also build as DLLs, which do not link under the fuzzer's instrumentation.
+Keep its `[dependencies]` in step with the engine's when those files gain one.
 
 ## Setup (once)
 

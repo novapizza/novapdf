@@ -16,11 +16,6 @@ fn empty_documents_stay_owned() {
     assert!(matches!(d, DocBytes::Owned(_)));
 }
 
-#[test]
-fn owned_backing_exposes_its_bytes() {
-    assert_eq!(Backing::Owned(vec![1, 2, 3]).bytes(), &[1, 2, 3]);
-}
-
 #[cfg(windows)]
 #[test]
 fn a_shared_section_maps_back_to_the_same_bytes() {
@@ -37,7 +32,7 @@ fn a_shared_section_maps_back_to_the_same_bytes() {
 
     // The view keeps the section alive after the host drops its handle.
     drop(section);
-    let backing = Backing::Mapped(view);
+    let backing = novapdf_engine::Backing::Borrowed(Box::new(view));
     assert_eq!(backing.bytes()[..5], bytes[..5]);
 }
 

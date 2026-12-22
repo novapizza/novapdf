@@ -58,7 +58,7 @@ The lossless pass:
   normal save is written instead, with a warning.
 * Encrypted saves (from password-protected files) get every step except object streams:
   lopdf's encryption writes classic objects.
-* Code: `worker/compress.rs` (with `content::xobject_draws` for the walk), the `compress`
+* Code: `crates/engine/src/compress.rs` (with `content::xobject_draws` for the walk), the `compress`
   field of `Request::Save`, `CompressDialog.tsx`, and `lib/fileSize.ts` for the message.
 
 ### UI
@@ -72,7 +72,7 @@ The lossless pass:
 
 ### Later
 
-* **Font subsetting: done** (`worker/subset.rs`, on every save, not only compressed
+* **Font subsetting: done** (`crates/engine/src/subset.rs`, on every save, not only compressed
   ones). PDFium writes the font as a CIDFont whose CIDs are glyph ids; the subset keeps
   the CIDs and adds a `/CIDToGIDMap` to the new glyph ids, so no text is rewritten. One
   line of Arial text: 590 KB → 37 KB. What is left of that is mostly `/W` and
@@ -85,7 +85,7 @@ The lossless pass:
 * Unit tests (`worker/compress/tests.rs`): each level on lopdf-built files; a picture drawn
   at two sizes; skipped formats are byte-for-byte unchanged; identical streams merged;
   `/Thumb` and `/PieceInfo` removed; bounds.
-* `tests/pipeline.rs`: a compressed save opens in PDFium and renders.
+* `crates/engine/tests/pipeline.rs`: a compressed save opens in PDFium and renders.
 * `tests/worker_process.rs`: compressed saves through the worker, plain and encrypted.
 * UI tests for the dialog and the size message; `e2e/compress.spec.ts` compresses
   `photo.pdf` (a 300 ppi picture) and opens the result in a second instance.

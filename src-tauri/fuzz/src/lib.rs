@@ -4,8 +4,8 @@
 //! the dependencies they use; nothing is copied.
 #![allow(dead_code)]
 
-#[path = "../../src/protocol.rs"]
+#[path = "../../../crates/engine/src/protocol.rs"]
 pub mod protocol;
 
-#[path = "../../src/worker/docx.rs"]
+#[path = "../../../crates/engine/src/docx.rs"]
 pub mod docx;

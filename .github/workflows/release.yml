@@ -42,7 +42,7 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: '. -> src-tauri/target'
 
       # npm ci runs the postinstall hook which calls scripts/fetch-pdfium.mjs
       - name: Install frontend dependencies
@@ -136,7 +136,7 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: '. -> src-tauri/target'
 
       # npm ci runs the postinstall hook which calls scripts/fetch-pdfium.mjs
       - name: Install frontend dependencies

@@ -2674,26 +2674,39 @@ dependencies = [
 name = "novapdf"
 version = "0.9.0"
 dependencies = [
- "docxide-pdf",
- "fontdb",
  "getrandom 0.4.3",
  "image",
  "libc",
  "lopdf",
+ "novapdf-engine",
  "objc2-app-kit",
- "pdfium-render",
- "roxmltree 0.21.2",
  "serde",
  "serde_json",
- "subsetter",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
- "ttf-parser",
  "windows-sys 0.59.0",
+ "zip",
+]
+
+[[package]]
+name = "novapdf-engine"
+version = "0.9.0"
+dependencies = [
+ "docxide-pdf",
+ "fontdb",
+ "image",
+ "lopdf",
+ "pdfium-render",
+ "roxmltree 0.21.2",
+ "serde",
+ "serde_json",
+ "subsetter",
+ "tokio",
+ "ttf-parser",
  "zip",
 ]
 

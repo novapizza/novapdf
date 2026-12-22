@@ -4,7 +4,7 @@ use super::*;
 use lopdf::dictionary;
 
 /// Tuffy (public domain), standing in for an installed font.
-const FONT: &[u8] = include_bytes!("../../../tests/fonts/Tuffy.ttf");
+const FONT: &[u8] = include_bytes!("../../tests/fonts/Tuffy.ttf");
 
 /// A PDF laid out the way PDFium writes a font loaded with `FPDFText_LoadFont`: a
 /// Type0 font with Identity-H over a CIDFontType2 with the whole file in /FontFile2.

@@ -696,8 +696,8 @@ async fn load_picture(state: &AppState, path: &Path) -> Result<u32, String> {
     }
     let file = std::fs::File::open(path).map_err(read_err)?;
     let bytes = read_capped(file, MAX_IMAGE_BYTES, meta.len() as usize).map_err(read_err)?.ok_or_else(too_big)?;
-    if crate::worker::image::sniff(&bytes).is_none() {
-        return Err(crate::worker::image::NOT_A_PICTURE.into());
+    if novapdf_engine::image::sniff(&bytes).is_none() {
+        return Err(novapdf_engine::image::NOT_A_PICTURE.into());
     }
     let id = state.pool.add_image(bytes)?;
     if let Err(e) = state.pool.check_image(id).await {
@@ -1422,7 +1422,7 @@ pub async fn list_fonts() -> Result<Vec<String>, String> {
     if let Some(f) = FONTS.get() {
         return Ok(f.clone());
     }
-    let list = tokio::task::spawn_blocking(crate::worker::fonts::list_families)
+    let list = tokio::task::spawn_blocking(novapdf_engine::fonts::list_families)
         .await
         .map_err(|e| e.to_string())?;
     Ok(FONTS.get_or_init(|| list).clone())

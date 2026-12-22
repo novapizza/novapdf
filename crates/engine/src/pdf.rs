@@ -15,7 +15,7 @@ use pdfium_render::prelude::{
 };
 
 use crate::geometry::Matrix;
-use crate::shared::Backing;
+use crate::Backing;
 
 // Constants from the PDFium headers (not re-exported by pdfium-render).
 pub const FPDF_ANNOT: c_int = 0x01;

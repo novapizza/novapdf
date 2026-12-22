@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["src-tauri", "crates/engine"]
+# Its own workspace (cargo-fuzz, nightly); see src-tauri/fuzz/README.md.
+exclude = ["src-tauri/fuzz"]
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
+
+# Dev builds: our own crates at opt-level 1 and every dependency at 3. Page
+# renders encode PNGs in our code, which ran about 30x slower unoptimised (a
+# 2400px page took 528 ms instead of 22 ms), so opening a file felt slow in
+# `tauri dev`. Unoptimised image decoding also made a Word conversion take 60 s
+# in `tauri dev` (1 s in release), past its 30 s timeout. Costs one full rebuild
+# and slightly slower incremental builds.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

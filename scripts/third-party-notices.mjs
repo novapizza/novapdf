@@ -59,7 +59,8 @@ function rustPackages() {
       if (dep.dep_kinds.some((k) => k.kind === null)) stack.push(dep.pkg);
     }
   }
-  seen.delete(meta.resolve.root);
+  // Our own crates (the app and the engine it uses) are not third-party.
+  for (const id of meta.workspace_members) seen.delete(id);
   return [...seen].map((id) => {
     const p = pkgs.get(id);
     const dir = dirname(p.manifest_path);

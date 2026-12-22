@@ -5,22 +5,23 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use novapdf_lib::protocol::{
+use novapdf_engine::protocol::{
     Align, AnnotChange, AnnotShape, CompressLevel, FieldEdit, FieldInfo, FontSpec, ImageFormat, NewAnnot,
     Equation, ImageReplace, InlineMath, InlineSize, ObjectMove, Origin, OutputPage, PageText, Paragraph, PageEdits, Point, Rect, SourceFont, TextBlock, Watermark,
 };
-use novapdf_lib::shared::Backing;
-use novapdf_lib::worker::annots;
-use novapdf_lib::worker::compress;
-use novapdf_lib::worker::encrypt;
-use novapdf_lib::worker::forms;
-use novapdf_lib::worker::edit::{self, Writer};
-use novapdf_lib::worker::extract;
-use novapdf_lib::worker::fonts::Fonts;
-use novapdf_lib::worker::image::{Pictures, Store};
-use novapdf_lib::worker::outline;
-use novapdf_lib::worker::pdf::{Doc, Lib};
-use novapdf_lib::worker::subset;
+use novapdf_engine::protocol::{Request, Response};
+use novapdf_engine::{Backing, Engine};
+use novapdf_engine::annots;
+use novapdf_engine::compress;
+use novapdf_engine::encrypt;
+use novapdf_engine::forms;
+use novapdf_engine::edit::{self, Writer};
+use novapdf_engine::extract;
+use novapdf_engine::fonts::Fonts;
+use novapdf_engine::image::{Pictures, Store};
+use novapdf_engine::outline;
+use novapdf_engine::pdf::{Doc, Lib};
+use novapdf_engine::subset;
 
 fn helvetica() -> FontSpec {
     FontSpec { family: "Helvetica".into(), bold: false, italic: false }
@@ -66,7 +67,7 @@ fn ink_box(png: &[u8]) -> (u32, u32, u32, u32, u32, u32) {
 
 #[test]
 fn full_pipeline() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("pdfium");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/pdfium");
     let lib = Lib::load(Some(&dir)).expect("PDFium must be installed: npm run setup:pdfium");
     let mut fonts = Fonts::new();
 
@@ -170,9 +171,9 @@ fn full_pipeline() {
         OutputPage { doc_id: 1, page_index: 0, rotation: 90, edits: Some(edits) },
     ];
     let saved = edit::save(&lib, &docs, &out_pages, None, true, &mut fonts, &Default::default()).unwrap().bytes;
-    std::fs::create_dir_all(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")).ok();
+    std::fs::create_dir_all(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/target")).ok();
     std::fs::write(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/pipeline-output.pdf"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/target/pipeline-output.pdf"),
         &saved,
     )
     .unwrap();
@@ -195,7 +196,7 @@ fn full_pipeline() {
     assert!(!all_text.contains("CONFIDENTIAL"), "watermark still present: {all_text}");
     assert!(all_text.contains("Second paragraph"));
     let preview = edit::render(&lib, &out, 1, 900, ImageFormat::Png, 0, None, None, &mut fonts, &Default::default()).unwrap();
-    std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/pipeline-page2.png"), &preview).unwrap();
+    std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/target/pipeline-page2.png"), &preview).unwrap();
 
     // ---- 6. Rendering an edited page with a new watermark through the scratch path.
     let wm = Watermark {
@@ -621,7 +622,7 @@ fn full_pipeline() {
     assert_eq!((with_ap.ink.as_ref().unwrap().width, with_ap.ink.as_ref().unwrap().opacity), (4.0, 0.5));
     assert_eq!(plain.ink.as_ref().unwrap().width, 1.0, "no /Border: 1 pt");
     assert!(huge.ink.is_none(), "past the point cap no strokes are listed");
-    let centre = |a: &novapdf_lib::protocol::AnnotInfo| {
+    let centre = |a: &novapdf_engine::protocol::AnnotInfo| {
         let s = &a.ink.as_ref().unwrap().strokes[0];
         ((s[0].x + s[s.len() - 1].x) / 2.0, (s[0].y + s[s.len() - 1].y) / 2.0)
     };
@@ -1095,6 +1096,130 @@ not really".to_vec();
     // ---- 36. A table row Word wrote as one text object: cut at its column borders
     // into a paragraph per cell, and one cell edited with the others kept.
     row_object_section(&lib, &mut fonts);
+
+    // ---- 37. The engine as the worker runs it: each request through
+    // `Engine::respond`, as JSON, with its errors.
+    engine_section(&lib, &source_bytes);
+}
+
+/// Sends one request to the engine, as the worker does: `Ok` with the result and
+/// bytes, or `Err` with the message.
+fn ask(engine: &mut Engine, req: serde_json::Value, payload: Vec<u8>) -> Result<(serde_json::Value, Vec<u8>), String> {
+    let req: Request = serde_json::from_value(req).unwrap();
+    match engine.respond(req, payload) {
+        (Response::Ok { result }, bytes) => Ok((result, bytes)),
+        (Response::Err { message }, _) => Err(message),
+    }
+}
+
+fn engine_section(lib: &Lib, source: &[u8]) {
+    use serde_json::json;
+    let mut engine = Engine::new(lib);
+
+    // Open: one entry per page, in display space. Section 1's second page is drawn to
+    // read upright as shown, so its /Rotate is its frame and nothing is left to turn.
+    let (pages, _) = ask(&mut engine, json!({ "op": "open", "docId": 1, "turns": true }), source.to_vec()).unwrap();
+    let pages = pages.as_array().unwrap();
+    assert_eq!(pages.len(), 2);
+    assert_eq!((pages[1]["width"].as_f64(), pages[1]["height"].as_f64()), (Some(792.0), Some(612.0)));
+    assert!(pages[1].get("rotation").is_none());
+    // A page whose upright text a /Rotate turns starts turned, with `turns` only.
+    let turned = {
+        let doc = Doc::new_empty(lib).unwrap();
+        let page = doc.new_page(612.0, 792.0).unwrap();
+        let mut fonts = Fonts::new();
+        let edits = PageEdits { blocks: vec![block("t", 72.0, 100.0, None, "Upright text")], ..Default::default() };
+        Writer::new(&doc, &mut fonts).apply_edits(&page, &edits).unwrap();
+        page.generate_content().unwrap();
+        page.set_rotation(1);
+        drop(page);
+        doc.save().unwrap()
+    };
+    let (pages, _) = ask(&mut engine, json!({ "op": "open", "docId": 5, "turns": true }), turned.clone()).unwrap();
+    assert_eq!(pages[0]["rotation"], 90);
+    // Its size is in display space: unturned.
+    assert_eq!((pages[0]["width"].as_f64(), pages[0]["height"].as_f64()), (Some(612.0), Some(792.0)));
+    let (pages, _) = ask(&mut engine, json!({ "op": "open", "docId": 2 }), turned).unwrap();
+    assert!(pages[0].get("rotation").is_none());
+    let (_, _) = ask(&mut engine, json!({ "op": "open", "docId": 2 }), source.to_vec()).unwrap();
+    assert_eq!(ask(&mut engine, json!({ "op": "open", "docId": 3 }), b"not a pdf".to_vec()).unwrap_err(), "This file is not a valid PDF or is damaged.");
+    assert!(ask(&mut engine, json!({ "op": "open", "docId": 3, "password": "x".repeat(10_000) }), source.to_vec()).is_err());
+    // Shared memory is the worker's to map; the engine alone refuses it.
+    assert!(ask(&mut engine, json!({ "op": "openShared", "docId": 3, "handle": 1, "len": 10 }), Vec::new()).is_err());
+
+    // Reading requests.
+    let (_, png) = ask(&mut engine, json!({ "op": "render", "docId": 1, "pageIndex": 0, "width": 300, "format": "png", "edits": null, "watermark": null }), Vec::new()).unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    let (text, _) = ask(&mut engine, json!({ "op": "extract", "docId": 1, "pageIndex": 0 }), Vec::new()).unwrap();
+    assert!(text["paragraphs"][0]["text"].as_str().unwrap().starts_with("The quick brown fox"));
+    let (marks, _) = ask(&mut engine, json!({ "op": "findWatermarks", "docId": 1, "text": "CONFIDENTIAL", "first": 0, "count": 2 }), Vec::new()).unwrap();
+    assert!(marks["markedObjects"].as_u64().unwrap() + marks["matchingText"].as_u64().unwrap() >= 1);
+    for op in ["annotations", "fields"] {
+        assert!(ask(&mut engine, json!({ "op": op, "docId": 1, "first": 0, "count": 2 }), Vec::new()).is_ok(), "{op}");
+    }
+    assert!(ask(&mut engine, json!({ "op": "textChars", "docId": 1, "pageIndex": 0 }), Vec::new()).is_ok());
+    let (outline, _) = ask(&mut engine, json!({ "op": "outline", "docId": 1 }), Vec::new()).unwrap();
+    assert_eq!(outline["items"].as_array().unwrap().len(), 0);
+    for op in ["extract", "textChars"] {
+        assert_eq!(ask(&mut engine, json!({ "op": op, "docId": 9, "pageIndex": 0 }), Vec::new()).unwrap_err(), "Document is not open", "{op}");
+    }
+    for op in ["findWatermarks", "annotations", "fields"] {
+        assert_eq!(ask(&mut engine, json!({ "op": op, "docId": 9, "first": 0, "count": 1 }), Vec::new()).unwrap_err(), "Document is not open", "{op}");
+    }
+    assert_eq!(ask(&mut engine, json!({ "op": "outline", "docId": 9 }), Vec::new()).unwrap_err(), "Document is not open");
+    assert_eq!(ask(&mut engine, json!({ "op": "render", "docId": 9, "pageIndex": 0, "width": 300, "format": "png", "edits": null, "watermark": null }), Vec::new()).unwrap_err(), "Document is not open");
+
+    // Layout, plain and in a font of the page.
+    let layout = json!({ "op": "layout", "text": "The quick brown fox jumps over the lazy dog.", "font": { "family": "Helvetica" }, "size": 12, "width": 100 });
+    let (lines, _) = ask(&mut engine, layout.clone(), Vec::new()).unwrap();
+    assert!(lines["lineStarts"].as_array().unwrap().len() > 1);
+    assert!(lines["sourceFont"].is_null());
+    let para = &text["paragraphs"][0];
+    let mut sourced = layout.clone();
+    sourced["source"] = json!({ "docId": 1, "pageIndex": 0, "object": para["sourceObject"], "font": para["font"] });
+    let (lines, _) = ask(&mut engine, sourced.clone(), Vec::new()).unwrap();
+    assert!(!lines["sourceFont"].is_null());
+    sourced["source"]["docId"] = json!(9);
+    assert_eq!(ask(&mut engine, sourced, Vec::new()).unwrap_err(), "Document is not open");
+    let mut bad = layout;
+    bad["size"] = json!(-1);
+    assert!(ask(&mut engine, bad, Vec::new()).is_err());
+
+    // Pictures: a render that names one not loaded asks for it again.
+    let picture = {
+        let mut out = Vec::new();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    };
+    let replace = json!({ "replacedImages": [{ "index": 0, "image": 7 }] });
+    let render = json!({ "op": "render", "docId": 1, "pageIndex": 0, "width": 300, "format": "png", "edits": replace, "watermark": null });
+    assert_eq!(ask(&mut engine, render.clone(), Vec::new()).unwrap_err(), novapdf_engine::protocol::IMAGE_NOT_LOADED);
+    ask(&mut engine, json!({ "op": "loadImage", "id": 7 }), picture).unwrap();
+    assert!(ask(&mut engine, json!({ "op": "loadImage", "id": 8 }), b"not a picture".to_vec()).is_err());
+
+    // Save: plain, compressed and encrypted, and refused with a bad key.
+    let pages = json!([{ "docId": 1, "pageIndex": 0 }, { "docId": 2, "pageIndex": 1 }]);
+    let (result, pdf) = ask(&mut engine, json!({ "op": "save", "pages": pages, "watermark": null, "sanitize": true }), Vec::new()).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(result["warnings"].as_array().unwrap().is_empty());
+    let key: Vec<u8> = (0..32).collect();
+    let save = json!({ "op": "save", "pages": pages, "watermark": null, "sanitize": true, "compress": "lossless", "encrypt": { "password": "pw", "key": key } });
+    let (_, locked) = ask(&mut engine, save.clone(), Vec::new()).unwrap();
+    assert_eq!(ask(&mut engine, json!({ "op": "open", "docId": 4 }), locked.clone()).unwrap_err(), novapdf_engine::protocol::NEEDS_PASSWORD);
+    let (opened, _) = ask(&mut engine, json!({ "op": "open", "docId": 4, "password": "pw" }), locked).unwrap();
+    assert_eq!(opened.as_array().unwrap().len(), 2);
+    let mut bad = save;
+    bad["encrypt"]["key"] = json!([1, 2, 3]);
+    assert_eq!(ask(&mut engine, bad, Vec::new()).unwrap_err(), "The encryption key is invalid.");
+
+    // Word import: garbage is refused, with or without the `docx` feature.
+    assert!(ask(&mut engine, json!({ "op": "convertDocx" }), b"not a zip".to_vec()).is_err());
+
+    // Close frees the document; a panic becomes an error reply, not a crash.
+    ask(&mut engine, json!({ "op": "close", "docId": 1 }), Vec::new()).unwrap();
+    assert_eq!(ask(&mut engine, json!({ "op": "extract", "docId": 1, "pageIndex": 0 }), Vec::new()).unwrap_err(), "Document is not open");
+    let (response, _) = engine.run(|_| panic!("hostile input"));
+    assert!(matches!(response, Response::Err { message } if message == "Something broke while reading this file"));
 }
 
 /// One Letter page with a table row drawn as Word draws it: the three cells in one
@@ -1764,7 +1889,7 @@ fn cambria_math() -> Option<Vec<u8>> {
     (0..faces).find_map(|i| {
         let face = ttf_parser::Face::parse(&data, i).ok()?;
         let family = face.names().into_iter().find(|n| n.name_id == ttf_parser::name_id::FULL_NAME && n.is_unicode())?.to_string()?;
-        (family == "Cambria Math").then(|| novapdf_lib::worker::fonts::face_file(&data, i)).flatten()
+        (family == "Cambria Math").then(|| novapdf_engine::fonts::face_file(&data, i)).flatten()
     })
 }
 

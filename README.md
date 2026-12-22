@@ -62,14 +62,19 @@ Every preview is the real PDFium render of the edited page, so what you see is w
 ```
 React UI (WebView)          Rust app process                 PDF worker processes (same exe, --pdf-worker)
 ------------------          ----------------                 ----------------------------------------------
-no file access     invoke   commands.rs: dialogs, grants,    worker/  PDFium (C API via pdfium-render bindings)
-blob: page images  ------>  host.rs: worker pool, timeouts,  -------> extract.rs  text → lines → paragraphs
-edit model (JSON)           restart, doc bytes kept in RAM   stdin/   edit.rs     layout, text objects,
-                                                             stdout   watermark, sanitize, render, save
+no file access     invoke   commands.rs: dialogs, grants,    worker/  the engine (crates/engine), on
+blob: page images  ------>  host.rs: worker pool, timeouts,  -------> PDFium (C API via pdfium-render):
+edit model (JSON)           restart, doc bytes kept in RAM   stdin/   extract.rs  text → lines → paragraphs
+                                                             stdout   edit.rs     layout, text objects,
+                                                                      watermark, sanitize, render, save
 ```
 
+The PDF work is a crate of its own, `crates/engine` (`novapdf-engine`), so a web version
+can use it too. The worker process (`src-tauri/src/worker/mod.rs`) is the sandbox and the
+pipe around it.
+
 * **Edits are data.** A page's edits are `{ removedObjects, removedAnnots, blocks,
-  changedAnnots, annotations }` (see `src-tauri/src/protocol.rs`). Source documents are never modified. Rendering an edited page
+  changedAnnots, annotations }` (see `crates/engine/src/protocol.rs`). Source documents are never modified. Rendering an edited page
   copies that page into a scratch document and applies the edits; saving does the same into
   a fresh document. Undo/redo is just UI state.
 * **Worker pool.** Worker 0 handles interactive work (page view, text extraction, save), and
@@ -235,8 +240,8 @@ PDF is a hostile format, so untrusted bytes are parsed only in the worker:
 
 ## Developer notes
 
-* `NOVAPDF_INSPECT=file.pdf cargo test --manifest-path src-tauri/Cargo.toml --test inspect -- --ignored --nocapture`
-  prints the paragraphs PDFium sees and writes `target/inspect-N.png`.
+* `NOVAPDF_INSPECT=file.pdf cargo test -p novapdf-engine --test inspect -- --ignored --nocapture`
+  prints the paragraphs PDFium sees and writes `src-tauri/target/inspect-N.png`.
 * Debug builds only: `NOVAPDF_DEV_OPEN="a.pdf;b.pdf"` pre-grants files as if dropped, and
   `NOVAPDF_DEV_PICK=list.txt` makes Open/Merge return the paths listed in that file instead
   of showing the native dialog, for scripted UI tests (drive the WebView via
