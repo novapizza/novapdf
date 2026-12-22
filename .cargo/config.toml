@@ -1,0 +1,4 @@
+# Build output stays in src-tauri/target, where it was before the workspace: the
+# E2E tests, the Tauri bundler paths and CI caches all point there.
+[build]
+target-dir = "src-tauri/target"

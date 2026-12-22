@@ -1258,6 +1258,7 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<(Vec<u8>, Vec<u8>)> {
 
 // ---------- Framing (async; the host side) ----------
 
+#[cfg(feature = "host")]
 pub mod async_io {
     use super::*;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

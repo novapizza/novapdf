@@ -1,6 +1,6 @@
 use super::*;
 use crate::protocol::FontSpec;
-use crate::worker::extract::build_lines;
+use crate::extract::build_lines;
 
 const S: f32 = 10.02;
 const SCRIPT: f32 = 7.02;

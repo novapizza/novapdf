@@ -23,49 +23,22 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri-plugin-dialog = "2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
-pdfium-render = { version = "0.9.5", default-features = false, features = ["pdfium_8125"] }
-fontdb = "0.24.0"
-ttf-parser = "0.25.1"
-lopdf = { version = "0.47.0", default-features = false }
-# Subsets the TrueType fonts embedded for edited text (already in the tree through
-# docxide-pdf).
-subsetter = { version = "0.2.6", default-features = false }
+# The PDF engine the worker process runs (crates/engine). Its `docx` feature follows
+# this crate's, so `--no-default-features` still builds without Word import.
+novapdf-engine = { path = "../crates/engine", default-features = false, features = ["host"] }
 # Encryption keys for password-protected saves (already in the tree through lopdf).
 getrandom = "0.4"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
-# Word (.docx) import: the `docx` feature, on by default (`--no-default-features`
-# builds without it). Pinned exactly: the crate is young and its output changes
-# between releases. zip and roxmltree are the
-# versions docxide-pdf already uses, for the worker's pre-check of the file.
-docxide-pdf = { version = "=0.22.0", default-features = false, optional = true }
-zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
-roxmltree = { version = "0.21", optional = true }
 
 [dev-dependencies]
 # Mock runtime, to test event handling (e.g. files to open) against a real AppHandle.
 tauri = { version = "2", features = ["test"] }
-
-# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = 3
-strip = true
-
-# Dev builds: our own crate at opt-level 1 and every dependency at 3. Page
-# renders encode PNGs in our crate, which ran about 30x slower unoptimised (a
-# 2400px page took 528 ms instead of 22 ms), so opening a file felt slow in
-# `tauri dev`. Unoptimised image decoding also made a Word conversion take 60 s
-# in `tauri dev` (1 s in release), past its 30 s timeout. Costs one full rebuild
-# and slightly slower incremental builds.
-[profile.dev]
-opt-level = 1
-
-[profile.dev.package."*"]
-opt-level = 3
+# Tests build and check PDFs, pictures and Word files the worker is sent.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+lopdf = { version = "0.47.0", default-features = false }
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_Diagnostics_Debug"] }
@@ -77,7 +50,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 
 [features]
 default = ["docx"]
-docx = ["dep:docxide-pdf", "dep:zip", "dep:roxmltree"]
+docx = ["novapdf-engine/docx"]
 
 # The Word import corpus test (tests/worker_process.rs) reads the worker's peak memory.
 [target."cfg(windows)".dev-dependencies]

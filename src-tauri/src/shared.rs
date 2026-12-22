@@ -39,24 +39,6 @@ impl DocBytes {
     }
 }
 
-/// The bytes a worker hands to PDFium. PDFium reads lazily from this buffer, so it
-/// must outlive the document.
-pub enum Backing {
-    Owned(Vec<u8>),
-    #[cfg(windows)]
-    Mapped(win::View),
-}
-
-impl Backing {
-    pub fn bytes(&self) -> &[u8] {
-        match self {
-            Backing::Owned(v) => v,
-            #[cfg(windows)]
-            Backing::Mapped(m) => m.as_slice(),
-        }
-    }
-}
-
 #[cfg(windows)]
 pub mod win {
     use std::ptr;
@@ -178,6 +160,13 @@ pub mod win {
         pub fn as_slice(&self) -> &[u8] {
             // SAFETY: the view is mapped for `len` bytes, read-only, until drop.
             unsafe { std::slice::from_raw_parts(self.addr.Value as *const u8, self.len) }
+        }
+    }
+
+    /// The engine reads a document's bytes through this (`novapdf_engine::Backing`).
+    impl AsRef<[u8]> for View {
+        fn as_ref(&self) -> &[u8] {
+            self.as_slice()
         }
     }
 

@@ -34,9 +34,9 @@ tells you what is missing.
 | `src/lib/x.ts`, `src/state/x.ts` | `x.test.ts` next to it. Pure logic: aim for every branch. |
 | `src/components/X.tsx` | `X.test.tsx` next to it |
 | `src/App.tsx` (wiring, shortcuts, commands) | `src/App.test.tsx` |
-| `src-tauri/src/foo.rs` | `src-tauri/src/foo/tests.rs`, declared as `#[cfg(test)] mod tests;` at the end of `foo.rs` |
-| Anything that needs real PDFium in-process | a new section inside the single test in `src-tauri/tests/pipeline.rs` (PDFium binds once per process) |
-| Worker request handling (`worker/mod.rs`) | `src-tauri/tests/worker_process.rs` |
+| `src-tauri/src/foo.rs`, `crates/engine/src/foo.rs` | `foo/tests.rs` next to it, declared as `#[cfg(test)] mod tests;` at the end of `foo.rs` |
+| Anything that needs real PDFium in-process | a new section inside the single test in `crates/engine/tests/pipeline.rs` (PDFium binds once per process) |
+| The worker process (`src-tauri/src/worker/mod.rs`) and requests end to end | `src-tauri/tests/worker_process.rs` |
 | A flow across UI + Rust + PDFium, or saved output | `e2e/*.spec.ts` |
 
 Rust tests live in sibling `tests.rs` files on purpose. If they were inline, cargo-llvm-cov
@@ -66,7 +66,7 @@ inside a well-tested file. A new file with no tests at all fails the gate.
 
 The Rust gate excludes these files:
 - `main.rs`, `host.rs` and `sandbox.rs`: they need the running app, so the E2E suite covers them.
-- `worker/mod.rs`: `tests/worker_process.rs` runs it end to end, but the sandboxed worker
+- `src-tauri/src/worker/mod.rs`: `src-tauri/tests/worker_process.rs` runs it end to end, but the sandboxed worker
   drops to Low integrity (macOS: Seatbelt) and can't write coverage data.
 
 On macOS, `tests/worker_process.rs` also checks the worker sandbox: a probe re-runs the
@@ -152,7 +152,7 @@ Word import (the default `docx` feature) is covered by `e2e/import.spec.ts`, wit
 
 Word files are parsed in the worker by our own pre-check and by docxide-pdf. Both have
 cargo-fuzz targets in `src-tauri/fuzz/` (nightly toolchain). They are not part of
-`test:all`; run them after changing `worker/docx.rs` or upgrading docxide-pdf.
+`test:all`; run them after changing `crates/engine/src/docx.rs` or upgrading docxide-pdf.
 `src-tauri/fuzz/README.md` has the commands and the limits to run them with.
 
 ## Testing a rename update

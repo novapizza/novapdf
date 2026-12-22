@@ -1,0 +1,37 @@
+[package]
+name = "novapdf-engine"
+version = "0.9.0"
+description = "NovaQuire's PDF engine: reads, renders, edits and writes PDFs with PDFium"
+authors = ["NovaPDF"]
+license = "MIT"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+pdfium-render = { version = "0.9.5", default-features = false, features = ["pdfium_8125"] }
+fontdb = "0.24.0"
+ttf-parser = "0.25.1"
+lopdf = { version = "0.47.0", default-features = false }
+# Subsets the TrueType fonts embedded for edited text (already in the tree through
+# docxide-pdf).
+subsetter = { version = "0.2.6", default-features = false }
+# The host's async framing (`protocol::async_io`), behind the `host` feature.
+tokio = { version = "1", features = ["io-util"], optional = true }
+# Word (.docx) import: the `docx` feature. Pinned exactly: the crate is young and its
+# output changes between releases. zip and roxmltree are the versions docxide-pdf
+# already uses, for the pre-check of the file.
+docxide-pdf = { version = "=0.22.0", default-features = false, optional = true }
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+roxmltree = { version = "0.21", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+
+[features]
+default = ["docx"]
+docx = ["dep:docxide-pdf", "dep:zip", "dep:roxmltree"]
+# What the desktop host needs besides the engine: async framing for its worker pipes.
+host = ["dep:tokio"]

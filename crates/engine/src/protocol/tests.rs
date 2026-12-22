@@ -445,6 +445,7 @@ fn frame_truncated_is_an_error() {
 
 // ---------- framing (async) ----------
 
+#[cfg(feature = "host")]
 #[tokio::test]
 async fn async_frame_round_trip_matches_blocking_format() {
     let mut buf: Vec<u8> = Vec::new();
@@ -468,6 +469,7 @@ async fn async_frame_round_trip_matches_blocking_format() {
     assert_eq!((h.len(), p.len()), (2, 1000));
 }
 
+#[cfg(feature = "host")]
 #[tokio::test]
 async fn async_frame_rejects_oversized_lengths() {
     let bytes = (MAX_HEADER_BYTES + 1).to_le_bytes();

@@ -11,7 +11,7 @@ export default function globalSetup() {
     throw new Error("The E2E suite drives WebView2 and runs on Windows only.");
   }
   if (!process.env.E2E_SKIP_BUILD) {
-    execSync("cargo build --manifest-path src-tauri/Cargo.toml", { cwd: ROOT, stdio: "inherit" });
+    execSync("cargo build -p novapdf", { cwd: ROOT, stdio: "inherit" });
   }
   if (!existsSync(APP_EXE)) throw new Error(`App not built: ${APP_EXE}`);
   writeFixtures(FIXTURE_DIR);
