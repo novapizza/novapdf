@@ -22,6 +22,9 @@ npm run test:all     # typecheck, UI + Rust coverage gates, E2E against the real
 
 See [TESTING.md](TESTING.md) for the test layers, coverage gates and where new tests go.
 
+A web version runs the same UI and engine in a browser, with nothing uploaded:
+`npm run web:engine` once, then `npm run web:dev`. See [web/README.md](web/README.md).
+
 `npm run setup:pdfium -- --force` re-downloads PDFium. The release is pinned in
 `scripts/fetch-pdfium.mjs` to the build that `pdfium-render`'s `pdfium_8125` feature targets.
 Bump both together. Each download is checked against a pinned SHA-256 in that script, so

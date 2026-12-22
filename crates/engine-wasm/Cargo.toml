@@ -1,0 +1,21 @@
+[package]
+name = "novapdf-engine-wasm"
+version = "0.9.0"
+description = "NovaQuire's PDF engine for the browser (WebAssembly)"
+authors = ["NovaPDF"]
+license = "MIT"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No Word import yet in the browser, and no host framing.
+novapdf-engine = { path = "../engine", default-features = false }
+serde_json = "1"
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+# lopdf and others ask for randomness; in a browser it comes from crypto.getRandomValues.
+getrandom = { version = "0.4", features = ["wasm_js"] }

@@ -672,9 +672,17 @@ export default function App() {
       if (count && !(await askRef.current({ kind: "quit", count }))) return;
       invoke("quit_app").catch(() => {});
     });
+    // In a browser (the web version) closing the tab can only be stopped with the
+    // browser's own prompt, asked for here.
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (unsaved()) event.preventDefault();
+    };
+    const inBrowser = !("__TAURI_INTERNALS__" in window);
+    if (inBrowser) window.addEventListener("beforeunload", beforeUnload);
     return () => {
       un.then((f) => f());
       unQuit.then((f) => f());
+      if (inBrowser) window.removeEventListener("beforeunload", beforeUnload);
     };
   }, []);
 

@@ -1391,6 +1391,35 @@ describe("App: unsaved-changes guards", () => {
     });
   });
 
+  describe("closing the browser tab (web version)", () => {
+    const leave = () => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+
+    it("asks the browser to confirm while something is unsaved", async () => {
+      await dirtyApp();
+      expect(leave()).toBe(true);
+    });
+
+    it("leaves at once with nothing unsaved", async () => {
+      render(<App />);
+      await openDoc(1);
+      expect(leave()).toBe(false);
+    });
+
+    it("leaves the desktop app's window to its own close guard", async () => {
+      Object.assign(window, { __TAURI_INTERNALS__: {} });
+      try {
+        await dirtyApp();
+        expect(leave()).toBe(false);
+      } finally {
+        delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+      }
+    });
+  });
+
   describe("Quit from the menu (macOS)", () => {
     it("quits at once with nothing unsaved", async () => {
       tauriMock.handle("quit_app", () => null);

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["src-tauri", "crates/engine"]
+members = ["src-tauri", "crates/engine", "crates/engine-wasm"]
 # Its own workspace (cargo-fuzz, nightly); see src-tauri/fuzz/README.md.
 exclude = ["src-tauri/fuzz"]
 
@@ -22,3 +22,8 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# The web engine keeps its sections: wasm-bindgen reads the WebAssembly features the
+# module was built with (`target_features`) from one, and stripping it breaks the glue.
+[profile.release.package.novapdf-engine-wasm]
+strip = false

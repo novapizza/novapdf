@@ -485,3 +485,10 @@ fn glyph_maps_read_substituted_and_size_variant_glyphs() {
     assert!(forms('⟨') >= 2, "{}", forms('⟨'));
     assert!(std::sync::Arc::ptr_eq(&map, &fonts.glyph_chars("Cambria Math").unwrap()));
 }
+
+#[test]
+fn a_font_handed_in_counts_as_installed() {
+    let mut fonts = Fonts::new();
+    fonts.add_font(include_bytes!("../../tests/fonts/Tuffy.ttf").to_vec());
+    assert!(fonts.has_family("Tuffy"));
+}

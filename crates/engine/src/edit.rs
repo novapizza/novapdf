@@ -1418,18 +1418,39 @@ impl<'a, 'l> Writer<'a, 'l> {
         let b = self.doc.lib.b();
         let old = obj_matrix(b, obj).ok_or("The picture has no position")?;
         let format = if pic.opaque { FPDF_BITMAP_BGRX } else { FPDF_BITMAP_BGRA };
+        // Native PDFium reads the pixels in place through a mutable pointer.
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut px = pic.bgra();
         unsafe {
-            let bmp = b.FPDFBitmap_CreateEx(
-                pic.width as c_int,
-                pic.height as c_int,
-                format,
-                px.as_mut_ptr() as *mut std::ffi::c_void,
-                (pic.width * 4) as c_int,
-            );
-            if bmp.is_null() {
-                return Err("Could not allocate the picture".into());
-            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let bmp = {
+                let bmp = b.FPDFBitmap_CreateEx(
+                    pic.width as c_int,
+                    pic.height as c_int,
+                    format,
+                    px.as_mut_ptr() as *mut std::ffi::c_void,
+                    (pic.width * 4) as c_int,
+                );
+                if bmp.is_null() {
+                    return Err("Could not allocate the picture".into());
+                }
+                bmp
+            };
+            // In a browser PDFium can't read our heap: it owns the bitmap and the
+            // pixels are copied into it.
+            #[cfg(target_arch = "wasm32")]
+            let bmp = {
+                let _ = format;
+                let bmp = b.FPDFBitmap_Create(pic.width as c_int, pic.height as c_int, if pic.opaque { 0 } else { 1 });
+                if bmp.is_null() {
+                    return Err("Could not allocate the picture".into());
+                }
+                if b.FPDFBitmap_GetStride(bmp) != (pic.width * 4) as c_int || !b.FPDFBitmap_SetBuffer(bmp, &px) {
+                    b.FPDFBitmap_Destroy(bmp);
+                    return Err("Could not allocate the picture".into());
+                }
+                bmp
+            };
             let mut page_h = page.h;
             let ok = b.FPDFImageObj_SetBitmap(&mut page_h, 1, obj, bmp);
             b.FPDFBitmap_Destroy(bmp);

@@ -201,6 +201,15 @@ impl Fonts {
         })
     }
 
+    /// Adds a font file to the installed fonts, as if it were installed. A browser has
+    /// none, so the web version hands the engine the fonts it ships.
+    pub fn add_font(&mut self, data: Vec<u8>) {
+        self.db();
+        if let Some(db) = self.db.as_mut() {
+            db.load_font_data(data);
+        }
+    }
+
     pub fn has_family(&mut self, family: &str) -> bool {
         let want = squash(family);
         self.db()
