@@ -85,10 +85,14 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("opens a dropped PDF and renders its pages with the engine in WebAssembly", async ({ page }) => {
+  const fonts: string[] = [];
+  page.on("request", (r) => r.url().endsWith(".ttf") && fonts.push(r.url()));
   await drop(page, [{ name: "sample.pdf", bytes: fixture("sample.pdf") }]);
   await expect(docTab(page, "sample.pdf")).toBeVisible();
   await expect(pageField(page)).toHaveAttribute("data-tip", / of 3\b/);
   await expect.poll(() => page.getByAltText("Page 1").evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(100);
+  // Reading needs no shipped font: they are fetched only for new text that needs one.
+  expect(fonts).toEqual([]);
 });
 
 test("edits a paragraph, saves, and the saved PDF has the new text", async ({ page }) => {
@@ -125,6 +129,39 @@ test("edits a paragraph, saves, and the saved PDF has the new text", async ({ pa
   expect(after).toContain("Edited in the browser.");
   expect(after).toContain(SAMPLE.heading);
   expect(after.join("\n")).not.toContain("survey team");
+});
+
+test("Vietnamese typed into a paragraph is set in a shipped font and saved", async ({ page }) => {
+  const VIETNAMESE = "Đoàn khảo sát đã đến Hà Nội và Đà Nẵng.";
+  const fonts: string[] = [];
+  page.on("request", (r) => r.url().endsWith(".ttf") && fonts.push(r.url().split("/").pop()!));
+  await drop(page, [{ name: "sample.pdf", bytes: fixture("sample.pdf") }]);
+  await expect(pageField(page)).toHaveAttribute("data-tip", / of 3\b/);
+  await showView(page, "Edit");
+  const overlays = surface(page, 1).locator(".ov-para");
+  await expect(overlays.first()).toBeVisible();
+  for (let i = 0; i < (await overlays.count()); i++) {
+    await overlays.nth(i).click({ force: true });
+    if ((await inlineEditor(page).inputValue()) === PARA1) break;
+    await inlineEditor(page).press("Escape");
+    await page.keyboard.press("Escape");
+  }
+  await inlineEditor(page).fill(VIETNAMESE);
+  await inlineEditor(page).press("Control+Enter");
+  await expect(unsavedDot(page)).toHaveCount(1);
+  // The paragraph is Helvetica, which can't write Vietnamese: Noto Sans stands in.
+  await expect.poll(() => fonts.some((f) => /^NotoSans-Regular-.*\.ttf$/.test(f))).toBe(true);
+  expect(fonts.filter((f) => !f.startsWith("NotoSans-Regular"))).toEqual([]);
+
+  await page.getByRole("button", { name: /Save as/ }).click();
+  await expect(toast(page, "Saved to sample-edited.pdf")).toBeVisible();
+  const saved = await lastSave(page);
+  // Embedded, cut down to the glyphs used (a subset tag before the name).
+  expect(new TextDecoder("latin1").decode(saved)).toMatch(/\/[A-Z]{6}\+NotoSans-Regular/);
+  await drop(page, [{ name: "vietnamese.pdf", bytes: saved }]);
+  await expect(docTab(page, "vietnamese.pdf")).toBeVisible();
+  await showView(page, "Edit");
+  expect(await paragraphTexts(page, 1)).toContain(VIETNAMESE);
 });
 
 test("asks for the password, and a save keeps it", async ({ page }) => {

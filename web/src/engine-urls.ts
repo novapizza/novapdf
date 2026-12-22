@@ -4,6 +4,4 @@ export interface EngineUrls {
   pdfiumWasm: string;
   engineJs: string;
   engineWasm: string;
-  /** Fonts new text may be set in: a browser has no installed fonts to give. */
-  fonts: string[];
 }

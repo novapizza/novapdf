@@ -33,6 +33,14 @@ src/ (the desktop UI, unchanged)
   are copied across it, and saves use pdfium-render's writer layout. pdfium-render's
   WASM binding of `FPDFText_GetCharBox` passes its pointers in the wrong order;
   `pdf::char_box` puts the values back.
+- **Fonts for new text.** A browser has no installed fonts, so the site ships Noto
+  Sans, Serif and Sans Mono (regular, bold, italic; Latin, Greek, Cyrillic, Vietnamese;
+  static TrueType, SIL OFL), from `npm run web:engine`. `web/src/host/fonts.ts` loads
+  a face into the engine the first time a request draws text that needs it (anything
+  outside WinAnsi, or a Noto family picked in the app), by the kind of the text's font
+  (sans, serif, mono) and its style; a new worker gets them again. The engine lists
+  Noto as a look-alike of Helvetica, Times and Courier, so its usual rules pick it.
+  Reading a file fetches no font.
 - **PDFium start-up.** pdfium-render starts PDFium with `PDFium_Init`, which only
   paulocoutinhox's builds export; the worker points it at `FPDF_InitLibrary`.
 
@@ -59,7 +67,7 @@ tests ("did not expect test.use()") even through the wrapper.
 | Recent files, Home folder | A browser can't open a file again by path | Keep File System Access handles in IndexedDB (Chrome, Edge) |
 | Saving back over the opened file | Saves always ask where | Keep the open's file handle and write to it |
 | Word import | docxide-pdf is not built for WebAssembly yet | Build the engine's `docx` feature for wasm32 |
-| Fonts for new text | A browser has no installed fonts: new text uses PDFium's standard fonts (Latin) | Ship free fonts (Noto, a math font) and `WebEngine::addFont` them |
+| Fonts for CJK, Arabic, Thai… in new text | Shipped fonts cover Latin, Greek, Cyrillic and Vietnamese only | CJK needs TrueType Noto (the static CJK builds are CFF, which PDFium can't embed; the TrueType ones are 30 MB variable fonts), loaded per script |
 | Reading Word equations | Needs Cambria Math installed | A free math font with the same glyph coverage |
 | Interface size | The desktop zooms its window; the browser's own zoom does that here | — |
 | Two engine workers | One worker: thumbnails and the page view share it | A second worker for thumbnails |
@@ -70,4 +78,4 @@ tests ("did not expect test.use()") even through the wrapper.
 
 The site is `web/dist/`, deployed on its own: desktop releases (`v*` tags) don't deploy it.
 Its license notices ship with it: `THIRD-PARTY-NOTICES.txt` (every Rust crate and npm
-package, for the website too) and `pdfium/licenses/`.
+package, for the website too), `pdfium/licenses/` and `fonts/OFL.txt` (the Noto fonts).

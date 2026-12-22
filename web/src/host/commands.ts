@@ -12,6 +12,7 @@ import type {
 } from "../../../src/lib/types";
 import { NEEDS_PASSWORD } from "../../../src/lib/types";
 import * as engine from "./engine";
+import { SHIPPED_FAMILIES } from "./fonts";
 import { chooseSaveTarget, pickFiles, takeGrant } from "./files";
 
 declare const __APP_VERSION__: string;
@@ -219,8 +220,8 @@ export const commands = {
   list_fields: async ({ docId, first, count }: Args) => (await engine.call({ op: "fields", docId, first, count })).result,
   text_chars: async ({ docId, pageIndex }: Args) => (await engine.call({ op: "textChars", docId, pageIndex })).result,
   get_outline: async ({ docId }: Args) => (await engine.call({ op: "outline", docId })).result,
-  // The engine's standard fonts; shipped fonts join them when there are some.
-  list_fonts: (): string[] => ["Helvetica", "Times", "Courier"],
+  // The engine's standard fonts, then the ones the site ships (./fonts.ts).
+  list_fonts: (): string[] => ["Helvetica", "Times", "Courier", ...SHIPPED_FAMILIES],
 
   // ---------- pictures ----------
   async pick_image(): Promise<number | null> {

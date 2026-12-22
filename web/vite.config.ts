@@ -25,8 +25,9 @@ const here = (p: string) => {
 const version = JSON.parse(readFileSync(here("../package.json"), "utf8")).version as string;
 
 /** Ships the license notices with the site, as the installers do: every Rust crate and
- *  npm package (src-tauri/THIRD-PARTY-NOTICES.txt, scripts/third-party-notices.mjs) and
- *  PDFium's own (web/engine/licenses, from scripts/build-web-engine.mjs). */
+ *  npm package (src-tauri/THIRD-PARTY-NOTICES.txt, scripts/third-party-notices.mjs),
+ *  PDFium's own (web/engine/licenses) and the shipped fonts' (web/engine/fonts/OFL.txt),
+ *  both from scripts/build-web-engine.mjs. */
 function notices(): Plugin {
   return {
     name: "novaquire-notices",
@@ -38,6 +39,10 @@ function notices(): Plugin {
       for (const name of readdirSync(dir)) {
         this.emitFile({ type: "asset", fileName: `pdfium/licenses/${name}`, source: readFileSync(`${dir}/${name}`) });
       }
+      // The fonts the site ships for new text (Noto, SIL Open Font License).
+      const ofl = here("engine/fonts/OFL.txt");
+      if (!existsSync(ofl)) this.error("web/engine/fonts/OFL.txt is missing: run npm run web:engine");
+      this.emitFile({ type: "asset", fileName: "fonts/OFL.txt", source: readFileSync(ofl) });
     },
   };
 }

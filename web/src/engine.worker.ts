@@ -2,7 +2,8 @@
 // off the page's thread. A classic worker, because PDFium's Emscripten build and
 // wasm-bindgen's `no-modules` glue are classic scripts it loads with importScripts.
 //
-// Messages in:  {type: "init", urls} once, then {id, header, payload} per request.
+// Messages in:  {type: "init", urls} once, then {id, header, payload} per request, or
+//               {id, font: bytes} to add a font new text may be set in.
 // Messages out: {type: "ready"} or {type: "failed", message}, then {id, json, bytes}.
 
 // No imports or exports: a classic worker can't parse them, and Vite's dev server
@@ -13,7 +14,6 @@ interface WorkerUrls {
   pdfiumWasm: string;
   engineJs: string;
   engineWasm: string;
-  fonts: string[];
 }
 
 interface WebEngine {
@@ -62,10 +62,6 @@ async function start(urls: WorkerUrls): Promise<void> {
     throw new Error("PDFium could not be bound");
   }
   engine = new wasm_bindgen.WebEngine();
-  for (const url of urls.fonts) {
-    const res = await fetch(url);
-    if (res.ok) engine.addFont(new Uint8Array(await res.arrayBuffer()));
-  }
 }
 
 scope.onmessage = (e: MessageEvent) => {
@@ -77,9 +73,14 @@ scope.onmessage = (e: MessageEvent) => {
     );
     return;
   }
-  const { id, header, payload } = msg as { id: number; header: string; payload: Uint8Array };
+  const { id, header, payload, font } = msg as { id: number; header: string; payload: Uint8Array; font?: Uint8Array };
   if (!engine) {
     scope.postMessage({ id, json: JSON.stringify({ status: "err", message: "The PDF engine is not ready" }), bytes: new Uint8Array() });
+    return;
+  }
+  if (font) {
+    engine.addFont(font);
+    scope.postMessage({ id, json: JSON.stringify({ status: "ok", result: null }), bytes: new Uint8Array() });
     return;
   }
   // A panic in WebAssembly aborts: the instance can't be used again. Throwing out

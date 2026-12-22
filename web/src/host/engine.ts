@@ -8,8 +8,9 @@ import pdfiumJs from "../../engine/pdfium.js?url";
 import pdfiumWasm from "../../engine/pdfium.wasm?url";
 import engineJs from "../../engine/novapdf_engine_wasm.js?url";
 import engineWasm from "../../engine/novapdf_engine_wasm_bg.wasm?url";
+import { faceBytes, facesFor } from "./fonts";
 
-const urls: EngineUrls = { pdfiumJs, pdfiumWasm, engineJs, engineWasm, fonts: [] };
+const urls: EngineUrls = { pdfiumJs, pdfiumWasm, engineJs, engineWasm };
 
 /** A message for the user when the engine stopped while working on a request. */
 export const ENGINE_STOPPED = "Something broke while reading this file";
@@ -37,6 +38,8 @@ interface Running {
   loaded: Set<number>;
   /** Pictures loaded in this worker. */
   images: Set<number>;
+  /** Shipped fonts loaded in this worker, by file name. */
+  fonts: Set<string>;
 }
 
 const docs = new Map<number, Held>();
@@ -47,7 +50,7 @@ let nextRequest = 1;
 function startWorker(): Running {
   const worker = new Worker(new URL("../engine.worker.ts", import.meta.url));
   const pending = new Map<number, Pending>();
-  const run: Running = { worker, pending, loaded: new Set(), images: new Set(), ready: Promise.resolve() };
+  const run: Running = { worker, pending, loaded: new Set(), images: new Set(), fonts: new Set(), ready: Promise.resolve() };
   let failStart: (message: string) => void = () => {};
   run.ready = new Promise<void>((resolve, reject) => {
     failStart = reject;
@@ -93,12 +96,16 @@ function worker(): Running {
 }
 
 async function send(run: Running, request: object, payload: Uint8Array = new Uint8Array()): Promise<Reply> {
+  return post(run, (id) => ({ id, header: JSON.stringify(request), payload }));
+}
+
+async function post(run: Running, message: (id: number) => object): Promise<Reply> {
   await run.ready;
   const id = nextRequest++;
   return new Promise<Reply>((resolve, reject) => {
     run.pending.set(id, { resolve, reject });
-    // The payload is copied, not moved: the bytes stay here for a new worker.
-    run.worker.postMessage({ id, header: JSON.stringify(request), payload });
+    // Bytes are copied, not moved: they stay here for a new worker.
+    run.worker.postMessage(message(id));
   });
 }
 
@@ -119,8 +126,8 @@ function imagesOf(request: Record<string, unknown>): number[] {
   return [...new Set(edits.flatMap((e) => (e.replacedImages ?? []).map((r) => r.image)))];
 }
 
-/** Sends a request, after opening the documents and loading the pictures it needs in
- *  the current worker. Rejects with a message for the user. */
+/** Sends a request, after opening the documents and loading the pictures and shipped
+ *  fonts it needs in the current worker. Rejects with a message for the user. */
 export async function call(request: Record<string, unknown>, payload?: Uint8Array): Promise<Reply> {
   const run = worker();
   if (request.op !== "open" && request.op !== "close") {
@@ -135,6 +142,12 @@ export async function call(request: Record<string, unknown>, payload?: Uint8Arra
       if (!bytes || run.images.has(id)) continue;
       await send(run, { op: "loadImage", id }, bytes);
       run.images.add(id);
+    }
+    for (const file of facesFor(request)) {
+      if (run.fonts.has(file)) continue;
+      const font = await faceBytes(file);
+      await post(run, (id) => ({ id, font }));
+      run.fonts.add(file);
     }
   }
   return send(run, request, payload);
