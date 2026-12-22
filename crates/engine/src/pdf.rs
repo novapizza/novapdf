@@ -51,6 +51,7 @@ pub struct Lib {
 }
 
 impl Lib {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load(dir: Option<&Path>) -> Result<Self, String> {
         let bundled = dir
             .map(Pdfium::pdfium_platform_library_name_at_path)
@@ -61,6 +62,15 @@ impl Lib {
             None => Pdfium::bind_to_system_library()
                 .map_err(|e| format!("PDFium library not found: {e:?}"))?,
         };
+        unsafe { b.FPDF_InitLibrary() };
+        Ok(Self { b })
+    }
+
+    /// In a browser, PDFium is a WASM module of its own that JavaScript loaded and
+    /// handed to pdfium-render (`initialize_pdfium_render`) before this runs.
+    #[cfg(target_arch = "wasm32")]
+    pub fn load(_dir: Option<&Path>) -> Result<Self, String> {
+        let b = Pdfium::bind_to_system_library().map_err(|e| format!("PDFium is not loaded: {e:?}"))?;
         unsafe { b.FPDF_InitLibrary() };
         Ok(Self { b })
     }
@@ -238,6 +248,7 @@ impl<'l> Doc<'l> {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self) -> Result<Vec<u8>, String> {
         #[repr(C)]
         struct Writer {
@@ -283,6 +294,58 @@ impl<'l> Doc<'l> {
             return Err("PDFium could not write the document".into());
         }
         Ok(writer.out)
+    }
+
+    /// In a browser, pdfium-render routes PDFium's write callback to its own
+    /// `write_block_from_callback`, which reads the struct it is given as
+    /// `{ version, write_block, writer: &mut dyn Write }`. This passes that layout.
+    #[cfg(target_arch = "wasm32")]
+    pub fn save(&self) -> Result<Vec<u8>, String> {
+        trait Sink: std::io::Write {}
+        impl<W: std::io::Write> Sink for W {}
+
+        #[repr(C)]
+        struct Ext<'a> {
+            version: c_int,
+            write_block: Option<unsafe extern "C" fn(*mut FPDF_FILEWRITE, *const c_void, c_ulong) -> c_int>,
+            writer: &'a mut dyn Sink,
+        }
+
+        struct Capped {
+            out: Vec<u8>,
+            overflow: bool,
+        }
+        impl std::io::Write for Capped {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.out.len() + buf.len() > MAX_OUTPUT_BYTES {
+                    self.overflow = true;
+                    return Err(std::io::Error::other("too large"));
+                }
+                self.out.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Never called: pdfium-render puts its own callback in PDFium's table.
+        unsafe extern "C" fn unused(_: *mut FPDF_FILEWRITE, _: *const c_void, _: c_ulong) -> c_int {
+            0
+        }
+
+        let mut sink = Capped { out: Vec::new(), overflow: false };
+        let ok = {
+            let mut ext = Ext { version: 1, write_block: Some(unused), writer: &mut sink };
+            unsafe { self.lib.b().FPDF_SaveAsCopy(self.h, &mut ext as *mut Ext as *mut FPDF_FILEWRITE, FPDF_NO_INCREMENTAL) }
+        };
+        if sink.overflow {
+            return Err("The output PDF is too large".into());
+        }
+        if ok == 0 {
+            return Err("PDFium could not write the document".into());
+        }
+        Ok(sink.out)
     }
 }
 
@@ -426,6 +489,7 @@ impl<'d> Page<'d> {
 
     /// Renders to RGBA at the given pixel size. `rotate` is extra quarter turns.
     /// `widgets` are form fields drawn on top.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn render_rgba(&self, width: i32, height: i32, rotate: i32, widgets: Option<&Widgets>) -> Result<Vec<u8>, String> {
         let stride = width.checked_mul(4).ok_or("Render size too large")?;
         let len = (stride as usize)
@@ -472,6 +536,37 @@ impl<'d> Page<'d> {
             self.b().FPDFBitmap_Destroy(bmp);
         }
         Ok(buf)
+    }
+
+    /// In a browser PDFium has a WASM heap of its own and can't write into ours, so
+    /// it owns the bitmap and the pixels are copied out.
+    #[cfg(target_arch = "wasm32")]
+    pub fn render_rgba(&self, width: i32, height: i32, rotate: i32, widgets: Option<&Widgets>) -> Result<Vec<u8>, String> {
+        let stride = width.checked_mul(4).ok_or("Render size too large")?;
+        let len = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or("Render size too large")?;
+        unsafe {
+            let bmp = self.b().FPDFBitmap_Create(width, height, 1);
+            if bmp.is_null() {
+                return Err("Could not allocate a render bitmap".into());
+            }
+            self.b()
+                .FPDFBitmap_FillRect(bmp, 0, 0, width, height, 0xFFFF_FFFFu32 as FPDF_DWORD);
+            self.b().FPDF_RenderPageBitmap(bmp, self.h, 0, 0, width, height, rotate.rem_euclid(4), FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
+            if let Some(w) = widgets {
+                // Without FPDF_ANNOT: only the fields, not the comments a second time.
+                self.b().FPDF_FFLDraw(w.form, bmp, w.page, 0, 0, width, height, w.rotate.rem_euclid(4), FPDF_REVERSE_BYTE_ORDER);
+            }
+            let got = self.b().FPDFBitmap_GetStride(bmp);
+            let mut buf = self.b().FPDFBitmap_GetBuffer_as_vec(bmp);
+            self.b().FPDFBitmap_Destroy(bmp);
+            if got != stride || buf.len() < len {
+                return Err("Unexpected render bitmap layout".into());
+            }
+            buf.truncate(len);
+            Ok(buf)
+        }
     }
 
     /// Makes PDFium write appearance streams (`/AP`) for annotations that have none,
@@ -613,6 +708,18 @@ pub(crate) fn obj_matrix(b: &dyn PdfiumLibraryBindings, obj: FPDF_PAGEOBJECT) ->
 }
 
 /// Object bounds in page space: (left, bottom, right, top).
+/// A character's box on the page, as (left, right, bottom, top).
+///
+/// pdfium-render's WASM binding of `FPDFText_GetCharBox` (0.9.5 and 0.9.6) passes its
+/// pointers as (left, top, right, bottom) where PDFium takes (left, right, bottom,
+/// top), so in a browser the values arrive rotated: `top` holds right, `right` holds
+/// bottom and `bottom` holds top. This puts them back.
+pub(crate) fn char_box(b: &dyn PdfiumLibraryBindings, tp: FPDF_TEXTPAGE, index: c_int) -> (f64, f64, f64, f64) {
+    let (mut l, mut r, mut bt, mut t) = (0f64, 0f64, 0f64, 0f64);
+    unsafe { b.FPDFText_GetCharBox(tp, index, &mut l, &mut r, &mut bt, &mut t) };
+    if cfg!(target_arch = "wasm32") { (l, t, r, bt) } else { (l, r, bt, t) }
+}
+
 pub(crate) fn obj_bounds(b: &dyn PdfiumLibraryBindings, obj: FPDF_PAGEOBJECT) -> Option<[f32; 4]> {
     let (mut l, mut bt, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
     let ok = unsafe { b.FPDFPageObj_GetBounds(obj, &mut l, &mut bt, &mut r, &mut t) };

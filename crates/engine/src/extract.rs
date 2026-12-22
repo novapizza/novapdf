@@ -482,8 +482,7 @@ fn read_glyphs(page: &Page, tp: &TextPage, display: &Matrix, items: &[TextObj], 
         } else {
             char::from_u32(code).unwrap_or('\u{FFFD}')
         };
-        let (mut l, mut r, mut bt, mut top) = (0f64, 0f64, 0f64, 0f64);
-        unsafe { b.FPDFText_GetCharBox(tp.h, at, &mut l, &mut r, &mut bt, &mut top) };
+        let (l, r, bt, top) = crate::pdf::char_box(b, tp.h, at);
         let (x0, y0, x1, y1) = display.apply_rect(l as f32, bt as f32, r as f32, top as f32);
         let (mut ox, mut oy) = (0f64, 0f64);
         unsafe { b.FPDFText_GetCharOrigin(tp.h, at, &mut ox, &mut oy) };
@@ -673,8 +672,7 @@ fn cut_at_posts(items: Vec<TextObj>, posts: &[Bar], page: &Page, tp: &TextPage, 
         } else {
             char::from_u32(code).unwrap_or('\u{FFFD}')
         };
-        let (mut l, mut r, mut bt, mut top) = (0f64, 0f64, 0f64, 0f64);
-        unsafe { b.FPDFText_GetCharBox(tp.h, at, &mut l, &mut r, &mut bt, &mut top) };
+        let (l, r, bt, top) = crate::pdf::char_box(b, tp.h, at);
         let (x0, _, x1, _) = display.apply_rect(l as f32, bt as f32, r as f32, top as f32);
         let (mut ox, mut oy) = (0f64, 0f64);
         unsafe { b.FPDFText_GetCharOrigin(tp.h, at, &mut ox, &mut oy) };

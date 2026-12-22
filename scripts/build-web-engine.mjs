@@ -1,0 +1,104 @@
+// Builds the PDF engine for the web version into web/engine/:
+//   * novapdf_engine_wasm.js + _bg.wasm: crates/engine-wasm compiled to WebAssembly,
+//     with wasm-bindgen's glue for a classic Web Worker (`--target no-modules`);
+//   * pdfium.js + pdfium.wasm: PDFium's own WebAssembly build, the same release the
+//     desktop app pins (scripts/fetch-pdfium.mjs), checked against a pinned SHA-256;
+//   * licenses/: the notices of PDFium and the libraries built into it.
+//
+// Needs the wasm32-unknown-unknown Rust target and wasm-bindgen-cli at the version in
+// Cargo.lock:
+//   rustup target add wasm32-unknown-unknown
+//   cargo install wasm-bindgen-cli --version <version> --locked
+//
+// Usage: node scripts/build-web-engine.mjs [--debug]
+
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const PDFIUM_RELEASE = "chromium/8125";
+const PDFIUM_WASM = {
+  asset: "pdfium-wasm.tgz",
+  sha256: "77db4ef8c9ab0ecef2af659fe7d407279a0ebacff4cfcc1b3cc28160be2abfbd",
+};
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const outDir = join(root, "web", "engine");
+const debug = process.argv.includes("--debug");
+
+// The browser and the desktop must run the same PDFium, which the engine's
+// pdfium-render feature targets.
+const desktop = readFileSync(join(root, "scripts", "fetch-pdfium.mjs"), "utf8").match(/PDFIUM_RELEASE = "([^"]+)"/)?.[1];
+if (desktop !== PDFIUM_RELEASE) {
+  console.error(`[web-engine] PDFium ${PDFIUM_RELEASE} here, ${desktop} in fetch-pdfium.mjs: bump both together.`);
+  process.exit(1);
+}
+
+function run(cmd, args) {
+  execFileSync(cmd, args, { cwd: root, stdio: "inherit" });
+}
+
+function wasmBindgenVersion() {
+  const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+  return lock.match(/name = "wasm-bindgen"\nversion = "([^"]+)"/)?.[1];
+}
+
+mkdirSync(outDir, { recursive: true });
+
+// 1. The engine.
+const profile = debug ? "debug" : "release";
+run("cargo", ["build", "-p", "novapdf-engine-wasm", "--target", "wasm32-unknown-unknown", ...(debug ? [] : ["--release"])]);
+const want = wasmBindgenVersion();
+let have = "";
+try {
+  have = execFileSync("wasm-bindgen", ["--version"], { encoding: "utf8" }).trim().split(" ")[1];
+} catch {
+  // Not installed: the message below says how.
+}
+if (have !== want) {
+  console.error(`[web-engine] wasm-bindgen ${want} is needed (found ${have || "none"}):`);
+  console.error(`  cargo install wasm-bindgen-cli --version ${want} --locked`);
+  process.exit(1);
+}
+const built = join(root, "src-tauri", "target", "wasm32-unknown-unknown", profile, "novapdf_engine_wasm.wasm");
+run("wasm-bindgen", ["--target", "no-modules", "--no-typescript", "--out-dir", outDir, built]);
+
+// 2. PDFium, unless this release is already there.
+const stampFile = join(outDir, "PDFIUM_VERSION");
+const present =
+  existsSync(join(outDir, "pdfium.wasm")) &&
+  existsSync(join(outDir, "pdfium.js")) &&
+  existsSync(stampFile) &&
+  readFileSync(stampFile, "utf8").trim() === PDFIUM_RELEASE;
+if (present) {
+  console.log(`[web-engine] PDFium ${PDFIUM_RELEASE} already present.`);
+} else {
+  const work = join(tmpdir(), `novapdf-pdfium-wasm-${Date.now()}`);
+  mkdirSync(work, { recursive: true });
+  try {
+    const url = `https://github.com/bblanchon/pdfium-binaries/releases/download/${encodeURIComponent(PDFIUM_RELEASE)}/${PDFIUM_WASM.asset}`;
+    console.log(`[web-engine] Downloading ${url}`);
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const actual = createHash("sha256").update(bytes).digest("hex");
+    if (actual !== PDFIUM_WASM.sha256) {
+      throw new Error(`SHA-256 mismatch for ${PDFIUM_WASM.asset}: expected ${PDFIUM_WASM.sha256}, got ${actual}`);
+    }
+    writeFileSync(join(work, PDFIUM_WASM.asset), bytes);
+    execFileSync("tar", ["-xzf", PDFIUM_WASM.asset], { cwd: work, stdio: "inherit" });
+    copyFileSync(join(work, "lib", "pdfium.js"), join(outDir, "pdfium.js"));
+    copyFileSync(join(work, "lib", "pdfium.wasm"), join(outDir, "pdfium.wasm"));
+    const licenses = join(outDir, "licenses");
+    rmSync(licenses, { recursive: true, force: true });
+    cpSync(join(work, "licenses"), licenses, { recursive: true });
+    if (existsSync(join(work, "LICENSE"))) copyFileSync(join(work, "LICENSE"), join(licenses, "pdfium-binaries.txt"));
+    writeFileSync(stampFile, `${PDFIUM_RELEASE}\n`);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+console.log(`[web-engine] Ready in ${outDir}`);

@@ -38,6 +38,8 @@ tells you what is missing.
 | Anything that needs real PDFium in-process | a new section inside the single test in `crates/engine/tests/pipeline.rs` (PDFium binds once per process) |
 | The worker process (`src-tauri/src/worker/mod.rs`) and requests end to end | `src-tauri/tests/worker_process.rs` |
 | A flow across UI + Rust + PDFium, or saved output | `e2e/*.spec.ts` |
+| The same flow in the web version (`web/`) | `web/e2e/*.spec.ts`, run with `npm run test:web` (Chromium; saves are caught by a stand-in for the save dialog) |
+| `crates/engine-wasm` (the browser wrapper) | `web/e2e/`; the Rust gate leaves it out, as it only runs in a browser |
 
 Rust tests live in sibling `tests.rs` files on purpose. If they were inline, cargo-llvm-cov
 would count the test code as covered lines and overstate each file's coverage.

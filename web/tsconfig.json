@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "types": ["vite/client"],
+    "paths": {
+      "@tauri-apps/api/core": ["./src/tauri/core.ts"],
+      "@tauri-apps/api/event": ["./src/tauri/event.ts"],
+      "@tauri-apps/api/window": ["./src/tauri/window.ts"],
+      "@tauri-apps/api/app": ["./src/tauri/app.ts"]
+    }
+  },
+  "include": ["src", "../src"],
+  "exclude": ["../src/**/*.test.ts", "../src/**/*.test.tsx", "../src/test"],
+  "references": []
+}

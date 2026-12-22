@@ -1,6 +1,7 @@
 // Writes src-tauri/THIRD-PARTY-NOTICES.txt: the license texts of every Rust crate
-// and npm package that ends up in the shipped app. Tauri bundles the file as a
-// resource, which is how the MIT/Apache/BSD/ISC/OFL notice requirements are met.
+// and npm package that ends up in the shipped app or the website. Tauri bundles the
+// file as a resource and the web build serves it (web/vite.config.ts), which is how
+// the MIT/Apache/BSD/ISC/OFL notice requirements are met.
 // PDFium's own licenses ship next to it in pdfium/licenses/ (scripts/fetch-pdfium.mjs).
 //
 // Rust: the normal (non-build, non-dev) dependency graph for all platforms and all
@@ -50,7 +51,11 @@ function rustPackages() {
   const nodes = new Map(meta.resolve.nodes.map((n) => [n.id, n]));
   const pkgs = new Map(meta.packages.map((p) => [p.id, p]));
   const seen = new Set();
-  const stack = [meta.resolve.root];
+  // From every crate of the workspace: the app, the engine and the web version's
+  // engine (crates/engine-wasm), so one file serves the desktop app and the website.
+  // The app is walked first (the stack is taken from its end), which keeps the
+  // file's order as it was before the other crates joined.
+  const stack = [...meta.workspace_members.filter((id) => id !== meta.resolve.root), meta.resolve.root];
   while (stack.length) {
     const id = stack.pop();
     if (seen.has(id)) continue;

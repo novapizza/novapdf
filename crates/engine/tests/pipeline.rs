@@ -1115,6 +1115,10 @@ fn ask(engine: &mut Engine, req: serde_json::Value, payload: Vec<u8>) -> Result<
 fn engine_section(lib: &Lib, source: &[u8]) {
     use serde_json::json;
     let mut engine = Engine::new(lib);
+    // A font handed in (as the web version does) is one new text can be set in.
+    engine.add_font(std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/Tuffy.ttf")).unwrap());
+    let (lines, _) = ask(&mut engine, json!({ "op": "layout", "text": "Tuffy", "font": { "family": "Tuffy" }, "size": 12, "width": null }), Vec::new()).unwrap();
+    assert_eq!(lines["lineStarts"], json!([0]));
 
     // Open: one entry per page, in display space. Section 1's second page is drawn to
     // read upright as shown, so its /Rotate is its frame and nothing is left to turn.

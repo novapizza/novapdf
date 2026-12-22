@@ -68,6 +68,12 @@ impl<'l> Engine<'l> {
         Self { lib, docs: HashMap::new(), fonts: Fonts::new(), images: image::Store::default() }
     }
 
+    /// A font file new text may be written with, as if it were installed. The web
+    /// version hands the engine the fonts it ships; a browser has none installed.
+    pub fn add_font(&mut self, data: Vec<u8>) {
+        self.fonts.add_font(data);
+    }
+
     /// Handles one request. A panic while handling it becomes an error reply, so one
     /// hostile file can't take down the documents that are open.
     pub fn respond(&mut self, req: Request, payload: Vec<u8>) -> (Response, Vec<u8>) {
