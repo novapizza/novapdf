@@ -1,6 +1,7 @@
 // Builds the PDF engine for the web version into web/engine/:
 //   * novapdf_engine_wasm.js + _bg.wasm: crates/engine-wasm compiled to WebAssembly,
-//     with wasm-bindgen's glue for a classic Web Worker (`--target no-modules`);
+//     with wasm-bindgen's glue for a classic Web Worker (`--target no-modules`),
+//     then through binaryen's wasm-opt;
 //   * pdfium.js + pdfium.wasm: PDFium's own WebAssembly build, the same release the
 //     desktop app pins (scripts/fetch-pdfium.mjs), checked against a pinned SHA-256;
 //   * licenses/: the notices of PDFium and the libraries built into it;
@@ -107,6 +108,14 @@ if (have !== want) {
 }
 const built = join(root, "src-tauri", "target", "wasm32-unknown-unknown", profile, "novapdf_engine_wasm.wasm");
 run("wasm-bindgen", ["--target", "no-modules", "--no-typescript", "--out-dir", outDir, built]);
+// Smaller to download: binaryen's optimiser (an npm dev dependency) takes about 7% off
+// the engine compressed. The features are the ones Rust's wasm32 target enables.
+// PDFium's own build gains nothing from it.
+if (!debug) {
+  const engineWasm = join(outDir, "novapdf_engine_wasm_bg.wasm");
+  const features = ["bulk-memory", "nontrapping-float-to-int", "sign-ext", "mutable-globals", "reference-types", "multivalue"];
+  run(process.execPath, [join(root, "node_modules", "binaryen", "bin", "wasm-opt"), "-O3", ...features.map((f) => `--enable-${f}`), engineWasm, "-o", engineWasm]);
+}
 
 // 2. PDFium, unless this release is already there.
 const stampFile = join(outDir, "PDFIUM_VERSION");
