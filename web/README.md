@@ -57,6 +57,13 @@ src/ (the desktop UI, unchanged)
   (sans, serif, mono) and its style; a new worker gets them again. The engine lists
   Noto as a look-alike of Helvetica, Times and Courier, so its usual rules pick it.
   Reading a file fetches no font.
+- **Installable, and offline once loaded** (`installable` in `vite.config.ts`, a build
+  only): `manifest.webmanifest` lets Chrome and Edge install the site as an app, with
+  a file handler, so the installed app is offered for PDFs; those arrive through
+  `launchQueue` (`launch.ts`) and wait for the UI's `take_launch_files`, as launch
+  files do on the desktop. `sw.js` keeps the page, the UI and the engine when it
+  installs, and each font for new text the first time it is used. A new build's
+  worker waits until no tab of the old one is open.
 - **PDFium start-up.** pdfium-render starts PDFium with `PDFium_Init`, which only
   paulocoutinhox's builds export; the worker points it at `FPDF_InitLibrary`.
 
@@ -87,7 +94,7 @@ tests ("did not expect test.use()") even through the wrapper.
 | Bold and italic CJK in new text | The CJK faces are Regular only | Cut Bold too, if wanted |
 | Reading Word equations | Needs Cambria Math: its glyphs are read by Cambria's own glyph numbers, which no other font shares | — |
 | Interface size | The desktop zooms its window; the browser's own zoom does that here | — |
-| Size | ~3.8 MB gzipped on first visit (PDFium 2.4 MB, engine 1.2 MB, UI 0.2 MB; MathJax loads when used) | `wasm-opt`, Brotli on the host |
+| Size | First open of a PDF downloads ~3.6 MB gzipped, ~2.7 MB with Brotli (PDFium 2.5, engine 1.1 after `wasm-opt`); the page alone is ~0.2 MB, and an offline copy is kept after | PDFium's build is already optimised |
 | Files over 256 MB | WebAssembly has 4 GB, shared by PDFium and the engine | — |
 
 ## Releasing

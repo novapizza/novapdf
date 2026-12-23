@@ -76,6 +76,11 @@ async function fakePickers(page: Page) {
     };
     w.__pick = [];
     w.__pickFolder = null;
+    // The installed app's launch queue: the test calls the consumer the page sets.
+    Object.defineProperty(window, "launchQueue", {
+      configurable: true,
+      value: { setConsumer: (f: (p: object) => void) => void (w.__launch = f) },
+    });
     w.showOpenFilePicker = async () => {
       if (!w.__pick.length) throw new DOMException("Cancelled", "AbortError");
       const root = await navigator.storage.getDirectory();
@@ -354,5 +359,36 @@ test("recent files turned off in another tab stay off: this tab keeps nothing mo
   await page.getByRole("switch", { name: "Remember recent files" }).click();
   await page.getByRole("button", { name: "Close settings" }).click();
   await expect(page.getByText("No recent files")).toBeVisible();
+});
+
+test("works offline once loaded: the page, the UI and the engine are kept", async ({ page, context }) => {
+  // The service worker has kept everything once it is active.
+  await page.evaluate(async () => {
+    const reg = await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) await new Promise((r) => navigator.serviceWorker.addEventListener("controllerchange", r, { once: true }));
+    return reg.active?.state;
+  });
+  await context.setOffline(true);
+  await page.reload();
+  await drop(page, [{ name: "sample.pdf", bytes: fixture("sample.pdf") }]);
+  await expect(docTab(page, "sample.pdf")).toBeVisible();
+  await expect.poll(() => page.getByAltText("Page 1").evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(100);
+  await context.setOffline(false);
+});
+
+test("an installed app opens the PDFs the system hands it (launchQueue)", async ({ page }) => {
+  await expect.poll(() => page.evaluate(() => typeof (window as unknown as { __launch?: unknown }).__launch)).toBe("function");
+  await page.evaluate(async (f) => {
+    const root = await navigator.storage.getDirectory();
+    const h = await root.getFileHandle(f.name, { create: true });
+    const out = await h.createWritable();
+    await out.write(new Uint8Array(f.bytes));
+    await out.close();
+    (window as unknown as { __launch: (p: object) => void }).__launch({ files: [h] });
+  }, named("sample.pdf"));
+  await expect(docTab(page, "sample.pdf")).toBeVisible();
+  // It came with a handle, so it is a recent file too.
+  await page.reload();
+  await expect(homeCard(page, "sample.pdf")).toBeVisible();
 });
 

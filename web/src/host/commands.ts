@@ -15,6 +15,7 @@ import { NEEDS_PASSWORD } from "../../../src/lib/types";
 import * as engine from "./engine";
 import { SHIPPED_FAMILIES } from "./fonts";
 import { type Picked, chooseSaveTarget, keepsFiles, pickFiles, pickFolder, takeGrant } from "./files";
+import { takeLaunch } from "./launch";
 import * as library from "./library";
 import type { FileHandle } from "./library";
 
@@ -237,7 +238,7 @@ export const commands = {
     handles.delete(docId as DocId);
     await engine.closeDocument(docId as DocId);
   },
-  take_launch_files: (): string[] => [],
+  take_launch_files: (): string[] => takeLaunch(),
 
   // Word import needs docxide-pdf in WebAssembly; not in the web version yet.
   word_import_available: () => false,
