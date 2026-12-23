@@ -463,7 +463,9 @@ export interface HomeItem {
 export interface HomeView {
   source: "recent" | "folder";
   folderName: string | null;
-  state: "ok" | "off" | "missing";
+  /** "ask": the web version's Home folder, which the browser must be allowed to read
+   *  again (after a reload); the desktop never sends it. */
+  state: "ok" | "off" | "missing" | "ask";
   items: HomeItem[];
 }
 

@@ -338,6 +338,15 @@ describe("Home", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
+  it("a folder the browser must allow again offers Allow access (web version)", () => {
+    const onAllow = vi.fn();
+    render(<Home view={view([], { source: "folder", folderName: "Invoices", state: "ask" })} onOpen={vi.fn()} onChooseFolder={vi.fn()} onAllow={onAllow} />);
+    expect(screen.getByText("Allow access to this folder")).toBeInTheDocument();
+    expect(screen.getByText("Invoices")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Allow access" }));
+    expect(onAllow).toHaveBeenCalledTimes(1);
+  });
+
   it("a missing folder offers Choose folder…", () => {
     const { onChooseFolder } = show(view([], { source: "folder", folderName: "Invoices", state: "missing" }));
     expect(screen.getByText("Can't find this folder")).toBeInTheDocument();
