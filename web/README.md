@@ -20,14 +20,24 @@ src/ (the desktop UI, unchanged)
 - **The UI is not forked.** `web/vite.config.ts` aliases the four `@tauri-apps/api`
   modules the UI imports to `web/src/tauri/`, so `api.ts` and every component run as on
   the desktop. The commands answer with the same results and messages.
-- **One engine worker.** Requests are the desktop's `protocol::Request`, as JSON.
-  `engine.ts` keeps each document's bytes and password: if the engine aborts (a panic
-  in WebAssembly can't be caught), a new worker starts and documents open again in it
-  as they are next used.
+- **Two engine workers**, as the desktop's two lanes: one for the page view, text,
+  edits and saves, one for thumbnails, prints and Home covers, so a flood of
+  thumbnails never holds up editing. Requests are the desktop's `protocol::Request`,
+  as JSON. `engine.ts` keeps each document's bytes and password: a worker opens a
+  document when it first needs it, and if the engine aborts (a panic in WebAssembly
+  can't be caught) a new worker starts and opens them again. The background worker
+  stops after 30 s idle, which frees its copies.
 - **Files.** Chrome and Edge use the File System Access dialogs; other browsers a file
-  input and a download. Dropped files become grants (`web:N`), as dropped paths do on
-  the desktop. The save dialog is asked for before the PDF is built, because a browser
-  shows it only shortly after a click.
+  input and a download. Dropped and picked files become grants (`web:N`), as dropped
+  paths do on the desktop. The save dialog is asked for before the PDF is built, because
+  a browser shows it only shortly after a click; it starts in the folder of the file
+  the first page came from.
+- **Recent files and Home** (`library.ts`): Chrome and Edge give a handle with each
+  picked or dropped file, and a folder picked for Home; they are kept in IndexedDB and
+  opened again later. After a reload the browser may want the user to allow them
+  again: opening a recent file asks (it follows a click), a Home folder shows "Allow
+  access", and a recent file's cover is drawn once it has been allowed. Other browsers
+  give no handles, so nothing is kept there.
 - **Engine differences** are in the engine itself, behind `cfg(target_arch = "wasm32")`
   (`pdf.rs`, `edit.rs`): PDFium has its own WebAssembly heap, so renders and pictures
   are copied across it, and saves use pdfium-render's writer layout. pdfium-render's
@@ -71,14 +81,12 @@ tests ("did not expect test.use()") even through the wrapper.
 
 | | Why | Next step |
 |---|---|---|
-| Recent files, Home folder | A browser can't open a file again by path | Keep File System Access handles in IndexedDB (Chrome, Edge) |
-| Saving back over the opened file | Saves always ask where | Keep the open's file handle and write to it |
+| Recent files, Home folder in Firefox and Safari | They give no file handles to keep | — |
 | Word import | docxide-pdf is not built for WebAssembly yet | Build the engine's `docx` feature for wasm32 |
 | Arabic, Hebrew, Thai, Indic scripts in new text | The engine places characters one by one, with no shaping or right-to-left order (the desktop too) | A text shaper in the engine first; then fonts |
 | Bold and italic CJK in new text | The CJK faces are Regular only | Cut Bold too, if wanted |
-| Reading Word equations | Needs Cambria Math installed | A free math font with the same glyph coverage |
+| Reading Word equations | Needs Cambria Math: its glyphs are read by Cambria's own glyph numbers, which no other font shares | — |
 | Interface size | The desktop zooms its window; the browser's own zoom does that here | — |
-| Two engine workers | One worker: thumbnails and the page view share it | A second worker for thumbnails |
 | Size | ~3.8 MB gzipped on first visit (PDFium 2.4 MB, engine 1.2 MB, UI 0.2 MB; MathJax loads when used) | `wasm-opt`, Brotli on the host |
 | Files over 256 MB | WebAssembly has 4 GB, shared by PDFium and the engine | — |
 
