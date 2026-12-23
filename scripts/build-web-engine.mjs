@@ -26,7 +26,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -118,8 +118,7 @@ const present =
 if (present) {
   console.log(`[web-engine] PDFium ${PDFIUM_RELEASE} already present.`);
 } else {
-  const work = join(tmpdir(), `novapdf-pdfium-wasm-${Date.now()}`);
-  mkdirSync(work, { recursive: true });
+  const work = mkdtempSync(join(tmpdir(), "novapdf-pdfium-wasm-"));
   try {
     const url = `https://github.com/bblanchon/pdfium-binaries/releases/download/${encodeURIComponent(PDFIUM_RELEASE)}/${PDFIUM_WASM.asset}`;
     console.log(`[web-engine] Downloading ${url}`);
@@ -174,8 +173,7 @@ const fontsPresent =
 if (fontsPresent) {
   console.log("[web-engine] Fonts already present.");
 } else {
-  const work = join(tmpdir(), `novapdf-fonts-${Date.now()}`);
-  mkdirSync(work, { recursive: true });
+  const work = mkdtempSync(join(tmpdir(), "novapdf-fonts-"));
   try {
     rmSync(fontsDir, { recursive: true, force: true });
     mkdirSync(fontsDir, { recursive: true });
@@ -210,29 +208,24 @@ if (cjkPresent) {
     console.error("[web-engine] The CJK fonts need Python with fontTools: pip install fonttools");
     process.exit(1);
   }
-  const work = join(tmpdir(), `novapdf-cjk-${Date.now()}`);
-  mkdirSync(work, { recursive: true });
+  const work = mkdtempSync(join(tmpdir(), "novapdf-cjk-"));
   try {
     const raw = (path) => `https://raw.githubusercontent.com/google/fonts/${CJK_COMMIT}/ofl/${path}`;
-    // The instancer; each download goes in a folder of its own.
-    const script = join(work, "instance.py");
-    writeFileSync(
-      script,
-      [
-        "import sys",
-        "from fontTools.ttLib import TTFont",
-        "from fontTools.varLib import instancer",
-        "font = instancer.instantiateVariableFont(TTFont(sys.argv[1]), {'wght': 400}, updateFontNames=True)",
-        "font.save(sys.argv[2])",
-      ].join("\n"),
-    );
+    // The instancer, passed inline: no code is read from the temporary folder.
+    const instance = [
+      "import sys",
+      "from fontTools.ttLib import TTFont",
+      "from fontTools.varLib import instancer",
+      "font = instancer.instantiateVariableFont(TTFont(sys.argv[1]), {'wght': 400}, updateFontNames=True)",
+      "font.save(sys.argv[2])",
+    ].join("\n");
     for (const f of CJK_FONTS) {
       const dir = join(work, f.name);
       mkdirSync(dir);
       const variable = join(dir, "variable.ttf");
       await download(raw(`${f.dir}/${f.name}%5Bwght%5D.ttf`), f.sha256, variable);
       console.log(`[web-engine] Cutting ${f.name} to Regular`);
-      execFileSync("python", ["-I", script, variable, join(fontsDir, `${f.name}-Regular.ttf`)], { stdio: "inherit" });
+      execFileSync("python", ["-I", "-c", instance, variable, join(fontsDir, `${f.name}-Regular.ttf`)], { stdio: "inherit" });
     }
     // One license for the four (Adobe's copyright, SIL OFL 1.1).
     const res = await fetch(raw("notosansjp/OFL.txt"));
