@@ -43,6 +43,7 @@ describe("api", () => {
     const menu = { hasTab: true, canSave: false, modal: false, view: "grid" as const };
     await api.setMenuState(menu);
     await api.listHome();
+    await api.listHome(true);
     await api.setHomeRecent();
     await api.chooseHomeFolder();
     await api.openHome(5);
@@ -66,7 +67,7 @@ describe("api", () => {
     expect(tauriMock.calls("layout_text")).toEqual([{ args: { text: "hi", font, size: 12, width: 100 } }]);
     expect(tauriMock.calls("save_with_dialog")).toEqual([{ args: save }]);
     expect(tauriMock.calls("set_menu_state")).toEqual([{ state: menu }]);
-    expect(tauriMock.calls("list_home")).toEqual([{}]);
+    expect(tauriMock.calls("list_home")).toEqual([{}, { ask: true }]);
     expect(tauriMock.calls("set_home_recent")).toEqual([{}]);
     expect(tauriMock.calls("choose_home_folder")).toEqual([{}]);
     expect(tauriMock.calls("open_home")).toEqual([{ id: 5 }]);

@@ -937,6 +937,18 @@ describe("App: Home", () => {
     await waitFor(() => expect(card("a.pdf")).not.toHaveAttribute("aria-current"));
   });
 
+  it("Allow access lists Home again, asking the browser (web version)", async () => {
+    tauriMock.handle("list_home", (a) =>
+      a?.ask
+        ? { source: "folder", folderName: "Invoices", state: "ok", items: [{ id: 1, fileName: "a.pdf", stamp: "1", open: false }] }
+        : { source: "folder", folderName: "Invoices", state: "ask", items: [] },
+    );
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "Allow access" }));
+    expect(await screen.findByRole("button", { name: "a.pdf" })).toBeInTheDocument();
+    expect(tauriMock.calls("list_home").some((c) => c?.ask === true)).toBe(true);
+  });
+
   it("a slow Home reply never overwrites a newer one", async () => {
     const answers: ((names: string[]) => void)[] = [];
     tauriMock.handle(

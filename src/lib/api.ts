@@ -93,7 +93,8 @@ export const api = {
     return new Blob([bytes], { type: req.format === "png" ? "image/png" : "image/jpeg" });
   },
 
-  listHome: () => invoke<HomeView>("list_home"),
+  /** `ask`: the user clicked to allow Home's folder (the web version asks the browser). */
+  listHome: (ask = false) => invoke<HomeView>("list_home", ask ? { ask } : undefined),
   setHomeRecent: () => invoke<HomeView>("set_home_recent"),
   chooseHomeFolder: () => invoke<HomeView | null>("choose_home_folder"),
   openHome: (id: number) => invoke<OpenOutcome>("open_home", { id }),

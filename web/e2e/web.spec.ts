@@ -37,12 +37,15 @@ async function drop(page: Page, files: { name: string; bytes: Buffer | Uint8Arra
   }, files.map((f) => ({ name: f.name, bytes: [...f.bytes] })));
 }
 
-/** Saves go to `window.__saved` instead of the browser's save dialog. */
+/** Saves go to `window.__saved` instead of the browser's save dialog; whether each
+ *  dialog was asked to start near a file goes to `window.__savedNear`. */
 async function catchSaves(page: Page) {
   await page.addInitScript(() => {
     const saved: number[][] = [];
-    (window as unknown as { __saved: number[][] }).__saved = saved;
-    (window as unknown as { showSaveFilePicker: unknown }).showSaveFilePicker = async (opts: { suggestedName: string }) => ({
+    const near: boolean[] = [];
+    (window as unknown as { __saved: number[][]; __savedNear: boolean[] }).__saved = saved;
+    (window as unknown as { __savedNear: boolean[] }).__savedNear = near;
+    (window as unknown as { showSaveFilePicker: unknown }).showSaveFilePicker = async (opts: { suggestedName: string; startIn?: unknown }) => (near.push(Boolean(opts.startIn)), {
       name: opts.suggestedName,
       createWritable: async () => {
         const parts: Blob[] = [];
@@ -54,6 +57,43 @@ async function catchSaves(page: Page) {
     });
   });
 }
+
+type Named = { name: string; bytes: number[] };
+
+/** The browser's open and folder dialogs answer with files the test names, written
+ *  to the site's private storage (OPFS) first: real handles, which IndexedDB keeps
+ *  across a reload as it keeps the ones a user picks. */
+async function fakePickers(page: Page) {
+  await page.addInitScript(() => {
+    const w = window as unknown as Record<string, unknown> & { __pick: Named[]; __pickFolder: { name: string; files: Named[] } | null };
+    type Dir = FileSystemDirectoryHandle;
+    const write = async (dir: Dir, f: Named) => {
+      const h = await dir.getFileHandle(f.name, { create: true });
+      const out = await h.createWritable();
+      await out.write(new Uint8Array(f.bytes));
+      await out.close();
+      return h;
+    };
+    w.__pick = [];
+    w.__pickFolder = null;
+    w.showOpenFilePicker = async () => {
+      if (!w.__pick.length) throw new DOMException("Cancelled", "AbortError");
+      const root = await navigator.storage.getDirectory();
+      return Promise.all(w.__pick.map((f) => write(root, f)));
+    };
+    w.showDirectoryPicker = async () => {
+      const want = w.__pickFolder;
+      if (!want) throw new DOMException("Cancelled", "AbortError");
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(want.name, { create: true });
+      for (const f of want.files) await write(dir, f);
+      return dir;
+    };
+  });
+}
+
+const named = (name: string): Named => ({ name, bytes: [...fixture(name)] });
+const homeCard = (page: Page, name: string) => page.getByRole("list", { name: "Home" }).getByRole("button", { name, exact: true });
+const homeButton = (page: Page) => page.getByRole("button", { name: "Home", exact: true });
 
 async function lastSave(page: Page): Promise<Uint8Array> {
   return new Uint8Array(await page.evaluate(() => (window as unknown as { __saved: number[][] }).__saved.at(-1) ?? []));
@@ -81,6 +121,7 @@ async function paragraphTexts(page: Page, n: number): Promise<string[]> {
 
 test.beforeEach(async ({ page }) => {
   await catchSaves(page);
+  await fakePickers(page);
   await page.goto("/");
 });
 
@@ -93,6 +134,8 @@ test("opens a dropped PDF and renders its pages with the engine in WebAssembly",
   await expect.poll(() => page.getByAltText("Page 1").evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(100);
   // Reading needs no shipped font: they are fetched only for new text that needs one.
   expect(fonts).toEqual([]);
+  // Thumbnails render in a second engine worker, so they never hold up the page view.
+  await expect.poll(() => page.workers().length).toBe(2);
 });
 
 test("edits a paragraph, saves, and the saved PDF has the new text", async ({ page }) => {
@@ -226,3 +269,60 @@ test("refuses a file that is not a PDF", async ({ page }) => {
   await drop(page, [{ name: "not-a.pdf", bytes: fixture("not-a.pdf") }]);
   await expect(toast(page, "This file isn't a PDF.")).toBeVisible();
 });
+
+test("a picked file is a recent file: Home shows its cover after a reload and opens it", async ({ page }) => {
+  await page.evaluate((f) => ((window as unknown as { __pick: Named[] }).__pick = [f]), named("sample.pdf"));
+  await page.getByRole("button", { name: /^Open$/ }).click();
+  await expect(docTab(page, "sample.pdf")).toBeVisible();
+  // The save dialog starts where the file is, as on the desktop.
+  await page.getByRole("button", { name: /Save as/ }).click();
+  await expect(toast(page, "Saved to sample-edited.pdf")).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { __savedNear: boolean[] }).__savedNear)).toEqual([true]);
+
+  await page.reload();
+  const card = homeCard(page, "sample.pdf");
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("3 pages");
+  await expect(card.locator("img")).toBeVisible();
+  // Flipping keeps the file open in the background worker.
+  await card.hover();
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(card).toContainText("2 / 3");
+
+  await card.click();
+  await expect(docTab(page, "sample.pdf")).toBeVisible();
+  await expect.poll(() => page.getByAltText("Page 1").evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(100);
+});
+
+test("a Home folder lists its PDFs; a broken one gets the failed card and a protected one the lock", async ({ page }) => {
+  await page.evaluate(
+    (files) => ((window as unknown as { __pickFolder: unknown }).__pickFolder = { name: "Invoices", files }),
+    [named("sample.pdf"), named("protected.pdf"), named("not-a.pdf")],
+  );
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "A folder" }).click();
+  await page.getByRole("button", { name: "Close settings" }).click();
+
+  await expect(homeCard(page, "sample.pdf").locator("img")).toBeVisible();
+  await expect(homeCard(page, "not-a.pdf").getByRole("img", { name: "Couldn't render" })).toBeVisible();
+  await expect(homeCard(page, "protected.pdf").getByRole("img", { name: "Protected" })).toBeVisible();
+
+  // Kept across a reload.
+  await page.reload();
+  await expect(homeCard(page, "sample.pdf").locator("img")).toBeVisible();
+  await homeCard(page, "protected.pdf").click();
+  await expect(page.getByRole("dialog", { name: "Enter password" })).toBeVisible();
+});
+
+test("recent files off: nothing is kept, and Home says so", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("switch", { name: "Remember recent files" }).click();
+  await page.getByRole("button", { name: "Close settings" }).click();
+  await page.evaluate((f) => ((window as unknown as { __pick: Named[] }).__pick = [f]), named("sample.pdf"));
+  await page.getByRole("button", { name: /^Open$/ }).click();
+  await expect(docTab(page, "sample.pdf")).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("Recent files are off in Settings")).toBeVisible();
+  await expect(homeButton(page)).toBeVisible();
+});
+

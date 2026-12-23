@@ -224,7 +224,14 @@ function Empty(p: { icon: IconName; text: string; children?: React.ReactNode }) 
 const NOTE = "mt-1 text-[10px] font-medium text-fg-secondary";
 
 /** The recent files or a folder's PDFs as cards with their first page. */
-export function Home(props: { view: HomeView | null; width?: number; onOpen: (item: HomeItem) => void; onChooseFolder: () => void }) {
+export function Home(props: {
+  view: HomeView | null;
+  width?: number;
+  onOpen: (item: HomeItem) => void;
+  onChooseFolder: () => void;
+  /** The web version: lets the browser read Home's folder again. */
+  onAllow?: () => void;
+}) {
   // Home hid: the flipped file goes at once, not after the linger.
   useEffect(() => () => releaseNow(), []);
 
@@ -236,6 +243,16 @@ export function Home(props: { view: HomeView | null; width?: number; onOpen: (it
         {view.folderName && <p className={NOTE}>{view.folderName}</p>}
         <button type="button" className={`${BUTTON} mt-2`} onClick={props.onChooseFolder}>
           Choose folder…
+        </button>
+      </Empty>
+    );
+  }
+  if (view.source === "folder" && view.state === "ask") {
+    return (
+      <Empty icon="home_folder" text="Allow access to this folder">
+        {view.folderName && <p className={NOTE}>{view.folderName}</p>}
+        <button type="button" className={`${BUTTON} mt-2`} onClick={props.onAllow}>
+          Allow access
         </button>
       </Empty>
     );

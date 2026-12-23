@@ -4,6 +4,7 @@
 
 import type {
   DocId,
+  HomeItem,
   HomeView,
   OpenOutcome,
   PageInfo,
@@ -13,7 +14,9 @@ import type {
 import { NEEDS_PASSWORD } from "../../../src/lib/types";
 import * as engine from "./engine";
 import { SHIPPED_FAMILIES } from "./fonts";
-import { chooseSaveTarget, pickFiles, takeGrant } from "./files";
+import { type Picked, chooseSaveTarget, keepsFiles, pickFiles, pickFolder, takeGrant } from "./files";
+import * as library from "./library";
+import type { FileHandle } from "./library";
 
 declare const __APP_VERSION__: string;
 
@@ -37,7 +40,10 @@ const turns = new Map<DocId, number[]>();
 /** Files open this session, so opening the same file again gives the same document. */
 const openFiles = new Map<string, { docId: DocId; pages: PageInfo[] }>();
 /** Files waiting for their password, by the id the UI was given. */
-const locked = new Map<number, File>();
+const locked = new Map<number, Picked>();
+/** The handle each open document came from, where the browser gave one: saves start
+ *  in its folder. */
+const handles = new Map<DocId, FileHandle>();
 
 const identity = (f: File) => `${f.name}\u0000${f.size}\u0000${f.lastModified}`;
 
@@ -50,14 +56,18 @@ function isPdf(head: Uint8Array): boolean {
   return false;
 }
 
-/** Opens a file, with its password when `unlock` names the entry waiting for one. */
-async function openFile(file: File, unlock?: { id: number; password: string }): Promise<OpenOutcome> {
+/** Opens a file, with its password when `unlock` names the entry waiting for one.
+ *  A file that opens goes to the top of the recent files, when it has a handle. */
+async function openFile(picked: Picked, unlock?: { id: number; password: string }): Promise<OpenOutcome> {
+  const { file, handle } = picked;
   const fileName = file.name || "document.pdf";
-  const opened = (docId: DocId, pages: PageInfo[]): OpenOutcome => ({
-    fileName,
-    document: { docId, fileName, pages, protected: engine.passwordOf(docId) !== null },
-    error: null,
-  });
+  const opened = (docId: DocId, pages: PageInfo[]): OpenOutcome => {
+    if (handle) {
+      if (!handles.has(docId)) handles.set(docId, handle);
+      void library.recordOpened(handle);
+    }
+    return { fileName, document: { docId, fileName, pages, protected: engine.passwordOf(docId) !== null }, error: null };
+  };
   const key = identity(file);
   const known = openFiles.get(key);
   if (known) {
@@ -86,7 +96,7 @@ async function openFile(file: File, unlock?: { id: number; password: string }): 
     if (message === NEEDS_PASSWORD) {
       if (unlock) return { fileName, document: null, error: "Wrong password", locked: unlock.id };
       const id = nextLocked++;
-      locked.set(id, file);
+      locked.set(id, picked);
       return { fileName, document: null, error: null, locked: id };
     }
     if (unlock) locked.delete(unlock.id);
@@ -123,8 +133,74 @@ function safeFileName(name: string): string {
   return /\.pdf$/i.test(named) ? named : `${named}.pdf`;
 }
 
-let recentEnabled = localStorage.getItem("novapdf.web.recent") !== "off";
-const recentView = (): RecentView => ({ enabled: recentEnabled, items: [] });
+const recentView = (): Promise<RecentView> => library.recentView();
+
+/** Home's ids, as the desktop's `Home` keeps them: stable for a file while it is
+ *  listed (by its name in the folder, or its place in the recent files), so a card
+ *  keeps its cover between views. */
+const homeIds = new Map<string, number>();
+const homeHandles = new Map<number, FileHandle>();
+let nextHome = 1;
+/** The desktop's `MAX_HOME_IDS`. */
+const MAX_HOME_IDS = 5000;
+
+function homeId(key: string, handle: FileHandle): number {
+  let id = homeIds.get(key);
+  if (id === undefined) {
+    id = nextHome++;
+    homeIds.set(key, id);
+  }
+  homeHandles.set(id, handle);
+  return id;
+}
+
+/** Reads a file Home or the recent files name, asking for permission when the user
+ *  just clicked. A file that is gone comes off the recent files. */
+async function readKept(handle: FileHandle, ask: boolean, recentId?: number): Promise<Picked | OpenOutcome> {
+  if (!(await library.mayRead(handle, ask))) return failed(handle.name, "The browser didn't allow opening this file again.");
+  try {
+    return { file: await handle.getFile(), handle };
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "NotFoundError") {
+      if (recentId !== undefined) await library.removeRecent(recentId);
+      return failed(handle.name, recentId !== undefined ? "It was moved or deleted, so it's off the list now" : "It was moved or deleted");
+    }
+    return failed(handle.name, `Could not read the file: ${e instanceof Error ? e.message : e}`);
+  }
+}
+
+const isOutcome = (r: Picked | OpenOutcome): r is OpenOutcome => "error" in r;
+
+/** What Home shows. `ask`: the user just clicked, so the browser may ask to allow
+ *  the folder again; without a click a folder not allowed yet shows "ask". */
+async function homeView(ask = false): Promise<HomeView> {
+  if (homeIds.size > MAX_HOME_IDS) {
+    homeIds.clear();
+    homeHandles.clear();
+  }
+  const open = new Set(openFiles.keys());
+  const items = (listed: library.Listed[], keyOf: (l: library.Listed, i: number) => string): HomeItem[] =>
+    listed.map((l, i) => ({
+      id: homeId(keyOf(l, i), l.handle),
+      fileName: l.handle.name,
+      stamp: l.stamp,
+      open: l.file !== null && open.has(identity(l.file)),
+    }));
+  const dir = await library.homeFolder();
+  if (dir) {
+    const base = { source: "folder" as const, folderName: dir.name };
+    if (!(await library.mayRead(dir, ask))) return { ...base, state: "ask", items: [] };
+    try {
+      return { ...base, state: "ok", items: items(await library.listFolder(dir), (l) => `f:${l.handle.name}`) };
+    } catch {
+      return { ...base, state: "missing", items: [] };
+    }
+  }
+  const view = await library.recentView();
+  if (!view.enabled) return { source: "recent", folderName: null, state: "off", items: [] };
+  const listed = await library.listRecent();
+  return { source: "recent", folderName: null, state: "ok", items: items(listed, (_, i) => `r:${view.items[i]?.id}`) };
+}
 
 interface OutputPage {
   docId: DocId;
@@ -144,15 +220,15 @@ export const commands = {
   async open_dropped({ paths }: Args): Promise<OpenOutcome[]> {
     const out: OpenOutcome[] = [];
     for (const id of paths as string[]) {
-      const file = takeGrant(id);
-      out.push(file ? await openFile(file) : failed("document.pdf", "This file is no longer available."));
+      const picked = takeGrant(id);
+      out.push(picked ? await openFile(picked) : failed("document.pdf", "This file is no longer available."));
     }
     return out;
   },
   async unlock_file({ lockedId, password }: Args): Promise<OpenOutcome> {
-    const file = locked.get(lockedId as number);
-    if (!file) throw "This file is no longer waiting for a password.";
-    return openFile(file, { id: lockedId as number, password: password as string });
+    const picked = locked.get(lockedId as number);
+    if (!picked) throw "This file is no longer waiting for a password.";
+    return openFile(picked, { id: lockedId as number, password: password as string });
   },
   discard_locked({ lockedId }: Args): void {
     locked.delete(lockedId as number);
@@ -160,6 +236,7 @@ export const commands = {
   async close_document({ docId }: Args): Promise<void> {
     for (const [key, v] of openFiles) if (v.docId === docId) openFiles.delete(key);
     turns.delete(docId as DocId);
+    handles.delete(docId as DocId);
     await engine.closeDocument(docId as DocId);
   },
   take_launch_files: (): string[] => [],
@@ -172,33 +249,76 @@ export const commands = {
   },
 
   // ---------- recent files and Home ----------
-  // A browser can't open a file again by its path. Recent files and Home folders
-  // need the File System Access handles kept in IndexedDB: not yet.
+  // Kept as File System Access handles (./library.ts): Chrome and Edge. Other
+  // browsers give no handles, so nothing is recorded there.
   list_recent: recentView,
-  open_recent(): never {
-    throw "This file is no longer available.";
+  async open_recent({ id }: Args): Promise<OpenOutcome> {
+    const handle = await library.recentHandle(id as number);
+    if (!handle) return failed("", "It's no longer in recent files.");
+    const read = await readKept(handle, true, id as number);
+    return isOutcome(read) ? read : openFile(read);
   },
-  remove_recent: recentView,
-  clear_recent: recentView,
-  set_recent_enabled({ enabled }: Args): RecentView {
-    recentEnabled = Boolean(enabled);
-    localStorage.setItem("novapdf.web.recent", recentEnabled ? "on" : "off");
+  async remove_recent({ id }: Args): Promise<RecentView> {
+    await library.removeRecent(id as number);
     return recentView();
   },
-  list_home: (): HomeView => ({ source: "recent", folderName: null, state: recentEnabled ? "ok" : "off", items: [] }),
-  set_home_recent: (): HomeView => commands.list_home(),
-  choose_home_folder: (): HomeView | null => null,
-  open_home(): never {
-    throw "This file is no longer available.";
+  async clear_recent(): Promise<RecentView> {
+    await library.clearRecent();
+    return recentView();
   },
-  render_cover(): never {
-    throw "This file is no longer available.";
+  async set_recent_enabled({ enabled }: Args): Promise<RecentView> {
+    await library.setRecentEnabled(Boolean(enabled));
+    return recentView();
   },
-  release_cover_hold(): void {},
+  // A click on "Allow access" lists Home again with the user's gesture behind it.
+  list_home: ({ ask }: Args = {}): Promise<HomeView> => homeView(Boolean(ask)),
+  async set_home_recent(): Promise<HomeView> {
+    await library.setHomeFolder(null);
+    return homeView();
+  },
+  async choose_home_folder(): Promise<HomeView | null> {
+    if (!keepsFiles()) throw "This browser can't keep a folder for Home. Chrome and Edge can.";
+    const dir = await pickFolder(await library.homeFolder());
+    if (!dir) return null;
+    await library.setHomeFolder(dir);
+    homeIds.clear();
+    homeHandles.clear();
+    return homeView();
+  },
+  async open_home({ id }: Args): Promise<OpenOutcome> {
+    const handle = homeHandles.get(id as number);
+    if (!handle) return failed("", "It's no longer on Home.");
+    const read = await readKept(handle, true);
+    return isOutcome(read) ? read : openFile(read);
+  },
+  /** One page of a Home file: `[page count, u32 LE][JPEG]`, as on the desktop. */
+  async render_cover({ args }: Args): Promise<ArrayBuffer> {
+    const a = args as { id: number; pageIndex: number; width: number; hold: boolean };
+    if (!(a.pageIndex >= 0) || !(a.width >= 16 && a.width <= 1200)) throw "Cover page or size is invalid.";
+    const handle = homeHandles.get(a.id);
+    if (!handle) throw "It's no longer on Home.";
+    const bytes = async () => {
+      const read = await readKept(handle, false);
+      if (isOutcome(read)) throw read.error;
+      if (read.file.size > MAX_FILE_BYTES) throw "Files over 256 MB can't be opened in the browser.";
+      const b = new Uint8Array(await read.file.arrayBuffer());
+      if (!isPdf(b.subarray(0, HEAD))) throw "This file isn't a PDF.";
+      return b;
+    };
+    const { pages, jpeg } = await engine.cover(a.id, bytes, a.pageIndex, a.width, a.hold);
+    if (!(jpeg[0] === 0xff && jpeg[1] === 0xd8 && jpeg[2] === 0xff)) throw "The PDF engine returned an invalid image.";
+    const out = new Uint8Array(4 + jpeg.length);
+    new DataView(out.buffer).setUint32(0, pages, true);
+    out.set(jpeg, 4);
+    return out.buffer;
+  },
+  release_cover_hold: (): Promise<void> => engine.releaseCover(),
 
   // ---------- reading ----------
   async render_page({ args }: Args): Promise<ArrayBuffer> {
-    const a = args as { docId: DocId; pageIndex: number; width: number; format: string; rotation: number; edits: unknown; watermark: unknown };
+    const a = args as { docId: DocId; pageIndex: number; width: number; format: string; rotation: number; edits: unknown; watermark: unknown; priority?: string };
+    // The page view has its own worker; thumbnails and prints share the other.
+    const lane = a.priority === "view" || a.priority === undefined ? "view" : "background";
     const { bytes } = await engine.call({
       op: "render",
       docId: a.docId,
@@ -208,7 +328,7 @@ export const commands = {
       rotation: engineRotation(a.docId, a.pageIndex, a.rotation),
       edits: a.edits,
       watermark: a.watermark,
-    });
+    }, undefined, lane);
     if (!isImage(bytes)) throw "The PDF engine returned an invalid image.";
     return bytes.slice().buffer;
   },
@@ -225,8 +345,9 @@ export const commands = {
 
   // ---------- pictures ----------
   async pick_image(): Promise<number | null> {
-    const [file] = await pickFiles(PICTURE_KIND, false);
-    if (!file) return null;
+    const [picked] = await pickFiles(PICTURE_KIND, false);
+    if (!picked) return null;
+    const { file } = picked;
     if (file.size > MAX_IMAGE_BYTES) throw "Pictures over 25 MB can't be used.";
     const id = nextPicture++;
     await engine.addPicture(id, new Uint8Array(await file.arrayBuffer()));
@@ -240,7 +361,7 @@ export const commands = {
   async save_with_dialog({ args }: Args) {
     const a = args as { pages: OutputPage[]; watermark: unknown; sanitize: boolean; suggestedName: string; compress?: string };
     if (a.pages.length === 0) throw "There are no pages to save.";
-    const target = await chooseSaveTarget(safeFileName(a.suggestedName));
+    const target = await chooseSaveTarget(safeFileName(a.suggestedName), handles.get(a.pages[0].docId));
     if (!target) return null;
     // Encrypted with the password of the first page (in page order) from a protected
     // file; pages from files with other passwords get a warning, as on the desktop.

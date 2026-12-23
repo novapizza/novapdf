@@ -268,6 +268,8 @@ export default function App() {
   const chooseHomeFolder = () =>
     api.chooseHomeFolder().then(latestHome(), (e) => sayError("Couldn't choose the folder", e));
   const homeRecent = () => api.setHomeRecent().then(latestHome(), (e) => sayError("Couldn't change Home", e));
+  /** The web version: the browser asks to let the page read Home's folder again. */
+  const allowHome = () => api.listHome(true).then(latestHome(), (e) => sayError("Couldn't open the folder", e));
 
   // ---------- updates ----------
   // Released builds check at launch and every few hours. With automatic updates on
@@ -1290,7 +1292,7 @@ export default function App() {
             onChooseHomeFolder={chooseHomeFolder}
           />
         ) : homeShown ? (
-          <Home view={homeShownView} width={thumbWidth} onOpen={openHome} onChooseFolder={chooseHomeFolder} />
+          <Home view={homeShownView} width={thumbWidth} onOpen={openHome} onChooseFolder={chooseHomeFolder} onAllow={allowHome} />
         ) : !hasDoc ? (
           <Placeholder onOpen={() => openFiles("tabs")} />
         ) : inDoc ? (
