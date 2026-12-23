@@ -64,6 +64,7 @@ src/ (the desktop UI, unchanged)
   files do on the desktop. `sw.js` keeps the page, the UI and the engine when it
   installs, and each font for new text the first time it is used. A new build's
   worker waits until no tab of the old one is open.
+- **Desktop-only parts are hidden** with `isWeb()` (`src/lib/platform.ts`; `VITE_PLATFORM` is set in `vite.config.ts`): interface size (the browser zooms) and updates (a site is always current) in Settings and Commands. Home with no recent files is a welcome screen for first visits (`src/components/Welcome.tsx`).
 - **PDFium start-up.** pdfium-render starts PDFium with `PDFium_Init`, which only
   paulocoutinhox's builds export; the worker points it at `FPDF_InitLibrary`.
 

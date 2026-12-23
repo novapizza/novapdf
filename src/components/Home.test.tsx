@@ -347,6 +347,39 @@ describe("Home", () => {
     expect(onAllow).toHaveBeenCalledTimes(1);
   });
 
+  describe("the web version's first visit", () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("with no recent files Home is the welcome, whose Open PDF opens files", () => {
+      vi.stubEnv("VITE_PLATFORM", "web");
+      const onOpenFile = vi.fn();
+      render(<Home view={view([])} onOpen={vi.fn()} onChooseFolder={vi.fn()} onOpenFile={onOpenFile} />);
+      expect(screen.getByRole("heading", { name: "Edit PDFs in your browser" })).toBeInTheDocument();
+      expect(screen.getByText(/never leave this device/)).toBeInTheDocument();
+      expect(within(screen.getByRole("list", { name: "What you can do" })).getAllByRole("listitem")).toHaveLength(3);
+      fireEvent.click(screen.getByRole("button", { name: "Open PDF" }));
+      expect(onOpenFile).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText("No recent files")).toBeNull();
+    });
+
+    it("recent files off shows the welcome too; an empty folder and a list with files don't", () => {
+      vi.stubEnv("VITE_PLATFORM", "web");
+      const { rerender } = render(<Home view={view([], { state: "off" })} onOpen={vi.fn()} onChooseFolder={vi.fn()} />);
+      // Without onOpenFile the button does nothing rather than fail.
+      fireEvent.click(screen.getByRole("button", { name: "Open PDF" }));
+      rerender(<Home view={view([], { source: "folder", folderName: "Invoices" })} onOpen={vi.fn()} onChooseFolder={vi.fn()} />);
+      expect(screen.getByText("No PDFs in this folder")).toBeInTheDocument();
+      rerender(<Home view={view([item(1, "a.pdf")])} onOpen={vi.fn()} onChooseFolder={vi.fn()} />);
+      expect(screen.queryByRole("heading", { name: "Edit PDFs in your browser" })).toBeNull();
+    });
+
+    it("the desktop app keeps its empty state", () => {
+      render(<Home view={view([])} onOpen={vi.fn()} onChooseFolder={vi.fn()} />);
+      expect(screen.getByText("No recent files")).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Edit PDFs in your browser" })).toBeNull();
+    });
+  });
+
   it("a missing folder offers Choose folder…", () => {
     const { onChooseFolder } = show(view([], { source: "folder", folderName: "Invoices", state: "missing" }));
     expect(screen.getByText("Can't find this folder")).toBeInTheDocument();

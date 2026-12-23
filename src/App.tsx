@@ -52,6 +52,7 @@ import { useTheme } from "./hooks/use-theme";
 import { useShowThemeButton } from "./hooks/use-theme-button";
 import { useNativeFocus } from "./hooks/use-native-focus";
 import { initInterfaceSize, setInterfaceSize, stepInterfaceSize, useInterfaceSize } from "./lib/interfaceSize";
+import { isWeb } from "./lib/platform";
 import { UPDATE_CHECK_INTERVAL_MS, useAutoUpdate } from "./lib/autoUpdate";
 import { APP_NAME } from "./lib/brand";
 import { usePrefs } from "./lib/prefs";
@@ -1148,10 +1149,13 @@ export default function App() {
     general: "Sanitize on save, recent files, launch and Home",
     documents: "New tab or replace, first view and default zoom",
     comments: "Your name on new comments",
-    appearance: "Theme, accent and interface size",
+    appearance: isWeb() ? "Theme and accent" : "Theme, accent and interface size",
     shortcuts: "Every keyboard shortcut",
-    about: "Version and updates",
+    about: isWeb() ? "Version" : "Version and updates",
   };
+  /** What the web version can't do: the browser zooms the page, and a site is always
+   *  the latest version. */
+  const desktopOnly = new Set(["size-up", "size-down", "size-reset", "update-check", "update-install", "update-auto"]);
   const commands: Command[] = [
     { id: "open", title: "Open PDF…", description: "Each file opens in its own tab", icon: "open", shortcut: "Mod+O", run: () => openFiles("tabs") },
     ...(wordImport
@@ -1185,7 +1189,7 @@ export default function App() {
     theme === "dark"
       ? { id: "theme", title: "Switch to light theme", icon: "light_mode", run: () => setTheme("light") }
       : { id: "theme", title: "Switch to dark theme", icon: "dark_mode", run: () => setTheme("dark") },
-    { id: "settings", title: "Open settings", description: "Saving, recent files, documents, comments, appearance and updates", icon: "settings", shortcut: "Mod+,", run: () => openSettings(null) },
+    { id: "settings", title: "Open settings", description: isWeb() ? "Saving, recent files, documents, comments and appearance" : "Saving, recent files, documents, comments, appearance and updates", icon: "settings", shortcut: "Mod+,", run: () => openSettings(null) },
     ...SETTINGS_PAGES.map((p): Command => ({ id: `settings-${p.key}`, title: `Settings: ${p.label}`, description: settingsAbout[p.key], icon: p.icon, run: () => openSettings(p.key) })),
     { id: "size-up", title: "Make interface larger", description: larger ? `Text, icons and controls at ${pct(larger)}` : "", icon: "plus", run: larger ? () => setInterfaceSize(larger) : undefined },
     { id: "size-down", title: "Make interface smaller", description: smaller ? `Text, icons and controls at ${pct(smaller)}` : "", icon: "minus", run: smaller ? () => setInterfaceSize(smaller) : undefined },
@@ -1292,7 +1296,7 @@ export default function App() {
             onChooseHomeFolder={chooseHomeFolder}
           />
         ) : homeShown ? (
-          <Home view={homeShownView} width={thumbWidth} onOpen={openHome} onChooseFolder={chooseHomeFolder} onAllow={allowHome} />
+          <Home view={homeShownView} width={thumbWidth} onOpen={openHome} onChooseFolder={chooseHomeFolder} onAllow={allowHome} onOpenFile={() => openFiles("tabs")} />
         ) : !hasDoc ? (
           <Placeholder onOpen={() => openFiles("tabs")} />
         ) : inDoc ? (
@@ -1370,7 +1374,7 @@ export default function App() {
         />
       )}
       {dialog?.kind === "compress" && <CompressDialog onCompress={compressAndSave} onClose={() => setDialog(null)} />}
-      {dialog?.kind === "palette" && <CommandPalette commands={commands} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "palette" && <CommandPalette commands={isWeb() ? commands.filter((c) => !desktopOnly.has(c.id)) : commands} onClose={() => setDialog(null)} />}
       {printing && <PrintingDialog {...printing} onCancel={cancelPrint} />}
       {locked.length > 0 && (
         <PasswordDialog

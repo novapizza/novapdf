@@ -7,6 +7,8 @@ import type { HomeItem, HomeView } from "../lib/types";
 import { A4_RATIO, CardBody, edgeClass, renderWidth, useVisible } from "./PageGrid";
 import { Icon, type IconName } from "./nova/Icon";
 import { BUTTON } from "./nova/button-classes";
+import { isWeb } from "../lib/platform";
+import { Welcome } from "./Welcome";
 
 /** Organize's default card width, for Home when none is passed. */
 export const COVER_W = 170;
@@ -231,6 +233,8 @@ export function Home(props: {
   onChooseFolder: () => void;
   /** The web version: lets the browser read Home's folder again. */
   onAllow?: () => void;
+  /** Open PDF, for the web version's first visit (Welcome). */
+  onOpenFile?: () => void;
 }) {
   // Home hid: the flipped file goes at once, not after the linger.
   useEffect(() => () => releaseNow(), []);
@@ -256,6 +260,10 @@ export function Home(props: {
         </button>
       </Empty>
     );
+  }
+  // The web version with no recent files: a visitor, most likely new, gets the welcome.
+  if (isWeb() && view.source === "recent" && view.items.length === 0) {
+    return <Welcome onOpen={() => props.onOpenFile?.()} />;
   }
   if (view.source === "recent" && view.state === "off") {
     return (

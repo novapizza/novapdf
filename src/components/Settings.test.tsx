@@ -294,6 +294,27 @@ describe("Settings", () => {
     expect(within(redo).getByText("Ctrl+Y or Ctrl+Shift+Z")).toBeInTheDocument();
   });
 
+  describe("the web version", () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("About has the version and the privacy line, and no updates", () => {
+      vi.stubEnv("VITE_PLATFORM", "web");
+      render(<Settings {...props()} />);
+      const box = section("About");
+      expect(within(box).getByText("Version 0.4.0")).toBeInTheDocument();
+      expect(within(box).getByText("Files stay on this device. Nothing is uploaded.")).toBeInTheDocument();
+      expect(within(box).queryByRole("button", { name: "Check for updates" })).toBeNull();
+      expect(within(box).queryByRole("switch", { name: "Auto-update NovaQuire" })).toBeNull();
+    });
+
+    it("Appearance has no interface size: the browser zooms", () => {
+      vi.stubEnv("VITE_PLATFORM", "web");
+      render(<Settings {...props()} />);
+      expect(within(section("Appearance")).queryByText("Choose interface size")).toBeNull();
+      expect(within(section("Appearance")).getByText("Choose accent")).toBeInTheDocument();
+    });
+  });
+
   describe("About", () => {
     const about = (update: UpdateView, over: Partial<SettingsProps> = {}) => {
       const p = props({ update, ...over });

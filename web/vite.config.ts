@@ -183,7 +183,8 @@ export default defineConfig({
   // theme-boot.js and anything else the desktop UI serves.
   publicDir: here("../public"),
   plugins: [react(), tailwindcss(), notices(), installable(), rawEngine()],
-  define: { __APP_VERSION__: JSON.stringify(version) },
+  // VITE_PLATFORM: what the UI asks with isWeb() (src/lib/platform.ts).
+  define: { __APP_VERSION__: JSON.stringify(version), "import.meta.env.VITE_PLATFORM": JSON.stringify("web") },
   resolve: {
     alias: [
       { find: "@tauri-apps/api/core", replacement: here("src/tauri/core.ts") },
