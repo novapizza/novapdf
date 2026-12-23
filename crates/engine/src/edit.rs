@@ -656,6 +656,8 @@ impl<'a, 'l> Writer<'a, 'l> {
             }
             FontSource::TrueType { key, data } => {
                 let f = self.cache.get_or_load(&key, || unsafe {
+                    #[cfg(target_arch = "wasm32")]
+                    crate::pdf::headroom(data.len());
                     b.FPDFText_LoadFont(
                         doc_h,
                         data.as_ptr(),

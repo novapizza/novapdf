@@ -7,12 +7,20 @@
 //   * fonts/: Noto Sans, Serif and Sans Mono (Latin, Greek, Cyrillic, Vietnamese),
 //     static TrueType, from notofonts/latin-greek-cyrillic, checked against pinned
 //     SHA-256s, with their license (OFL.txt). A browser has no installed fonts:
-//     the site loads one of these into the engine when new text needs it.
+//     the site loads one of these into the engine when new text needs it;
+//   * fonts/NotoSans{JP,KR,SC,TC}-Regular.ttf: Noto Sans for Japanese, Korean and
+//     Chinese, from google/fonts at a pinned commit. Those are variable fonts whose
+//     default is Thin, and PDF viewers draw only a font's default, so each is cut to
+//     a static Regular with fontTools' instancer (Python; `pip install fonttools`).
+//     Their license is OFL-CJK.txt. The site loads one only when text in its script
+//     is drawn.
 //
 // Needs the wasm32-unknown-unknown Rust target and wasm-bindgen-cli at the version in
 // Cargo.lock:
 //   rustup target add wasm32-unknown-unknown
 //   cargo install wasm-bindgen-cli --version <version> --locked
+//
+// The CJK fonts also need Python with fontTools: pip install fonttools
 //
 // Usage: node scripts/build-web-engine.mjs [--debug]
 
@@ -48,6 +56,15 @@ const FONT_RELEASES = [
     sha256: "0ae8a469e7a4bcd2be9c340c3327c8caeb8455bc28d708a70ec3a7a824b8d455",
     files: ["Regular", "Bold"].map((s) => `NotoSansMono/unhinted/ttf/NotoSansMono-${s}.ttf`),
   },
+];
+
+// Variable TrueType from google/fonts, pinned to a commit and to the bytes.
+const CJK_COMMIT = "ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9";
+const CJK_FONTS = [
+  { dir: "notosansjp", name: "NotoSansJP", sha256: "c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f" },
+  { dir: "notosanskr", name: "NotoSansKR", sha256: "194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252" },
+  { dir: "notosanssc", name: "NotoSansSC", sha256: "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da" },
+  { dir: "notosanstc", name: "NotoSansTC", sha256: "864727d210d54f2537bbe23b3a839436c3992af72de9322af5270897246bd44f" },
 ];
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -172,6 +189,56 @@ if (fontsPresent) {
       copyFileSync(join(into, "OFL.txt"), join(fontsDir, "OFL.txt"));
     }
     writeFileSync(fontsStamp, `${fontsWanted}\n`);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+// 4. CJK fonts, unless these are already there.
+const cjkStamp = join(fontsDir, "CJK_VERSION");
+const cjkPresent =
+  existsSync(cjkStamp) &&
+  readFileSync(cjkStamp, "utf8").trim() === CJK_COMMIT &&
+  existsSync(join(fontsDir, "OFL-CJK.txt")) &&
+  CJK_FONTS.every((f) => existsSync(join(fontsDir, `${f.name}-Regular.ttf`)));
+if (cjkPresent) {
+  console.log("[web-engine] CJK fonts already present.");
+} else {
+  try {
+    execFileSync("python", ["-I", "-c", "import fontTools.varLib.instancer"], { stdio: "ignore" });
+  } catch {
+    console.error("[web-engine] The CJK fonts need Python with fontTools: pip install fonttools");
+    process.exit(1);
+  }
+  const work = join(tmpdir(), `novapdf-cjk-${Date.now()}`);
+  mkdirSync(work, { recursive: true });
+  try {
+    const raw = (path) => `https://raw.githubusercontent.com/google/fonts/${CJK_COMMIT}/ofl/${path}`;
+    // The instancer; each download goes in a folder of its own.
+    const script = join(work, "instance.py");
+    writeFileSync(
+      script,
+      [
+        "import sys",
+        "from fontTools.ttLib import TTFont",
+        "from fontTools.varLib import instancer",
+        "font = instancer.instantiateVariableFont(TTFont(sys.argv[1]), {'wght': 400}, updateFontNames=True)",
+        "font.save(sys.argv[2])",
+      ].join("\n"),
+    );
+    for (const f of CJK_FONTS) {
+      const dir = join(work, f.name);
+      mkdirSync(dir);
+      const variable = join(dir, "variable.ttf");
+      await download(raw(`${f.dir}/${f.name}%5Bwght%5D.ttf`), f.sha256, variable);
+      console.log(`[web-engine] Cutting ${f.name} to Regular`);
+      execFileSync("python", ["-I", script, variable, join(fontsDir, `${f.name}-Regular.ttf`)], { stdio: "inherit" });
+    }
+    // One license for the four (Adobe's copyright, SIL OFL 1.1).
+    const res = await fetch(raw("notosansjp/OFL.txt"));
+    if (!res.ok) throw new Error(`HTTP ${res.status} for the CJK fonts' license`);
+    writeFileSync(join(fontsDir, "OFL-CJK.txt"), Buffer.from(await res.arrayBuffer()));
+    writeFileSync(cjkStamp, `${CJK_COMMIT}\n`);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

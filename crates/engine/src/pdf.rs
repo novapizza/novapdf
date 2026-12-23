@@ -707,7 +707,17 @@ pub(crate) fn obj_matrix(b: &dyn PdfiumLibraryBindings, obj: FPDF_PAGEOBJECT) ->
     (ok != 0).then(|| Matrix::from(m))
 }
 
-/// Object bounds in page space: (left, bottom, right, top).
+/// Makes room in this module's memory for a copy of `len` bytes, so that the copy
+/// pdfium-render makes of a buffer it hands to PDFium does not grow the memory.
+/// Its WASM binding of `FPDFText_LoadFont` (0.9.5) takes a view of the font in our
+/// memory and then allocates the copy; if that allocation grows the memory, the view
+/// is detached and the copy throws (a 6 MB CJK font does it). A freed block of the
+/// size stays with the allocator, and the copy gets it.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn headroom(len: usize) {
+    drop(std::hint::black_box(Vec::<u8>::with_capacity(len)));
+}
+
 /// A character's box on the page, as (left, right, bottom, top).
 ///
 /// pdfium-render's WASM binding of `FPDFText_GetCharBox` (0.9.5 and 0.9.6) passes its

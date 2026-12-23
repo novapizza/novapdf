@@ -164,6 +164,40 @@ test("Vietnamese typed into a paragraph is set in a shipped font and saved", asy
   expect(await paragraphTexts(page, 1)).toContain(VIETNAMESE);
 });
 
+test("Japanese typed into a paragraph fetches only the Japanese font, and is saved", async ({ page }) => {
+  const JAPANESE = "東京の会議は午後三時に始まります。";
+  const fonts: string[] = [];
+  page.on("request", (r) => r.url().endsWith(".ttf") && fonts.push(r.url().split("/").pop()!));
+  await drop(page, [{ name: "sample.pdf", bytes: fixture("sample.pdf") }]);
+  await expect(pageField(page)).toHaveAttribute("data-tip", / of 3\b/);
+  await showView(page, "Edit");
+  const overlays = surface(page, 1).locator(".ov-para");
+  await expect(overlays.first()).toBeVisible();
+  for (let i = 0; i < (await overlays.count()); i++) {
+    await overlays.nth(i).click({ force: true });
+    if ((await inlineEditor(page).inputValue()) === PARA1) break;
+    await inlineEditor(page).press("Escape");
+    await page.keyboard.press("Escape");
+  }
+  await inlineEditor(page).fill(JAPANESE);
+  await inlineEditor(page).press("Control+Enter");
+  await expect(unsavedDot(page)).toHaveCount(1);
+  // Kana says Japanese: Noto Sans JP, and none of the other CJK fonts or a Latin one.
+  await expect.poll(() => fonts.some((f) => /^NotoSansJP-Regular-.*\.ttf$/.test(f))).toBe(true);
+  expect(fonts.filter((f) => !f.startsWith("NotoSansJP-Regular"))).toEqual([]);
+
+  await page.getByRole("button", { name: /Save as/ }).click();
+  await expect(toast(page, "Saved to sample-edited.pdf")).toBeVisible();
+  const saved = await lastSave(page);
+  // Embedded, cut down to the glyphs used: the saved file stays small.
+  expect(new TextDecoder("latin1").decode(saved)).toMatch(/\/[A-Z]{6}\+NotoSansJP-Regular/);
+  expect(saved.byteLength).toBeLessThan(fixture("sample.pdf").byteLength + 200_000);
+  await drop(page, [{ name: "japanese.pdf", bytes: saved }]);
+  await expect(docTab(page, "japanese.pdf")).toBeVisible();
+  await showView(page, "Edit");
+  expect(await paragraphTexts(page, 1)).toContain(JAPANESE);
+});
+
 test("asks for the password, and a save keeps it", async ({ page }) => {
   await drop(page, [{ name: "protected.pdf", bytes: fixture("protected.pdf") }]);
   const prompt = page.getByRole("dialog", { name: "Enter password" });
