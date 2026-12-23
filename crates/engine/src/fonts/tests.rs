@@ -492,3 +492,12 @@ fn a_font_handed_in_counts_as_installed() {
     fonts.add_font(include_bytes!("../../tests/fonts/Tuffy.ttf").to_vec());
     assert!(fonts.has_family("Tuffy"));
 }
+
+#[test]
+fn noto_stands_in_for_each_standard_family() {
+    // The web version ships Noto: text a standard font can't write goes to Noto of
+    // the same kind.
+    assert!(StdFamily::Helvetica.system_equivalents().contains(&"Noto Sans"));
+    assert!(StdFamily::Times.system_equivalents().contains(&"Noto Serif"));
+    assert!(StdFamily::Courier.system_equivalents().contains(&"Noto Sans Mono"));
+}

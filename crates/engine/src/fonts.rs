@@ -49,11 +49,12 @@ impl StdFamily {
     }
 
     /// Installed families that look the same (used when the text needs embedding).
+    /// Noto last: the web version ships it (a browser has no installed fonts).
     fn system_equivalents(self) -> &'static [&'static str] {
         match self {
-            StdFamily::Helvetica => &["Arial", "Helvetica", "Liberation Sans", "Arimo", "DejaVu Sans"],
-            StdFamily::Times => &["Times New Roman", "Times", "Liberation Serif", "Tinos", "DejaVu Serif"],
-            StdFamily::Courier => &["Courier New", "Courier", "Liberation Mono", "Cousine", "DejaVu Sans Mono"],
+            StdFamily::Helvetica => &["Arial", "Helvetica", "Liberation Sans", "Arimo", "DejaVu Sans", "Noto Sans"],
+            StdFamily::Times => &["Times New Roman", "Times", "Liberation Serif", "Tinos", "DejaVu Serif", "Noto Serif"],
+            StdFamily::Courier => &["Courier New", "Courier", "Liberation Mono", "Cousine", "DejaVu Sans Mono", "Noto Sans Mono"],
         }
     }
 }
