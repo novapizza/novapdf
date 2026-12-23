@@ -114,7 +114,7 @@ jobs:
           releaseDraft: false
           prerelease: false
           # publish-r2 writes latest.json with R2 URLs instead.
-          includeUpdaterJson: false
+          uploadUpdaterJson: false
           args: --target universal-apple-darwin ${{ steps.updater.outputs.config }}
 
   build-windows:
@@ -231,7 +231,7 @@ jobs:
           releaseDraft: false
           prerelease: false
           # publish-r2 writes latest.json with R2 URLs instead.
-          includeUpdaterJson: false
+          uploadUpdaterJson: false
           args: --config ${{ env.TAURI_SIGN_CONFIG }} ${{ steps.updater.outputs.config }}
 
   publish-r2:
