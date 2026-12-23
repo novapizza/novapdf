@@ -13,6 +13,7 @@ import {
   type Theme, type ThemePicks,
 } from "../lib/nova/theme-colors";
 import { INTERFACE_SIZES, setInterfaceSize, useInterfaceSize } from "../lib/interfaceSize";
+import { isWeb } from "../lib/platform";
 import { saveAuthor, useAuthor } from "../lib/annotations";
 import { SHORTCUTS } from "../lib/shortcuts";
 import { keyText } from "../lib/keys";
@@ -442,12 +443,15 @@ function AppearanceSection() {
           />
         </div>
       </Row>
-      <Row label="Choose interface size" description="Makes text, icons and controls larger">
-        <div className="flex items-center gap-3 flex-shrink-0">
-          {size !== 1 && <ResetButton what="interface size" onClick={() => setInterfaceSize(1)} />}
-          <Segmented value={String(size)} onChange={(k) => setInterfaceSize(Number(k))} options={SIZE_OPTIONS} equal />
-        </div>
-      </Row>
+      {/* The web version: the browser's own zoom does this. */}
+      {!isWeb() && (
+        <Row label="Choose interface size" description="Makes text, icons and controls larger">
+          <div className="flex items-center gap-3 flex-shrink-0">
+            {size !== 1 && <ResetButton what="interface size" onClick={() => setInterfaceSize(1)} />}
+            <Segmented value={String(size)} onChange={(k) => setInterfaceSize(Number(k))} options={SIZE_OPTIONS} equal />
+          </div>
+        </Row>
+      )}
     </Group>
   );
 }
@@ -516,6 +520,17 @@ const Dot = () => (
    (installs). The updater keeps today's behaviour (design/STYLEGUIDE.md ›
    Differs): automatic updates on by default, installed when the app quits. */
 function AboutSection(props: SettingsProps) {
+  // The web version: a site is always the latest version, so nothing to update.
+  if (isWeb()) {
+    return (
+      <div className="space-y-4">
+        <Group>
+          <Row label={`Version ${props.version}`} />
+        </Group>
+        <p className="px-1 text-xs text-fg-secondary">Files stay on this device. Nothing is uploaded.</p>
+      </div>
+    );
+  }
   const u = props.update;
   const busy = u.state === "checking" || u.state === "downloading" || u.state === "installing";
   return (

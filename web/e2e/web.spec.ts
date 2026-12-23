@@ -99,6 +99,7 @@ async function fakePickers(page: Page) {
 const named = (name: string): Named => ({ name, bytes: [...fixture(name)] });
 const homeCard = (page: Page, name: string) => page.getByRole("list", { name: "Home" }).getByRole("button", { name, exact: true });
 const homeButton = (page: Page) => page.getByRole("button", { name: "Home", exact: true });
+const welcome = (page: Page) => page.getByRole("heading", { name: "Edit PDFs in your browser" });
 
 async function lastSave(page: Page): Promise<Uint8Array> {
   return new Uint8Array(await page.evaluate(() => (window as unknown as { __saved: number[][] }).__saved.at(-1) ?? []));
@@ -319,7 +320,7 @@ test("a Home folder lists its PDFs; a broken one gets the failed card and a prot
   await expect(page.getByRole("dialog", { name: "Enter password" })).toBeVisible();
 });
 
-test("recent files off: nothing is kept, and Home says so", async ({ page }) => {
+test("recent files off: nothing is kept, and Home stays the welcome", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("switch", { name: "Remember recent files" }).click();
   await page.getByRole("button", { name: "Close settings" }).click();
@@ -327,7 +328,7 @@ test("recent files off: nothing is kept, and Home says so", async ({ page }) => 
   await page.getByRole("button", { name: /^Open$/ }).click();
   await expect(docTab(page, "sample.pdf")).toBeVisible();
   await page.reload();
-  await expect(page.getByText("Recent files are off in Settings")).toBeVisible();
+  await expect(welcome(page)).toBeVisible();
   await expect(homeButton(page)).toBeVisible();
 });
 
@@ -353,12 +354,12 @@ test("recent files turned off in another tab stay off: this tab keeps nothing mo
   await page.keyboard.press("Enter");
   await expect(docTab(page, "protected.pdf")).toBeVisible();
   await page.reload();
-  await expect(page.getByText("Recent files are off in Settings")).toBeVisible();
-  // On again: the list is empty, so nothing was written while it was off.
+  await expect(welcome(page)).toBeVisible();
+  // On again: the list is empty (Home is still the welcome), so nothing was written while it was off.
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("switch", { name: "Remember recent files" }).click();
   await page.getByRole("button", { name: "Close settings" }).click();
-  await expect(page.getByText("No recent files")).toBeVisible();
+  await expect(welcome(page)).toBeVisible();
 });
 
 test("works offline once loaded: the page, the UI and the engine are kept", async ({ page, context }) => {
@@ -390,5 +391,25 @@ test("an installed app opens the PDFs the system hands it (launchQueue)", async 
   // It came with a handle, so it is a recent file too.
   await page.reload();
   await expect(homeCard(page, "sample.pdf")).toBeVisible();
+});
+
+test("a first visit gets the welcome, and Settings has nothing a browser can't do", async ({ page }) => {
+  await expect(welcome(page)).toBeVisible();
+  await expect(page.getByText(/never leave this device/)).toBeVisible();
+
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(page.getByText("Files stay on this device. Nothing is uploaded.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Check for updates" })).toHaveCount(0);
+  await expect(page.getByRole("switch", { name: "Auto-update NovaQuire" })).toHaveCount(0);
+  await expect(page.getByText("Choose interface size")).toHaveCount(0);
+  await page.getByRole("button", { name: "Close settings" }).click();
+
+  // The welcome's Open PDF opens a file; it is then a recent file, so Home shows covers.
+  await page.evaluate((f) => ((window as unknown as { __pick: Named[] }).__pick = [f]), named("sample.pdf"));
+  await page.getByRole("button", { name: "Open PDF" }).click();
+  await expect(docTab(page, "sample.pdf")).toBeVisible();
+  await homeButton(page).click();
+  await expect(homeCard(page, "sample.pdf")).toBeVisible();
+  await expect(welcome(page)).toHaveCount(0);
 });
 

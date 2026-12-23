@@ -101,6 +101,7 @@ Key invariants:
 - **Web host modules import each other's Tauri stand-ins by the alias** (`@tauri-apps/api/event`), not by relative path: on Windows a path with the other drive-letter case loads a second copy with its own state. `web/vite.config.ts` gives its own paths the real path's case for the same reason.
 - **Fonts for new text** are the Noto faces in `web/engine/fonts/` (pinned in `scripts/build-web-engine.mjs`; the CJK ones are cut from variable fonts to Regular with fontTools), loaded into the engine on demand by `web/src/host/fonts.ts` (`facesFor`: text outside WinAnsi, by the font's kind and style; CJK text by script, as `cjk_script` reads it, so keep the two in step). A request that draws text somewhere new (not a block, layout or watermark) must be added to `drawnText` there. Shipped fonts must be static TrueType (`embeddable` in `fonts.rs`: no CFF, no collections).
 - `src/App.tsx` guards closing the browser tab with `beforeunload` only outside Tauri (no `__TAURI_INTERNALS__`).
+- **What only the web version shows or hides** goes behind `isWeb()` (`src/lib/platform.ts`, set at build time by `web/vite.config.ts`; tests switch it with `vi.stubEnv("VITE_PLATFORM", "web")`), never `__TAURI_INTERNALS__`: the tests run without Tauri too. Today: Home with no recent files is the welcome (`Welcome.tsx`), and Settings and Commands leave out interface size and updates.
 
 Debug-only hooks, compiled out of release builds:
 

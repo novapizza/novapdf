@@ -867,6 +867,18 @@ describe("App: Home", () => {
   const closePalette = () => fireEvent.keyDown(screen.getByRole("textbox", { name: "Search commands" }), { key: "Escape" });
   const docTools = () => screen.queryByRole("toolbar", { name: "Document tools" });
 
+  it("the web version's first visit: the welcome's Open PDF opens a file", async () => {
+    vi.stubEnv("VITE_PLATFORM", "web");
+    try {
+      openReturns(doc(nextDoc++, 2, "first.pdf"));
+      render(<App />);
+      await userEvent.click(await screen.findByRole("button", { name: "Open PDF" }));
+      await findTab("first.pdf");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("shows Home with no tab, and again when the last tab closes", async () => {
     recentList = { enabled: true, items: [file(1, "a.pdf")] };
     render(<App />);
@@ -1738,6 +1750,26 @@ describe("App: navigation and command palette", () => {
     expect(screen.getByRole("button", { name: "Open PDF" })).toBeInTheDocument();
     // Nothing unbuilt is offered anywhere in the shell.
     expect(screen.queryByText(/coming soon/i)).not.toBeInTheDocument();
+  });
+
+  it("the web version's palette leaves out interface size and updates", async () => {
+    vi.stubEnv("VITE_PLATFORM", "web");
+    try {
+      render(<App />);
+      press({ key: "k", ctrlKey: true });
+      const box = await screen.findByRole("textbox", { name: "Search commands" });
+      const dialog = screen.getByRole("dialog", { name: "Command palette" });
+      await userEvent.type(box, "interface");
+      expect(within(dialog).queryByText("Make interface larger")).toBeNull();
+      await userEvent.clear(box);
+      await userEvent.type(box, "update");
+      expect(within(dialog).queryByText("Check for updates")).toBeNull();
+      await userEvent.clear(box);
+      await userEvent.type(box, "settings");
+      expect(within(dialog).getByText("Saving, recent files, documents, comments and appearance")).toBeInTheDocument();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("Ctrl+K opens the palette; running a command closes it", async () => {
