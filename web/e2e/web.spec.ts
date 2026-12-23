@@ -326,3 +326,33 @@ test("recent files off: nothing is kept, and Home says so", async ({ page }) => 
   await expect(homeButton(page)).toBeVisible();
 });
 
+test("recent files turned off in another tab stay off: this tab keeps nothing more", async ({ page, context }) => {
+  await page.evaluate((f) => ((window as unknown as { __pick: Named[] }).__pick = [f]), named("sample.pdf"));
+  await page.getByRole("button", { name: /^Open$/ }).click();
+  await expect(docTab(page, "sample.pdf")).toBeVisible();
+
+  const other = await context.newPage();
+  await catchSaves(other);
+  await fakePickers(other);
+  await other.goto("/");
+  await expect(homeCard(other, "sample.pdf")).toBeVisible();
+  await other.getByRole("button", { name: "Settings" }).click();
+  await other.getByRole("switch", { name: "Remember recent files" }).click();
+  await other.close();
+
+  // The first tab still had the list and the setting from before.
+  await page.evaluate((f) => ((window as unknown as { __pick: Named[] }).__pick = [f]), named("protected.pdf"));
+  await page.getByRole("button", { name: /^Open$/ }).click();
+  await expect(page.getByRole("dialog", { name: "Enter password" })).toBeVisible();
+  await page.getByRole("dialog", { name: "Enter password" }).getByLabel("Password", { exact: true }).fill(PROTECTED.password);
+  await page.keyboard.press("Enter");
+  await expect(docTab(page, "protected.pdf")).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("Recent files are off in Settings")).toBeVisible();
+  // On again: the list is empty, so nothing was written while it was off.
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("switch", { name: "Remember recent files" }).click();
+  await page.getByRole("button", { name: "Close settings" }).click();
+  await expect(page.getByText("No recent files")).toBeVisible();
+});
+

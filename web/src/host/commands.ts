@@ -179,9 +179,9 @@ async function homeView(ask = false): Promise<HomeView> {
     homeHandles.clear();
   }
   const open = new Set(openFiles.keys());
-  const items = (listed: library.Listed[], keyOf: (l: library.Listed, i: number) => string): HomeItem[] =>
-    listed.map((l, i) => ({
-      id: homeId(keyOf(l, i), l.handle),
+  const items = (listed: library.Listed[], keyOf: (l: library.Listed) => string): HomeItem[] =>
+    listed.map((l) => ({
+      id: homeId(keyOf(l), l.handle),
       fileName: l.handle.name,
       stamp: l.stamp,
       open: l.file !== null && open.has(identity(l.file)),
@@ -196,10 +196,8 @@ async function homeView(ask = false): Promise<HomeView> {
       return { ...base, state: "missing", items: [] };
     }
   }
-  const view = await library.recentView();
-  if (!view.enabled) return { source: "recent", folderName: null, state: "off", items: [] };
-  const listed = await library.listRecent();
-  return { source: "recent", folderName: null, state: "ok", items: items(listed, (_, i) => `r:${view.items[i]?.id}`) };
+  if (!(await library.recentView()).enabled) return { source: "recent", folderName: null, state: "off", items: [] };
+  return { source: "recent", folderName: null, state: "ok", items: items(await library.listRecent(), (l) => `r:${l.recentId}`) };
 }
 
 interface OutputPage {
