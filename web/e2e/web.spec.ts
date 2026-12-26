@@ -26,15 +26,16 @@ const unsavedDot = (page: Page) =>
 const surface = (page: Page, n: number) => page.locator(`.page-surface[data-page="${n}"]`);
 const inlineEditor = (page: Page) => page.locator("textarea.inline-editor");
 
-/** Drops files on the page, as a user dragging them from the desktop. */
+/** Drops files on the page, as a user dragging them from the desktop. The bytes
+ *  cross as base64: megabytes as an array of numbers take tens of seconds. */
 async function drop(page: Page, files: { name: string; bytes: Buffer | Uint8Array }[]) {
   await page.evaluate((files) => {
     const dt = new DataTransfer();
-    for (const f of files) dt.items.add(new File([new Uint8Array(f.bytes)], f.name, { type: "application/pdf" }));
+    for (const f of files) dt.items.add(new File([Uint8Array.from(atob(f.base64), (c) => c.charCodeAt(0))], f.name, { type: "application/pdf" }));
     for (const type of ["dragenter", "dragover", "drop"]) {
       window.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
     }
-  }, files.map((f) => ({ name: f.name, bytes: [...f.bytes] })));
+  }, files.map((f) => ({ name: f.name, base64: Buffer.from(f.bytes).toString("base64") })));
 }
 
 /** Saves go to `window.__saved` instead of the browser's save dialog; whether each
@@ -102,7 +103,13 @@ const homeButton = (page: Page) => page.getByRole("button", { name: "Home", exac
 const welcome = (page: Page) => page.getByRole("heading", { name: "Edit PDFs in your browser" });
 
 async function lastSave(page: Page): Promise<Uint8Array> {
-  return new Uint8Array(await page.evaluate(() => (window as unknown as { __saved: number[][] }).__saved.at(-1) ?? []));
+  const base64 = await page.evaluate(() => {
+    const bytes = new Uint8Array((window as unknown as { __saved: number[][] }).__saved.at(-1) ?? []);
+    let text = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(text);
+  });
+  return new Uint8Array(Buffer.from(base64, "base64"));
 }
 
 async function showView(page: Page, name: "Read" | "Edit" | "Organize") {
@@ -413,3 +420,41 @@ test("a first visit gets the welcome, and Settings has nothing a browser can't d
   await expect(welcome(page)).toHaveCount(0);
 });
 
+/** The rendered page's colour at (x, y) in PDF points from its top-left. */
+async function colourAt(page: Page, x: number, y: number): Promise<number[]> {
+  return surface(page, 1).locator("img.page-image").evaluate(async (el: HTMLImageElement, [x, y]) => {
+    await el.decode();
+    const c = document.createElement("canvas");
+    c.width = el.naturalWidth;
+    c.height = el.naturalHeight;
+    const g = c.getContext("2d")!;
+    g.drawImage(el, 0, 0);
+    const s = el.naturalWidth / 612;
+    return [...g.getImageData(Math.round(x * s), Math.round(y * s), 1, 1).data].slice(0, 3);
+  }, [x, y] as const);
+}
+
+test("replaces a picture with a picked one, and the save keeps it", async ({ page }) => {
+  const isRed = ([r, g, b]: number[]) => r > 180 && g < 80 && b < 80;
+  // The middle of the photo, in points from the page's top-left.
+  const [x, y] = [216, 284];
+  await drop(page, [{ name: "photo.pdf", bytes: fixture("photo.pdf") }]);
+  await expect(pageField(page)).toHaveAttribute("data-tip", / of 1\b/);
+  await showView(page, "Edit");
+  await expect(surface(page, 1).locator(".ov-para").first()).toBeVisible();
+  const box = (await surface(page, 1).boundingBox())!;
+  await page.mouse.click(box.x + (x * box.width) / 612, box.y + (y * box.width) / 612);
+  const callout = page.locator(".text-callout");
+  await expect(callout.getByRole("heading", { name: "Picture" })).toBeVisible();
+
+  await page.evaluate((f) => ((window as unknown as { __pick: Named[] }).__pick = [f]), named("red.png"));
+  await callout.getByRole("button", { name: "Replace picture…" }).click();
+  await expect(callout.getByText("Picture (replaced)")).toBeVisible();
+  await expect.poll(() => colourAt(page, x, y).then(isRed)).toBe(true);
+
+  await page.getByRole("button", { name: /Save as/ }).click();
+  await expect(toast(page, /^Saved to/)).toBeVisible();
+  await drop(page, [{ name: "replaced.pdf", bytes: await lastSave(page) }]);
+  await expect(docTab(page, "replaced.pdf")).toBeVisible();
+  await expect.poll(() => colourAt(page, x, y).then(isRed)).toBe(true);
+});
