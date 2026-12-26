@@ -1453,8 +1453,16 @@ impl<'a, 'l> Writer<'a, 'l> {
                 }
                 bmp
             };
-            let mut page_h = page.h;
-            let ok = b.FPDFImageObj_SetBitmap(&mut page_h, 1, obj, bmp);
+            #[cfg(not(target_arch = "wasm32"))]
+            let ok = {
+                let mut page_h = page.h;
+                b.FPDFImageObj_SetBitmap(&mut page_h, 1, obj, bmp)
+            };
+            // Nor can it read a list of pages from our heap. The list only names pages
+            // whose cached copy of the picture to drop, and this page has none: it is
+            // a copy that has not been drawn yet.
+            #[cfg(target_arch = "wasm32")]
+            let ok = b.FPDFImageObj_SetBitmap(std::ptr::null_mut(), 0, obj, bmp);
             b.FPDFBitmap_Destroy(bmp);
             if ok == 0 {
                 return Err("Could not replace the picture".into());
